@@ -1,0 +1,13 @@
+[package]
+name = "rz-vnc"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aes = "0.8"
+anyhow = "1.0.105"
+md-5 = "0.10"
+num-bigint = "0.4"
+png = "0.17"
+rand = "0.8"
+rpassword = "7"
