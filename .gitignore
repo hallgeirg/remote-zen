@@ -5,3 +5,7 @@ xcuserdata/
 DerivedData/
 spikes/*/build/
 rz-pins.txt
+apple/build/
+apple/RemoteZen.xcodeproj/
+apple/RzCore.xcframework/
+apple/Generated/

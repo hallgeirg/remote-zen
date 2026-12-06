@@ -1,3 +1,3 @@
 [workspace]
 resolver = "2"
-members = ["rz-ffi-spike", "rz-net", "rz-rdp","rz-vnc"]
+members = ["rz-common", "rz-core", "rz-ffi-spike", "rz-net", "rz-rdp", "rz-ssh", "rz-vnc"]

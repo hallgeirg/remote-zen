@@ -1,62 +1,88 @@
-//! Spike S1: log in to a Mac's Screen Sharing with a macOS account (ARD auth),
-//! grab one full frame to a PNG, then count incremental updates for a few seconds.
+//! Log in to a VNC server (a Mac with your macOS account, or a VNC-password
+//! server), save the first full frame to a PNG and count updates for a few seconds.
 //!
-//! cargo run --release --example vnc_probe -- <host:port> <username> [seconds]
+//! cargo run --release --example vnc_probe -- <host:port> [username] [seconds]
 //! The password is read from the terminal (or RZ_PASSWORD if set).
+//! `--fake` instead of a host starts the built-in test server.
 
-use anyhow::Result;
-use rz_vnc::{Credentials, Event, login, open};
+use rz_common::{FrameSink, Socket};
+use rz_vnc::{Credentials, VncSession, fake_server::FakeServer};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().collect();
-    let addr = args.get(1).map(String::as_str).unwrap_or("127.0.0.1:5900");
-    let (s, hs) = open(addr)?;
-    println!("server: {}  security types: {:?}", hs.server_version, hs.security_types);
+#[derive(Default)]
+struct Stats {
+    size: (u32, u32),
+    fb: Vec<u8>,
+    updates: usize,
+    bytes: usize,
+    first: Option<Duration>,
+    closed: Option<Option<String>>,
+}
+struct Sink(Mutex<Stats>, Instant);
+impl FrameSink for Sink {
+    fn on_resize(&self, w: u32, h: u32) {
+        let mut s = self.0.lock().unwrap();
+        s.size = (w, h);
+        s.fb = vec![0; (w * h * 4) as usize];
+    }
+    fn on_frame(&self, x: u32, y: u32, w: u32, h: u32, px: Vec<u8>) {
+        let mut s = self.0.lock().unwrap();
+        let sw = s.size.0;
+        for r in 0..h {
+            let o = (((y + r) * sw + x) * 4) as usize;
+            s.fb[o..o + (w * 4) as usize].copy_from_slice(&px[(r * w * 4) as usize..((r + 1) * w * 4) as usize]);
+        }
+        s.updates += 1;
+        s.bytes += px.len();
+        if s.first.is_none() && w == sw && h == s.size.1 {
+            s.first = Some(self.1.elapsed());
+        }
+    }
+    fn on_clipboard(&self, t: String) {
+        println!("clipboard from server: {t:?}");
+    }
+    fn on_closed(&self, r: Option<String>) {
+        self.0.lock().unwrap().closed = Some(r);
+    }
+}
 
-    let Some(username) = args.get(2).cloned() else {
-        println!("(no username given: stopping after the handshake)");
-        return Ok(());
+fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let mut addr = args.get(1).cloned().unwrap_or("127.0.0.1:5900".into());
+    let username = args.get(2).filter(|a| a.parse::<u64>().is_err()).cloned().unwrap_or_default();
+    let seconds: u64 = args.iter().skip(2).find_map(|a| a.parse().ok()).unwrap_or(5);
+    let _fake;
+    let password = if addr == "--fake" {
+        _fake = FakeServer::start(0, 1280, 800, None)?;
+        addr = format!("127.0.0.1:{}", _fake.port);
+        String::new()
+    } else {
+        std::env::var("RZ_PASSWORD").or_else(|_| rpassword::prompt_password(format!("password for {addr}: ")))?
     };
-    let password = match std::env::var("RZ_PASSWORD") {
-        Ok(p) => p,
-        Err(_) => rpassword::prompt_password(format!("password for {username}: "))?,
-    };
-    let seconds: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(5);
 
     let t0 = Instant::now();
-    let mut sess = login(s, &hs, &Credentials { username, password })?;
-    println!("logged in in {:?}: \"{}\" {}x{}", t0.elapsed(), sess.name, sess.width, sess.height);
-
-    let t1 = Instant::now();
-    sess.request_update(false)?;
-    loop {
-        if let Event::Update { bytes, .. } = sess.next_event()? {
-            println!("first full frame: {} MB in {:?}", bytes / 1_000_000, t1.elapsed());
-            break;
-        }
-    }
-    sess.save_png("s1-frame.png")?;
-    println!("saved s1-frame.png");
-
-    let (mut updates, mut total) = (0usize, 0usize);
-    let end = Instant::now() + Duration::from_secs(seconds);
-    sess.request_update(true)?;
-    while Instant::now() < end {
-        match sess.next_event()? {
-            Event::Update { bytes, .. } => {
-                updates += 1;
-                total += bytes;
-                sess.request_update(true)?;
-            }
-            Event::Clipboard(t) => println!("clipboard: {} chars", t.len()),
-            _ => {}
-        }
-    }
+    let sink = Arc::new(Sink(Mutex::new(Stats::default()), t0));
+    let sock = Socket::connect_tcp(&addr, Duration::from_secs(10))?;
+    let s = VncSession::connect(sock, &Credentials { username, password }, sink.clone())?;
     println!(
-        "{seconds}s incremental: {updates} updates ({:.1}/s), {:.1} MB/s raw",
-        updates as f64 / seconds as f64,
-        total as f64 / seconds as f64 / 1e6
+        "{}: \"{}\" {}x{}, login type {} (offered {:?}), connected in {:?}",
+        s.info.version, s.info.name, s.info.width, s.info.height, s.info.security_used, s.info.security_types, t0.elapsed()
     );
+    std::thread::sleep(Duration::from_secs(seconds));
+    let st = sink.0.lock().unwrap();
+    println!(
+        "first full frame after {:?}; {} rectangles in {seconds}s, {:.1} MB of pixels",
+        st.first, st.updates, st.bytes as f64 / 1e6
+    );
+    if let Some(r) = &st.closed {
+        println!("closed: {r:?}");
+    }
+    let f = std::io::BufWriter::new(std::fs::File::create("s1-frame.png")?);
+    let mut enc = png::Encoder::new(f, st.size.0, st.size.1);
+    enc.set_color(png::ColorType::Rgb);
+    let rgb: Vec<u8> = st.fb.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
+    enc.write_header()?.write_image_data(&rgb)?;
+    println!("saved s1-frame.png");
     Ok(())
 }

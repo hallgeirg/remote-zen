@@ -1,0 +1,78 @@
+// Headless check of the Swift <-> Rust bridge the app uses: built by scripts/smoke-ffi.sh
+// against the same generated bindings and static library. Exercises the test VNC server
+// (desktop path) and, when RZ_TEST_SSH_* is set (scripts/test-sshd.sh), the SSH path.
+import Foundation
+
+final class Desk: DesktopOutput, @unchecked Sendable {
+    let lock = NSLock()
+    var size: (UInt32, UInt32)?, frames = 0, bytes = 0, clip: String?, closedReason: String??
+    func resized(width: UInt32, height: UInt32) { lock.withLock { size = (width, height) } }
+    func frame(x: UInt32, y: UInt32, w: UInt32, h: UInt32, bgra: Data) {
+        lock.withLock { frames += 1; bytes += bgra.count }
+    }
+    func clipboard(text: String) { lock.withLock { clip = text } }
+    func closed(reason: String?) { lock.withLock { closedReason = .some(reason) } }
+}
+
+final class Term: TerminalOutput, @unchecked Sendable {
+    let lock = NSLock()
+    var text = "", closedReason: String??
+    func output(data: Data) { lock.withLock { text += String(decoding: data, as: UTF8.self) } }
+    func closed(reason: String?) { lock.withLock { closedReason = .some(reason) } }
+}
+
+func wait(_ what: String, _ seconds: Double = 5, _ ok: () -> Bool) {
+    let end = Date().addingTimeInterval(seconds)
+    while Date() < end { if ok() { print("ok   \(what)"); return }; Thread.sleep(forTimeInterval: 0.02) }
+    print("FAIL \(what)"); exit(1)
+}
+
+let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rz-smoke-\(getpid())")
+let core = Core(dataDir: dir.path)
+
+// Desktop over VNC, against the built-in test server.
+let port = try startTestVncServer(port: 0)
+let vncHost = Host(id: newHostId(), name: "Test screen", address: "127.0.0.1", tailnet: false, sshEnabled: false,
+                   sshPort: 22, sshUser: "", desktop: .vnc, desktopPort: port, desktopUser: "")
+try core.saveHost(host: vncHost)
+wait("host saved and listed") { core.hosts().contains { $0.id == vncHost.id } }
+let d = Desk()
+let desktop = try core.openDesktop(host: vncHost, password: nil, width: 1280, height: 800, view: d)
+wait("desktop size reported") { d.lock.withLock { d.size != nil } }
+wait("desktop frames arrive") { d.lock.withLock { d.frames > 3 } }
+desktop.pointer(x: 100, y: 100, buttons: 1)
+desktop.pointer(x: 100, y: 100, buttons: 0)
+desktop.key(hidUsage: 0x04, text: "a", down: true)
+desktop.key(hidUsage: 0x04, text: "a", down: false)
+desktop.setClipboard(text: "hello")
+wait("clipboard comes back") { d.lock.withLock { d.clip == "echo: hello" } }
+desktop.close()
+print("     \(d.frames) frames, \(d.bytes / 1024) KiB of pixels")
+
+// Terminal over SSH, if a test sshd is up.
+let env = ProcessInfo.processInfo.environment
+if let addr = env["RZ_TEST_SSH_ADDR"], let user = env["RZ_TEST_SSH_USER"], let keyPath = env["RZ_TEST_SSH_KEY"] {
+    let parts = addr.split(separator: ":")
+    let key = try String(contentsOfFile: keyPath, encoding: .utf8)
+    let h = Host(id: newHostId(), name: "sshd", address: String(parts[0]), tailnet: false, sshEnabled: true,
+                 sshPort: UInt16(parts[1])!, sshUser: user, desktop: .none, desktopPort: 0, desktopUser: "")
+    let t = Term()
+    do {
+        _ = try core.openTerminal(host: h, password: nil, privateKey: key, cols: 80, rows: 24, view: t)
+        print("FAIL first connection should ask to trust the host key"); exit(1)
+    } catch CoreError.UnknownIdentity(let endpoint, let fp) {
+        print("ok   unknown host key reported: \(endpoint) \(fp)")
+        try core.trust(endpoint: endpoint, fingerprint: fp)
+    }
+    let term = try core.openTerminal(host: h, password: nil, privateKey: key, cols: 80, rows: 24, view: t)
+    term.resize(cols: 120, rows: 40)
+    term.write(data: Data("stty size; echo rz-$((40+2))\n".utf8))
+    wait("shell answers") { t.lock.withLock { t.text.contains("rz-42") } }
+    wait("resize reached the pty") { t.lock.withLock { t.text.contains("40 120") } }
+    term.write(data: Data("exit\n".utf8))
+    wait("session closes") { t.lock.withLock { t.closedReason != nil } }
+} else {
+    print("skip terminal (run scripts/test-sshd.sh and export its variables)")
+}
+try? FileManager.default.removeItem(at: dir)
+print("smoke test passed")

@@ -4,15 +4,25 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-anyhow = "1"
-ironrdp = { version = "0.17", features = ["session", "connector", "graphics"] }
-ironrdp-blocking = "0.10"
+ironrdp-blocking = "0.12"
+ironrdp-connector = "0.12"
+ironrdp-core = "0.3"
+ironrdp-displaycontrol = "0.10"
+ironrdp-dvc = "0.10"
+ironrdp-egfx = "0.5"
+ironrdp-graphics = "0.11"
+ironrdp-input = "0.9"
+ironrdp-pdu = "0.11"
+ironrdp-session = "0.13"
+rz-common = { version = "0.1.0", path = "../rz-common" }
 sha2 = "0.10"
-sspi = { version = "0.21", features = ["network_client"] }
+sspi = { version = "0.23", features = ["network_client"] }
+thiserror = "2"
 tokio-rustls = "0.26"
 x509-cert = { version = "0.2", default-features = false, features = ["std"] }
 
 [dev-dependencies]
+anyhow = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 rcgen = "0.13"
 rpassword = "7"

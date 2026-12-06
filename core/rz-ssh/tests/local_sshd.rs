@@ -1,0 +1,81 @@
+//! End-to-end against a throwaway sshd started by `scripts/test-sshd.sh`.
+//! Skipped (passes trivially) when RZ_TEST_SSH_ADDR is not set.
+
+use rz_common::{NewKeyPolicy, Socket, TrustError, TrustOutcome, TrustStore};
+use rz_ssh::{SshAuth, SshError, SshOptions, TerminalSink, connect};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+struct Collect(Mutex<Vec<u8>>, mpsc::Sender<()>);
+impl TerminalSink for Collect {
+    fn on_data(&self, d: Vec<u8>) {
+        self.0.lock().unwrap().extend(d);
+        let _ = self.1.send(());
+    }
+    fn on_closed(&self, _: Option<String>) {
+        let _ = self.1.send(());
+    }
+}
+
+fn env() -> Option<(String, String, String)> {
+    Some((
+        std::env::var("RZ_TEST_SSH_ADDR").ok()?,
+        std::env::var("RZ_TEST_SSH_USER").ok()?,
+        std::fs::read_to_string(std::env::var("RZ_TEST_SSH_KEY").ok()?).ok()?,
+    ))
+}
+
+#[test]
+fn shell_round_trip_with_host_key_pinning() {
+    let Some((addr, user, pem)) = env() else {
+        eprintln!("RZ_TEST_SSH_ADDR not set; skipping");
+        return;
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let pins = std::env::temp_dir().join(format!("rz-ssh-pins-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&pins);
+    let store = Arc::new(TrustStore::open(pins.clone()));
+    let opts = |policy| SshOptions {
+        endpoint: addr.clone(),
+        user: user.clone(),
+        auth: SshAuth::Key { pem: pem.clone(), passphrase: None },
+        cols: 100,
+        rows: 30,
+        policy,
+    };
+    let sock = || Socket::connect_tcp(&addr, Duration::from_secs(5)).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let sink = Arc::new(Collect(Mutex::new(vec![]), tx));
+
+    // Unknown host, "ask first": refused with the fingerprint for the UI to show.
+    let fp = match connect(&rt, sock(), opts(NewKeyPolicy::AskFirst), store.clone(), sink.clone()) {
+        Err(SshError::Trust(TrustError::Unknown { fingerprint, .. })) => fingerprint,
+        Err(e) => panic!("expected Unknown, got {e}"),
+        Ok(_) => panic!("expected Unknown, got a session"),
+    };
+    assert!(fp.starts_with("SHA256:"), "{fp}");
+    // It matches what OpenSSH reports for the server's key.
+    if let Ok(pubkey) = std::env::var("RZ_TEST_SSH_HOSTKEY") {
+        let out = std::process::Command::new("ssh-keygen").args(["-lf", &pubkey]).output().unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains(&fp), "fingerprint differs from ssh-keygen");
+    }
+
+    // Person accepts → connects; the shell runs a command; resize doesn't break anything.
+    store.trust(&format!("ssh:{addr}"), &fp).unwrap();
+    let s = connect(&rt, sock(), opts(NewKeyPolicy::AskFirst), store.clone(), sink.clone()).unwrap();
+    assert_eq!(s.trust, TrustOutcome::Matched);
+    s.resize(120, 40);
+    s.write(b"stty size; echo rz-$((40+2))\n".to_vec());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = String::from_utf8_lossy(&sink.0.lock().unwrap()).to_string();
+        if text.contains("rz-42") {
+            assert!(text.contains("40 120"), "resize not applied: {text}");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "no command output: {text}");
+        let _ = rx.recv_timeout(Duration::from_millis(200));
+    }
+    s.close();
+    let _ = std::fs::remove_file(&pins);
+}

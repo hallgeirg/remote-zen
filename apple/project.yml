@@ -1,0 +1,51 @@
+# Xcode project for the Apple app (macOS, iOS, iPadOS). Generate with:
+#   scripts/build-core.sh && cd apple && xcodegen
+name: RemoteZen
+options:
+  bundleIdPrefix: app.remotezen
+  deploymentTarget:
+    iOS: "17.0"
+    macOS: "14.0"
+packages:
+  SwiftTerm:
+    url: https://github.com/migueldeicaza/SwiftTerm
+    # 1.19+ adds a build plugin that Xcode must approve; pinned below it until we decide.
+    exactVersion: 1.11.2
+targets:
+  RemoteZen:
+    type: application
+    supportedDestinations: [iOS, macOS]
+    sources:
+      - App
+      - Generated/rz_core.swift
+    dependencies:
+      - framework: RzCore.xcframework
+        embed: false
+      - package: SwiftTerm
+      - sdk: SystemConfiguration.framework
+      - sdk: Security.framework
+      - sdk: libresolv.tbd
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Remote Zen
+        LSApplicationCategoryType: public.app-category.developer-tools
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight, UIInterfaceOrientationPortraitUpsideDown]
+        NSLocalNetworkUsageDescription: Remote Zen connects to computers on your network for terminal and desktop sessions.
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
+    entitlements:
+      path: App/RemoteZen.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.network.client: true
+        com.apple.security.network.server: true
+    settings:
+      base:
+        SWIFT_VERSION: "5.0"
+        HEADER_SEARCH_PATHS: $(PROJECT_DIR)/Generated
+        OTHER_LDFLAGS: [-lresolv, -lz]
+        CODE_SIGN_STYLE: Automatic
+        ENABLE_HARDENED_RUNTIME: YES
+        "OTHER_LDFLAGS[sdk=macosx*]": [-lresolv, -lz, -framework, IOKit]

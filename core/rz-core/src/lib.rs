@@ -1,0 +1,485 @@
+//! The one library every Remote Zen app links: saved hosts, the embedded
+//! tailnet node, the trust store, and terminal/desktop sessions. Exposed to
+//! Swift (and later other languages) through UniFFI.
+
+use rz_common::{NewKeyPolicy, Socket, TrustError, TrustStore};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+uniffi::setup_scaffolding!();
+
+// ------------------------------------------------------------------ errors
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum CoreError {
+    /// First connection to a machine not reached through Tailscale: show the
+    /// fingerprint and call `Core::trust` if the person accepts.
+    #[error("first connection to {endpoint}")]
+    UnknownIdentity { endpoint: String, fingerprint: String },
+    /// The machine presents a different key or certificate than last time.
+    #[error("the identity of {endpoint} changed")]
+    IdentityChanged { endpoint: String, pinned: String, presented: String },
+    #[error("{message}")]
+    AuthFailed { message: String },
+    #[error("{message}")]
+    Connection { message: String },
+}
+
+impl From<TrustError> for CoreError {
+    fn from(e: TrustError) -> Self {
+        match e {
+            TrustError::Unknown { endpoint, fingerprint } => CoreError::UnknownIdentity { endpoint, fingerprint },
+            TrustError::Changed { endpoint, pinned, presented } => CoreError::IdentityChanged { endpoint, pinned, presented },
+            TrustError::Storage(m) => CoreError::Connection { message: m },
+        }
+    }
+}
+
+fn conn<E: std::fmt::Display>(e: E) -> CoreError {
+    CoreError::Connection { message: e.to_string() }
+}
+
+// ------------------------------------------------------------------ hosts
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+pub enum DesktopKind {
+    None,
+    Vnc,
+    Rdp,
+}
+
+/// A saved machine. One record, two ways in: Terminal (SSH) and Desktop (VNC/RDP).
+/// Passwords are not stored here; the app keeps them in the Keychain by `id`.
+#[derive(Clone, Debug, Serialize, Deserialize, uniffi::Record)]
+pub struct Host {
+    pub id: String,
+    pub name: String,
+    /// Host name or IP the person typed, or the MagicDNS name for tailnet machines.
+    pub address: String,
+    /// Set when the machine is on the tailnet: connect through the embedded node.
+    pub tailnet: bool,
+    pub ssh_enabled: bool,
+    pub ssh_port: u16,
+    pub ssh_user: String,
+    pub desktop: DesktopKind,
+    pub desktop_port: u16,
+    /// macOS account (VNC to a Mac) or RDP user. Empty for VNC-password servers.
+    pub desktop_user: String,
+}
+
+#[uniffi::export]
+pub fn new_host_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+// ------------------------------------------------------------------ tailnet
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct TailnetStatus {
+    /// NoState, NeedsLogin, Starting, Running, Stopped… (Tailscale's backend states)
+    pub state: String,
+    pub auth_url: Option<String>,
+    pub self_name: Option<String>,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct TailnetPeer {
+    /// Display name: the device's host name, or its MagicDNS label when the
+    /// device reports something useless ("localhost" on iOS).
+    pub name: String,
+    pub dns_name: String,
+    pub os: String,
+    pub online: bool,
+    pub ip: Option<String>,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct Services {
+    pub ssh: bool,
+    pub rdp: bool,
+    pub vnc: bool,
+}
+
+// ------------------------------------------------------------------ views (implemented in Swift)
+
+/// Terminal output goes here. Called from a background thread.
+#[uniffi::export(with_foreign)]
+pub trait TerminalOutput: Send + Sync {
+    fn output(&self, data: Vec<u8>);
+    fn closed(&self, reason: Option<String>);
+}
+
+/// Remote desktop pictures go here. Called from a background thread.
+#[uniffi::export(with_foreign)]
+pub trait DesktopOutput: Send + Sync {
+    fn resized(&self, width: u32, height: u32);
+    /// BGRA pixels, `w * 4` bytes per row.
+    fn frame(&self, x: u32, y: u32, w: u32, h: u32, bgra: Vec<u8>);
+    fn clipboard(&self, text: String);
+    fn closed(&self, reason: Option<String>);
+}
+
+struct TermAdapter(Arc<dyn TerminalOutput>);
+impl rz_ssh::TerminalSink for TermAdapter {
+    fn on_data(&self, d: Vec<u8>) {
+        self.0.output(d)
+    }
+    fn on_closed(&self, r: Option<String>) {
+        self.0.closed(r)
+    }
+}
+
+struct DeskAdapter(Arc<dyn DesktopOutput>);
+impl rz_common::FrameSink for DeskAdapter {
+    fn on_resize(&self, w: u32, h: u32) {
+        self.0.resized(w, h)
+    }
+    fn on_frame(&self, x: u32, y: u32, w: u32, h: u32, px: Vec<u8>) {
+        self.0.frame(x, y, w, h, px)
+    }
+    fn on_clipboard(&self, t: String) {
+        self.0.clipboard(t)
+    }
+    fn on_closed(&self, r: Option<String>) {
+        self.0.closed(r)
+    }
+}
+
+// ------------------------------------------------------------------ core
+
+#[derive(uniffi::Object)]
+pub struct Core {
+    dir: PathBuf,
+    hosts: Mutex<Vec<Host>>,
+    trust: Arc<TrustStore>,
+    rt: tokio::runtime::Runtime,
+    tailnet: Mutex<Option<Arc<rz_net::Node>>>,
+}
+
+#[uniffi::export]
+impl Core {
+    /// `data_dir`: where hosts, pins and the tailnet identity live (the app's
+    /// Application Support folder).
+    #[uniffi::constructor]
+    pub fn new(data_dir: String) -> Arc<Core> {
+        let dir = PathBuf::from(data_dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let hosts = std::fs::read(dir.join("hosts.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        Arc::new(Core {
+            trust: Arc::new(TrustStore::open(dir.join("trust.txt"))),
+            hosts: Mutex::new(hosts),
+            rt: tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime"),
+            tailnet: Mutex::new(None),
+            dir,
+        })
+    }
+
+    // ---- hosts
+
+    pub fn hosts(&self) -> Vec<Host> {
+        self.hosts.lock().unwrap().clone()
+    }
+
+    /// Adds the host, or replaces the one with the same id.
+    pub fn save_host(&self, host: Host) -> Result<(), CoreError> {
+        let mut hs = self.hosts.lock().unwrap();
+        match hs.iter_mut().find(|h| h.id == host.id) {
+            Some(h) => *h = host,
+            None => hs.push(host),
+        }
+        self.write_hosts(&hs)
+    }
+
+    pub fn delete_host(&self, id: String) -> Result<(), CoreError> {
+        let mut hs = self.hosts.lock().unwrap();
+        hs.retain(|h| h.id != id);
+        self.write_hosts(&hs)
+    }
+
+    // ---- trust
+
+    /// The person accepted this fingerprint (after `UnknownIdentity` or `IdentityChanged`).
+    pub fn trust(&self, endpoint: String, fingerprint: String) -> Result<(), CoreError> {
+        Ok(self.trust.trust(&endpoint, &fingerprint)?)
+    }
+
+    // ---- tailnet
+
+    /// Starts the app's own tailnet node (no VPN). Safe to call again.
+    pub fn tailnet_start(&self) -> Result<(), CoreError> {
+        let mut t = self.tailnet.lock().unwrap();
+        if t.is_some() {
+            return Ok(());
+        }
+        let dir = self.dir.join("tailscale");
+        std::fs::create_dir_all(&dir).map_err(conn)?;
+        let log = std::fs::File::create(dir.join("tailscale.log")).map_err(conn)?;
+        use std::os::fd::IntoRawFd;
+        let node = rz_net::Node::new(dir.to_str().unwrap_or("."), &device_name(), false, Some(log.into_raw_fd())).map_err(conn)?;
+        node.start().map_err(conn)?;
+        *t = Some(Arc::new(node));
+        Ok(())
+    }
+
+    pub fn tailnet_status(&self) -> TailnetStatus {
+        let Some(node) = self.tailnet.lock().unwrap().clone() else {
+            return TailnetStatus { state: "Off".into(), auth_url: None, self_name: None };
+        };
+        match node.status() {
+            Ok(st) => TailnetStatus {
+                state: st["BackendState"].as_str().unwrap_or("").to_string(),
+                auth_url: st["AuthURL"].as_str().filter(|s| !s.is_empty()).map(String::from),
+                self_name: st["Self"]["DNSName"].as_str().map(|s| s.trim_end_matches('.').to_string()).filter(|s| !s.is_empty()),
+            },
+            Err(e) => TailnetStatus { state: format!("Error: {e}"), auth_url: None, self_name: None },
+        }
+    }
+
+    pub fn tailnet_peers(&self) -> Vec<TailnetPeer> {
+        let Some(node) = self.tailnet.lock().unwrap().clone() else { return vec![] };
+        node.peers()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| {
+                let label = p.dns.split('.').next().unwrap_or("").to_string();
+                TailnetPeer {
+                    name: if p.name.is_empty() || p.name == "localhost" { label } else { p.name },
+                    dns_name: p.dns,
+                    os: p.os,
+                    online: p.online,
+                    ip: p.ips.first().cloned(),
+                }
+            })
+            .collect()
+    }
+
+    /// Which of SSH (22), RDP (3389), VNC (5900) answer on a tailnet machine. Takes up to 3 s.
+    pub fn tailnet_scan(&self, peer: TailnetPeer) -> Services {
+        let Some(node) = self.tailnet.lock().unwrap().clone() else { return Services { ssh: false, rdp: false, vnc: false } };
+        let Some(ip) = peer.ip else { return Services { ssh: false, rdp: false, vnc: false } };
+        let (tx, rx) = std::sync::mpsc::channel();
+        for port in [22u16, 3389, 5900] {
+            let (tx, node, addr) = (tx.clone(), node.clone(), format!("{ip}:{port}"));
+            std::thread::spawn(move || {
+                let _ = tx.send((port, node.dial(&addr).is_ok()));
+            });
+        }
+        drop(tx);
+        let mut s = Services { ssh: false, rdp: false, vnc: false };
+        let end = std::time::Instant::now() + Duration::from_secs(3);
+        while let Ok((port, ok)) = rx.recv_timeout(end.saturating_duration_since(std::time::Instant::now())) {
+            match port {
+                22 => s.ssh = ok,
+                3389 => s.rdp = ok,
+                _ => s.vnc = ok,
+            }
+        }
+        s
+    }
+
+    // ---- sessions (blocking: call from a background task)
+
+    pub fn open_terminal(
+        &self,
+        host: Host,
+        password: Option<String>,
+        private_key: Option<String>,
+        cols: u32,
+        rows: u32,
+        view: Arc<dyn TerminalOutput>,
+    ) -> Result<Arc<Terminal>, CoreError> {
+        let (socket, policy) = self.dial(&host, host.ssh_port)?;
+        let auth = match (private_key, password) {
+            (Some(pem), _) => rz_ssh::SshAuth::Key { pem, passphrase: None },
+            (None, Some(pw)) => rz_ssh::SshAuth::Password(pw),
+            (None, None) => return Err(CoreError::AuthFailed { message: "no password or key for this host".into() }),
+        };
+        let opts = rz_ssh::SshOptions {
+            endpoint: format!("{}:{}", host.address, host.ssh_port),
+            user: host.ssh_user.clone(),
+            auth,
+            cols,
+            rows,
+            policy,
+        };
+        match rz_ssh::connect(&self.rt, socket, opts, self.trust.clone(), Arc::new(TermAdapter(view))) {
+            Ok(s) => Ok(Arc::new(Terminal { s })),
+            Err(rz_ssh::SshError::Trust(t)) => Err(t.into()),
+            Err(rz_ssh::SshError::AuthFailed(u)) => Err(CoreError::AuthFailed { message: format!("wrong password or key for {u}") }),
+            Err(e) => Err(conn(e)),
+        }
+    }
+
+    pub fn open_desktop(&self, host: Host, password: Option<String>, width: u32, height: u32, view: Arc<dyn DesktopOutput>) -> Result<Arc<Desktop>, CoreError> {
+        let (socket, policy) = self.dial(&host, host.desktop_port)?;
+        let sink = Arc::new(DeskAdapter(view));
+        let password = password.unwrap_or_default();
+        match host.desktop {
+            DesktopKind::None => Err(conn("this host has no desktop set up")),
+            DesktopKind::Vnc => {
+                let creds = rz_vnc::Credentials { username: host.desktop_user.clone(), password };
+                match rz_vnc::VncSession::connect(socket, &creds, sink) {
+                    Ok(s) => Ok(Arc::new(Desktop { inner: DesktopInner::Vnc(s) })),
+                    Err(rz_vnc::VncError::AuthFailed(m)) => Err(CoreError::AuthFailed { message: m }),
+                    Err(e) => Err(conn(e)),
+                }
+            }
+            DesktopKind::Rdp => {
+                let opts = rz_rdp::RdpOptions {
+                    host: host.address.clone(),
+                    port: host.desktop_port,
+                    username: host.desktop_user.clone(),
+                    password,
+                    domain: None,
+                    width: width.clamp(640, 8192) as u16,
+                    height: height.clamp(480, 8192) as u16,
+                    policy,
+                };
+                match rz_rdp::connect(socket, opts, self.trust.clone(), sink) {
+                    Ok(s) => Ok(Arc::new(Desktop { inner: DesktopInner::Rdp(s) })),
+                    Err(rz_rdp::RdpError::Trust(t)) => Err(t.into()),
+                    Err(rz_rdp::RdpError::AuthFailed(m)) => Err(CoreError::AuthFailed { message: m }),
+                    Err(e) => Err(conn(e)),
+                }
+            }
+        }
+    }
+}
+
+impl Core {
+    fn write_hosts(&self, hs: &[Host]) -> Result<(), CoreError> {
+        let json = serde_json::to_vec_pretty(hs).map_err(conn)?;
+        std::fs::write(self.dir.join("hosts.json"), json).map_err(conn)
+    }
+
+    /// Opens the connection: through the embedded tailnet node when the host is a
+    /// tailnet machine and the node is running, otherwise directly (which also
+    /// covers the system Tailscale app). Over Tailscale, new identities are pinned
+    /// silently; elsewhere the person confirms them once.
+    fn dial(&self, host: &Host, port: u16) -> Result<(Socket, NewKeyPolicy), CoreError> {
+        let addr = format!("{}:{}", host.address, port);
+        if host.tailnet {
+            let node = self.tailnet.lock().unwrap().clone();
+            if let Some(node) = node {
+                if self.tailnet_status().state == "Running" {
+                    let s = node.dial(&addr).map_err(|e| conn(format!("{addr} via Tailscale: {e}")))?;
+                    return Ok((Socket::Unix(s), NewKeyPolicy::PinSilently));
+                }
+            }
+        }
+        let s = Socket::connect_tcp(&addr, Duration::from_secs(10)).map_err(|e| conn(format!("{addr}: {e}")))?;
+        let via_tailscale = host.tailnet || host.address.ends_with(".ts.net") || is_cgnat_tailscale(&host.address);
+        Ok((s, if via_tailscale { NewKeyPolicy::PinSilently } else { NewKeyPolicy::AskFirst }))
+    }
+}
+
+fn is_cgnat_tailscale(a: &str) -> bool {
+    match a.parse::<std::net::Ipv4Addr>() {
+        Ok(ip) => {
+            let o = ip.octets();
+            o[0] == 100 && (64..128).contains(&o[1])
+        }
+        Err(_) => a.starts_with("fd7a:115c:a1e0:"),
+    }
+}
+
+fn device_name() -> String {
+    let n = std::process::Command::new("hostname").arg("-s").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    match n {
+        Some(n) if !n.is_empty() && n != "localhost" => format!("remote-zen-{n}"),
+        _ => "remote-zen".into(),
+    }
+}
+
+// ------------------------------------------------------------------ session objects
+
+#[derive(uniffi::Object)]
+pub struct Terminal {
+    s: rz_ssh::SshSession,
+}
+
+#[uniffi::export]
+impl Terminal {
+    pub fn write(&self, data: Vec<u8>) {
+        self.s.write(data)
+    }
+    pub fn resize(&self, cols: u32, rows: u32) {
+        self.s.resize(cols, rows)
+    }
+    pub fn close(&self) {
+        self.s.close()
+    }
+}
+
+enum DesktopInner {
+    Vnc(rz_vnc::VncSession),
+    Rdp(rz_rdp::RdpSession),
+}
+
+#[derive(uniffi::Object)]
+pub struct Desktop {
+    inner: DesktopInner,
+}
+
+#[uniffi::export]
+impl Desktop {
+    /// Pointer position in remote pixels; `buttons` per rz_common::buttons (1 left, 2 middle, 4 right, 8/16 wheel).
+    pub fn pointer(&self, x: u16, y: u16, buttons: u8) {
+        match &self.inner {
+            DesktopInner::Vnc(s) => {
+                let _ = s.pointer(x, y, buttons);
+            }
+            DesktopInner::Rdp(s) => s.pointer(x, y, buttons),
+        }
+    }
+    /// A key as a USB HID usage, with the text it types on the local layout.
+    pub fn key(&self, hid_usage: u16, text: Option<String>, down: bool) {
+        match &self.inner {
+            DesktopInner::Vnc(s) => {
+                let _ = s.key(hid_usage, text.as_deref(), down);
+            }
+            DesktopInner::Rdp(s) => s.key(hid_usage, text, down),
+        }
+    }
+    pub fn type_text(&self, text: String) {
+        match &self.inner {
+            DesktopInner::Vnc(s) => {
+                let _ = s.type_text(&text);
+            }
+            DesktopInner::Rdp(s) => s.type_text(text),
+        }
+    }
+    pub fn set_clipboard(&self, text: String) {
+        if let DesktopInner::Vnc(s) = &self.inner {
+            let _ = s.set_clipboard(&text);
+        }
+    }
+    pub fn resize(&self, width: u32, height: u32) {
+        if let DesktopInner::Rdp(s) = &self.inner {
+            s.resize(width, height)
+        }
+    }
+    pub fn close(&self) {
+        match &self.inner {
+            DesktopInner::Vnc(s) => s.close(),
+            DesktopInner::Rdp(s) => s.close(),
+        }
+    }
+}
+
+// ------------------------------------------------------------------ dev helpers
+
+/// Starts the built-in test VNC server on 127.0.0.1:`port` (0 = any) and
+/// returns the port. For trying the desktop view without a real machine.
+#[uniffi::export]
+pub fn start_test_vnc_server(port: u16) -> Result<u16, CoreError> {
+    let s = rz_vnc::fake_server::FakeServer::start(port, 1280, 800, None).map_err(conn)?;
+    let p = s.port;
+    std::mem::forget(s);
+    Ok(p)
+}

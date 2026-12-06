@@ -1,7 +1,8 @@
 //! The trust model without a real RDP server: a local TLS server with a
 //! self-signed certificate, like the one GNOME Remote Desktop generates.
 
-use rz_rdp::{NewCertPolicy, TrustOutcome, pinned_tls_config};
+use rz_common::{NewKeyPolicy as NewCertPolicy, TrustError, TrustOutcome, TrustStore};
+use rz_rdp::pinned_tls_config;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -37,12 +38,17 @@ fn serve(c: &ServerCert) -> u16 {
 }
 
 fn handshake(port: u16, policy: NewCertPolicy, pins: &std::path::Path) -> Result<TrustOutcome, String> {
-    let (cfg, outcome) = pinned_tls_config("fedora:3389".into(), policy, pins.to_path_buf()).unwrap();
+    let store = Arc::new(TrustStore::open(pins.to_path_buf()));
+    let (cfg, slot) = pinned_tls_config("rdp:fedora:3389".into(), policy, store);
     let tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     let sn = rustls::pki_types::ServerName::try_from("fedora").unwrap();
     let mut s = rustls::StreamOwned::new(rustls::ClientConnection::new(Arc::new(cfg), sn).unwrap(), tcp);
-    s.write_all(b"x").and_then(|_| s.flush()).map_err(|e| e.to_string())?;
-    Ok(outcome.lock().unwrap().take().expect("verifier ran"))
+    let _ = s.write_all(b"x").and_then(|_| s.flush());
+    match slot.lock().unwrap().take().expect("verifier ran") {
+        Ok(t) => Ok(t),
+        Err(e @ TrustError::Changed { .. }) => Err(format!("changed: {e}")),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 #[test]
@@ -55,7 +61,7 @@ fn pins_silently_over_tailnet_then_matches_then_rejects_a_changed_cert() {
     assert_eq!(handshake(serve(&grd), NewCertPolicy::PinSilently, &pins), Ok(TrustOutcome::NewlyPinned));
 
     // 2nd connection, same certificate, even under the "ask" policy: matched, no prompt.
-    assert_eq!(handshake(serve(&grd), NewCertPolicy::Ask, &pins), Ok(TrustOutcome::Matched));
+    assert_eq!(handshake(serve(&grd), NewCertPolicy::AskFirst, &pins), Ok(TrustOutcome::Matched));
 
     // 3rd connection, the server now presents a different certificate: hard failure.
     let err = handshake(serve(&new_cert()), NewCertPolicy::PinSilently, &pins).unwrap_err();
