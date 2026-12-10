@@ -26,3 +26,4 @@ anyhow = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 rcgen = "0.13"
 rpassword = "7"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }

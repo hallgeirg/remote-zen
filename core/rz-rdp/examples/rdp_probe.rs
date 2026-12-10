@@ -20,8 +20,10 @@ struct Pic {
     closed: Option<Option<String>>,
 }
 struct Sink(Mutex<Pic>);
+static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 impl FrameSink for Sink {
     fn on_resize(&self, w: u32, h: u32) {
+        eprintln!("[{:>6} ms] resize {w}x{h}", T0.get().map_or(0, |t| t.elapsed().as_millis()));
         let mut p = self.0.lock().unwrap();
         p.size = (w, h);
         p.px = vec![0; (w * h * 4) as usize];
@@ -36,6 +38,9 @@ impl FrameSink for Sink {
             }
         }
         p.rects += 1;
+        if std::env::var_os("RZ_VERBOSE").is_some() {
+            eprintln!("[{:>6} ms] frame {x},{y} {w}x{h}", T0.get().map_or(0, |t| t.elapsed().as_millis()));
+        }
     }
     fn on_clipboard(&self, _: String) {}
     fn on_closed(&self, r: Option<String>) {
@@ -59,7 +64,12 @@ fn main() -> anyhow::Result<()> {
     let policy = if flag("--tailnet").is_some() { NewKeyPolicy::PinSilently } else { NewKeyPolicy::AskFirst };
 
     let sink = Arc::new(Sink(Mutex::new(Pic::default())));
+    if let Ok(filter) = std::env::var("RZ_LOG") {
+        // e.g. RZ_LOG=ironrdp_egfx=debug: IronRDP's own log, on stderr.
+        tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
+    }
     let t0 = Instant::now();
+    let _ = T0.set(t0);
     let opts = |policy| RdpOptions { host: host.clone(), port, username: username.clone(), password: password.clone(), domain: None, width: 1920, height: 1080, policy };
     let sock = || Socket::connect_tcp(&format!("{host}:{port}"), Duration::from_secs(10));
     let s = match connect(sock()?, opts(policy), store.clone(), sink.clone()) {
@@ -75,7 +85,19 @@ fn main() -> anyhow::Result<()> {
     };
     println!("certificate: {:?}", s.trust);
     println!("connected (TLS + NLA) in {:?}; desktop {}x{}", t0.elapsed(), s.desktop.0, s.desktop.1);
-    std::thread::sleep(Duration::from_secs(secs));
+    if flag("--wiggle").is_some() {
+        // Move the pointer in a slow circle, as a person would, so the screen changes.
+        let end = Instant::now() + Duration::from_secs(secs);
+        let mut a = 0f64;
+        while Instant::now() < end {
+            let (cx, cy) = (s.desktop.0 as f64 / 2.0, s.desktop.1 as f64 / 2.0);
+            s.pointer((cx + 600.0 * a.cos()) as u16, (cy + 350.0 * a.sin()) as u16, 0);
+            a += 0.05;
+            std::thread::sleep(Duration::from_millis(16));
+        }
+    } else {
+        std::thread::sleep(Duration::from_secs(secs));
+    }
     let p = sink.0.lock().unwrap();
     println!("{} rectangles in {secs}s; picture {}x{}", p.rects, p.size.0, p.size.1);
     if let Some(r) = &p.closed {

@@ -270,18 +270,15 @@ fn login_error(e: &ironrdp_connector::ConnectorError) -> RdpError {
     }
 }
 
-fn rgba_to_bgra(mut v: Vec<u8>) -> Vec<u8> {
-    for p in v.chunks_exact_mut(4) {
-        p.swap(0, 2);
-    }
-    v
-}
-
 fn run(res: ConnectionResult, mut framed: Framed<Tls>, rx: mpsc::Receiver<Input>, sink: &dyn FrameSink) -> Result<(), String> {
     let (w, h) = (res.desktop_size.width, res.desktop_size.height);
     let mut image = DecodedImage::new(PixelFormat::BgrA32, w, h);
     let factory = res.activation_factory.clone();
     sink.on_resize(w as u32, h as u32);
+    // The size the app was last told. IronRDP's session layer composites the
+    // graphics pipeline into `image` and resizes it on ResetGraphics (GNOME on a
+    // 4K screen: 3840x2160 right after login), so check before every update.
+    let mut shown = (w, h);
     let mut stage: ActiveStage = ActiveStageBuilder {
         static_channels: res.static_channels,
         user_channel_id: res.user_channel_id,
@@ -329,9 +326,9 @@ fn run(res: ConnectionResult, mut framed: Framed<Tls>, rx: mpsc::Receiver<Input>
             let events = input.apply(ops);
             if !events.is_empty() {
                 let outs = stage.process_fastpath_input(&mut image, &events).map_err(|e| e.to_string())?;
-                match handle(outs, &mut framed, &image, sink)? {
+                match handle(outs, &mut framed, &image, &mut shown, sink)? {
                     Flow::Go => {}
-                    Flow::Reactivate => reactivate(&factory, &mut framed, &mut stage, &mut image, sink)?,
+                    Flow::Reactivate => reactivate(&factory, &mut framed, &mut stage, &mut image, &mut shown, sink)?,
                 }
             }
         }
@@ -343,24 +340,9 @@ fn run(res: ConnectionResult, mut framed: Framed<Tls>, rx: mpsc::Receiver<Input>
             Err(e) => return Err(format!("connection lost: {e}")),
         };
         let outs = stage.process(&mut image, action, &payload, None).map_err(|e| e.to_string())?;
-        match handle(outs, &mut framed, &image, sink)? {
+        match handle(outs, &mut framed, &image, &mut shown, sink)? {
             Flow::Go => {}
-            Flow::Reactivate => reactivate(&factory, &mut framed, &mut stage, &mut image, sink)?,
-        }
-
-        // 3. Graphics-pipeline output (GNOME's normal path).
-        if let Some(mut gfx) = stage.get_dvc_mut::<GraphicsPipelineClient>() {
-            let gfx = gfx.processor_mut();
-            if let Some((nw, nh)) = gfx.take_output_reset() {
-                sink.on_resize(nw as u32, nh as u32);
-            }
-            for u in gfx.drain_output() {
-                let r = u.region;
-                let (rw, rh) = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
-                if rw > 0 && rh > 0 {
-                    sink.on_frame(r.left as u32, r.top as u32, rw, rh, rgba_to_bgra(u.data));
-                }
-            }
+            Flow::Reactivate => reactivate(&factory, &mut framed, &mut stage, &mut image, &mut shown, sink)?,
         }
     }
 }
@@ -392,6 +374,7 @@ fn reactivate(
     framed: &mut Framed<Tls>,
     stage: &mut ActiveStage,
     image: &mut DecodedImage,
+    shown: &mut (u16, u16),
     sink: &dyn FrameSink,
 ) -> Result<(), String> {
     use ironrdp_connector::Sequence as _;
@@ -437,15 +420,26 @@ fn reactivate(
     if (desktop_size.width, desktop_size.height) != (image.width(), image.height()) {
         *image = DecodedImage::new(PixelFormat::BgrA32, desktop_size.width, desktop_size.height);
         sink.on_resize(desktop_size.width as u32, desktop_size.height as u32);
+        *shown = (desktop_size.width, desktop_size.height);
     }
     Ok(())
 }
 
-fn handle(outs: Vec<ActiveStageOutput>, framed: &mut Framed<Tls>, image: &DecodedImage, sink: &dyn FrameSink) -> Result<Flow, String> {
+fn handle(
+    outs: Vec<ActiveStageOutput>,
+    framed: &mut Framed<Tls>,
+    image: &DecodedImage,
+    shown: &mut (u16, u16),
+    sink: &dyn FrameSink,
+) -> Result<Flow, String> {
     for o in outs {
         match o {
             ActiveStageOutput::ResponseFrame(f) => framed.write_all(&f).map_err(|e| e.to_string())?,
             ActiveStageOutput::GraphicsUpdate(r) => {
+                if (image.width(), image.height()) != *shown {
+                    *shown = (image.width(), image.height());
+                    sink.on_resize(shown.0 as u32, shown.1 as u32);
+                }
                 let (x, y) = (r.left as usize, r.top as usize);
                 let (w, h) = ((r.right - r.left + 1) as usize, (r.bottom - r.top + 1) as usize);
                 let stride = image.stride();
