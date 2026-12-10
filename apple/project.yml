@@ -32,10 +32,9 @@ targets:
         LSApplicationCategoryType: public.app-category.developer-tools
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight, UIInterfaceOrientationPortraitUpsideDown]
-        # The app ships its own standard encryption (SSH via russh, TLS via rustls).
-        # Until App Store Connect has approved the app's encryption declaration,
-        # the key is left out (each build asks); then add
-        # ITSAppUsesNonExemptEncryption: true and ITSEncryptionExportComplianceCode.
+        # The app ships standard encryption only (SSH via russh, TLS via rustls), not
+        # for France: App Store Connect records that as exempt (answered 2026-12-10).
+        ITSAppUsesNonExemptEncryption: false
         NSLocalNetworkUsageDescription: Remote Zen connects to computers on your network for terminal and desktop sessions.
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: true

@@ -56,7 +56,7 @@ Builds the core, archives, signs, uploads with the App Store Connect API key and
 - The Mac is archived signed (so the sandbox entitlements are in it) with the "Remote Zen Mac App Store" profile, and exported as a .pkg signed with the Mac Installer certificate. Mac builds are Apple silicon only, like the core.
 - Certificates and profiles expire 2027-12-03.
 - Everyday builds still sign ad-hoc.
-- Encryption: the app ships its own standard SSH/TLS crypto. Until App Store Connect has approved its encryption declaration, `ITSAppUsesNonExemptEncryption` is left out and each build asks; then add it (YES) with `ITSEncryptionExportComplianceCode` (see `apple/project.yml`).
+- Encryption: standard algorithms only, not for France, which App Store Connect records as exempt; `ITSAppUsesNonExemptEncryption` is NO, so builds don't ask.
 - The icon is drawn by `apple/tools/make-icon.swift`.
 
 ## Not tested yet (needs your machines or your logins)
