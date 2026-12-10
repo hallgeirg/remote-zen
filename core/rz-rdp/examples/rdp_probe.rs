@@ -53,7 +53,7 @@ fn main() -> anyhow::Result<()> {
     let flag = |n: &str| args.iter().position(|a| a == n);
     let value = |n: &str| flag(n).and_then(|i| args.get(i + 1)).cloned();
     let pos: Vec<&String> = args.iter().enumerate()
-        .filter(|(i, a)| !a.starts_with("--") && !(*i > 0 && matches!(args[i - 1].as_str(), "--port" | "--seconds" | "--drag" | "--to")))
+        .filter(|(i, a)| !a.starts_with("--") && !(*i > 0 && matches!(args[i - 1].as_str(), "--port" | "--seconds" | "--drag" | "--to" | "--dblclick" | "--step")))
         .map(|(_, a)| a).collect();
     let host = pos.first().context("usage: rdp_probe <host> <username> [--port N] [--tailnet] [--seconds N]")?.to_string();
     let username = pos.get(1).context("username required")?.to_string();
@@ -85,7 +85,52 @@ fn main() -> anyhow::Result<()> {
     };
     println!("certificate: {:?}", s.trust);
     println!("connected (TLS + NLA) in {:?}; desktop {}x{}", t0.elapsed(), s.desktop.0, s.desktop.1);
-    if let Some(at) = value("--drag") {
+    if let Some(at) = value("--step") {
+        // Press at x,y, hold, jump 200 px right in one event, hold, jump back, release.
+        let (x, y) = at.split_once(',').context("--step x,y")?;
+        let (x, y): (u16, u16) = (x.parse()?, y.parse()?);
+        let ms = |n| std::thread::sleep(Duration::from_millis(n));
+        let now = || T0.get().map_or(0, |t| t.elapsed().as_millis());
+        s.pointer(x, y, 0);
+        ms(300);
+        s.pointer(x, y, 1);
+        for i in 0..20 {
+            s.pointer(x + i, y, 1); // start the window grab
+            ms(16);
+        }
+        ms(1500);
+        for (from, to, what) in [(x + 20, x + 220, "right"), (x + 220, x + 20, "back")] {
+            eprintln!("[{:>6} ms] step {what}", now());
+            for i in 1..=10u16 {
+                let p = if to > from { from + (to - from) * i / 10 } else { from - (from - to) * i / 10 };
+                s.pointer(p, y, 1);
+                ms(5);
+            }
+            eprintln!("[{:>6} ms] step {what} done", now());
+            ms(2000);
+        }
+        s.pointer(x, y, 0);
+        ms(500);
+    } else if flag("--ctrl-w").is_some() {
+        // Close the focused tab or window.
+        s.key(0xE0, None, true);
+        s.key(0x1A, None, true);
+        s.key(0x1A, None, false);
+        s.key(0xE0, None, false);
+        std::thread::sleep(Duration::from_secs(secs));
+    } else if let Some(at) = value("--dblclick") {
+        let (x, y) = at.split_once(',').context("--dblclick x,y")?;
+        let (x, y): (u16, u16) = (x.parse()?, y.parse()?);
+        s.pointer(x, y, 0);
+        std::thread::sleep(Duration::from_millis(100));
+        for _ in 0..2 {
+            s.pointer(x, y, 1);
+            std::thread::sleep(Duration::from_millis(60));
+            s.pointer(x, y, 0);
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        std::thread::sleep(Duration::from_secs(secs));
+    } else if let Some(at) = value("--drag") {
         // Drag (a window's title bar) at x,y left and right, as a person would, and put it back.
         let (x, y) = at.split_once(',').context("--drag x,y")?;
         let (x, y): (f64, u16) = (x.parse()?, y.parse()?);
@@ -95,19 +140,30 @@ fn main() -> anyhow::Result<()> {
         s.pointer(x as u16, y, 1);
         std::thread::sleep(Duration::from_millis(100));
         // --to x2: move it there in a straight line instead (to put a window back).
-        let to: Option<f64> = value("--to").map(|v| v.parse()).transpose()?;
+        let to: Option<(f64, f64)> = match value("--to") {
+            Some(v) => Some(match v.split_once(',') {
+                Some((a, b)) => (a.parse()?, b.parse()?),
+                None => (v.parse()?, y as f64),
+            }),
+            None => None,
+        };
         while start.elapsed() < Duration::from_secs(secs) {
             let t = start.elapsed().as_secs_f64();
-            let px = match to {
-                Some(x2) => x + (x2 - x) * (t / secs as f64).min(1.0),
-                None => x + 300.0 * (t * 1.5).sin(),
+            let (px, py) = match to {
+                Some((x2, y2)) => {
+                    let k = (t / secs as f64).min(1.0);
+                    (x + (x2 - x) * k, y as f64 + (y2 - y as f64) * k)
+                }
+                None => (x + 300.0 * (t * 1.5).sin(), y as f64),
             };
-            s.pointer(px as u16, y, 1);
+            s.pointer(px as u16, py as u16, 1);
             std::thread::sleep(Duration::from_millis(16));
         }
-        let x = to.unwrap_or(x);
+        let (x, y) = to.map_or((x, y), |(a, b)| (a, b as u16));
         s.pointer(x as u16, y, 1);
-        std::thread::sleep(Duration::from_millis(300));
+        // Hold still: pictures that still arrive now were queued behind the motion (the lag).
+        eprintln!("[{:>6} ms] pointer stopped", T0.get().map_or(0, |t| t.elapsed().as_millis()));
+        std::thread::sleep(Duration::from_millis(3000));
         s.pointer(x as u16, y, 0);
         std::thread::sleep(Duration::from_millis(500));
     } else if flag("--wiggle").is_some() {

@@ -117,6 +117,10 @@ pub trait DesktopOutput: Send + Sync {
     fn resized(&self, width: u32, height: u32);
     /// BGRA pixels, `w * 4` bytes per row.
     fn frame(&self, x: u32, y: u32, w: u32, h: u32, bgra: Vec<u8>);
+    /// BGRA pixels read in place: `address` is the rectangle's top-left pixel, rows
+    /// are `stride` bytes apart, and the memory is only valid during the call (copy
+    /// it into the texture there). Spares the copies a `Vec` costs across the bridge.
+    fn frame_in_place(&self, x: u32, y: u32, w: u32, h: u32, address: u64, stride: u32);
     fn clipboard(&self, text: String);
     fn closed(&self, reason: Option<String>);
 }
@@ -138,6 +142,9 @@ impl rz_common::FrameSink for DeskAdapter {
     }
     fn on_frame(&self, x: u32, y: u32, w: u32, h: u32, px: Vec<u8>) {
         self.0.frame(x, y, w, h, px)
+    }
+    fn on_frame_in_place(&self, x: u32, y: u32, w: u32, h: u32, bgra: &[u8], stride: usize) {
+        self.0.frame_in_place(x, y, w, h, bgra.as_ptr() as u64, stride as u32)
     }
     fn on_clipboard(&self, t: String) {
         self.0.clipboard(t)

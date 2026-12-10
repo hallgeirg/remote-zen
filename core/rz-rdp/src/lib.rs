@@ -29,6 +29,7 @@ use rz_common::keymap::hid_to_scancode;
 use rz_common::{FrameSink, NewKeyPolicy, Socket, TrustError, TrustOutcome, TrustStore, buttons, fingerprint};
 use std::io::Write as _;
 use std::sync::mpsc;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_rustls::rustls;
@@ -268,10 +269,16 @@ pub fn connect(socket: Socket, o: RdpOptions, store: Arc<TrustStore>, sink: Arc<
     };
 
     let desktop = (res.desktop_size.width, res.desktop_size.height);
-    framed.get_inner_mut().0.sock.set_read_timeout(Some(Duration::from_millis(15)))?;
-    let (tx, rx) = mpsc::channel();
+    framed.get_inner_mut().0.sock.set_read_timeout(Some(IO_POLL))?;
+    let (tx, app_rx) = mpsc::channel();
+    let (dec_tx, dec_rx) = mpsc::channel();
+    let (out_tx, out_rx) = mpsc::channel();
+    let ids = Arc::new(ChannelIds { user: AtomicU16::new(res.user_channel_id), message: res.message_channel_id });
+    let io_ids = ids.clone();
+    std::thread::Builder::new().name("rz-rdp-io".into()).spawn(move || io_loop(framed, app_rx, dec_tx, out_rx, &io_ids))?;
     std::thread::Builder::new().name("rz-rdp-session".into()).spawn(move || {
-        let reason = run(res, framed, rx, sink.as_ref()).err().map(explain);
+        let link = Link { rx: dec_rx, tx: out_tx };
+        let reason = run(res, &link, &ids, sink.as_ref()).err().map(explain);
         sink.on_closed(reason);
     })?;
     Ok(RdpSession { tx: Mutex::new(tx), trust, desktop })
@@ -305,7 +312,143 @@ fn login_error(e: &ironrdp_connector::ConnectorError) -> RdpError {
     }
 }
 
-fn run(res: ConnectionResult, mut framed: Framed<Tls>, rx: mpsc::Receiver<Input>, sink: &dyn FrameSink) -> Result<(), String> {
+/// How often the network thread looks for something to send while no data arrives.
+const IO_POLL: Duration = Duration::from_millis(4);
+
+/// What the network thread hands the session thread.
+enum In {
+    Pdu(ironrdp_pdu::Action, Vec<u8>, Option<ironrdp_core::MonotonicInstant>),
+    Resize(u32, u32),
+    Close,
+    Lost(String),
+}
+
+/// The session thread's side of the connection: PDUs in, frames out.
+struct Link {
+    rx: mpsc::Receiver<In>,
+    tx: mpsc::Sender<Vec<u8>>,
+}
+impl Link {
+    fn send(&self, frame: Vec<u8>) -> Result<(), String> {
+        self.tx.send(frame).map_err(|_| "connection lost".to_string())
+    }
+}
+
+/// MCS channels the network thread needs for its own replies (the user channel
+/// changes when the server restarts the session).
+struct ChannelIds {
+    user: AtomicU16,
+    message: Option<u16>,
+}
+
+/// The network thread. It owns the connection and never decodes, so it answers at
+/// once: input goes out as it arrives, and so do the replies to the server's
+/// round-trip-time pings. GNOME sizes how many pictures it sends ahead of the
+/// client's frame acknowledgements from that round-trip time; when one thread also
+/// decoded, a ping waited behind every queued picture, the "round trip" grew with
+/// the queue, GNOME allowed more pictures in flight, and the screen fell seconds
+/// behind the mouse whenever decoding could not keep up (large windows at 4K).
+/// Everything else goes to the session thread in order; its frame acknowledgements
+/// still go out only after a picture is decoded, which is what paces the server.
+fn io_loop(mut framed: Framed<Tls>, app: mpsc::Receiver<Input>, dec: mpsc::Sender<In>, out: mpsc::Receiver<Vec<u8>>, ids: &ChannelIds) {
+    let mut input = Database::new();
+    let mut prev_buttons = 0u8;
+    let mut app_open = true;
+    loop {
+        // 1. Frames from the session thread (acknowledgements, replies, shutdown).
+        loop {
+            match out.try_recv() {
+                Ok(f) => {
+                    if let Err(e) = framed.write_all(&f) {
+                        let _ = dec.send(In::Lost(format!("connection lost: {e}")));
+                        return;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => return, // the session has ended
+            }
+        }
+
+        // 2. Input from the app, straight to the server.
+        let mut events = Vec::new();
+        while app_open {
+            let ops: Vec<Operation> = match app.try_recv() {
+                Ok(Input::Pointer(x, y, b)) => {
+                    let ops = pointer_ops(x, y, b, prev_buttons);
+                    prev_buttons = b;
+                    ops
+                }
+                Ok(Input::Key(hid, text, down)) => key_ops(hid, text, down),
+                Ok(Input::Text(t)) => t.chars().flat_map(|c| [Operation::UnicodeKeyPressed(c), Operation::UnicodeKeyReleased(c)]).collect(),
+                Ok(Input::Resize(w, h)) => {
+                    let _ = dec.send(In::Resize(w, h));
+                    continue;
+                }
+                Ok(Input::Close) | Err(mpsc::TryRecvError::Disconnected) => {
+                    app_open = false;
+                    let _ = dec.send(In::Close);
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+            };
+            events.extend(input.apply(ops));
+        }
+        for chunk in events.chunks(ironrdp_pdu::input::fast_path::FastPathInput::MAX_EVENTS) {
+            let frame = ironrdp_pdu::input::fast_path::FastPathInput::new(chunk.to_vec())
+                .map_err(|e| e.to_string())
+                .and_then(|pdu| ironrdp_core::encode_vec(&pdu).map_err(|e| e.to_string()));
+            let sent = frame.and_then(|f| framed.write_all(&f).map_err(|e| format!("connection lost: {e}")));
+            if let Err(e) = sent {
+                let _ = dec.send(In::Lost(e));
+                return;
+            }
+        }
+
+        // 3. Whatever the server sent (waits at most IO_POLL).
+        match framed.read_pdu() {
+            Ok((action, payload)) => {
+                if let Some(reply) = rtt_reply(action, &payload, ids) {
+                    if let Err(e) = framed.write_all(&reply) {
+                        let _ = dec.send(In::Lost(format!("connection lost: {e}")));
+                        return;
+                    }
+                } else if dec.send(In::Pdu(action, payload.to_vec(), framed.last_read_at())).is_err() {
+                    return;
+                }
+            }
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(e) => {
+                let _ = dec.send(In::Lost(format!("connection lost: {e}")));
+                return;
+            }
+        }
+    }
+}
+
+/// The answer to a round-trip-time ping ([MS-RDPBCGR] 2.2.14.1.1), if `frame` is one.
+fn rtt_reply(action: ironrdp_pdu::Action, frame: &[u8], ids: &ChannelIds) -> Option<Vec<u8>> {
+    use ironrdp_pdu::rdp::autodetect::{AutoDetectReqPdu, AutoDetectRequest, AutoDetectResponse, AutoDetectRspPdu};
+    use ironrdp_pdu::rdp::headers::BasicSecurityHeaderFlags as F;
+    if action != ironrdp_pdu::Action::X224 {
+        return None;
+    }
+    let message = ids.message?;
+    let ctx = ironrdp_pdu::mcs::decode_send_data_indication(frame).ok()?;
+    if ctx.channel_id != message {
+        return None;
+    }
+    let req = ironrdp_core::decode::<AutoDetectReqPdu>(ctx.user_data).ok()?;
+    if req.security_header.flags.difference(F::RESET_SEQNO | F::IGNORE_SEQNO) != F::AUTODETECT_REQ {
+        return None;
+    }
+    let AutoDetectRequest::RttRequest { sequence_number, .. } = req.request else { return None };
+    let mut buf = ironrdp_core::WriteBuf::new();
+    let rsp = AutoDetectRspPdu::new(AutoDetectResponse::RttResponse { sequence_number });
+    ironrdp_pdu::mcs::encode_send_data_request(ids.user.load(Ordering::Relaxed), message, &rsp, &mut buf).ok()?;
+    Some(buf.into_inner())
+}
+
+fn run(res: ConnectionResult, link: &Link, ids: &ChannelIds, sink: &dyn FrameSink) -> Result<(), String> {
     let (w, h) = (res.desktop_size.width, res.desktop_size.height);
     let mut image = DecodedImage::new(PixelFormat::BgrA32, w, h);
     let factory = res.activation_factory.clone();
@@ -326,65 +469,40 @@ fn run(res: ConnectionResult, mut framed: Framed<Tls>, rx: mpsc::Receiver<Input>
         pointer_software_rendering: res.pointer_software_rendering,
     }
     .build();
-    let mut input = Database::new();
-    let mut prev_buttons = 0u8;
-
     loop {
-        // 1. Input from the app.
-        loop {
-            let ops: Vec<Operation> = match rx.try_recv() {
-                Ok(Input::Pointer(x, y, b)) => {
-                    let ops = pointer_ops(x, y, b, prev_buttons);
-                    prev_buttons = b;
-                    ops
+        let tw = std::time::Instant::now();
+        let msg = link.rx.recv().map_err(|_| "connection lost".to_string())?;
+        prof.wait += tw.elapsed();
+        let (action, payload, received_at) = match msg {
+            In::Pdu(action, payload, at) => (action, payload, at),
+            In::Lost(e) => return Err(e),
+            In::Resize(nw, nh) => {
+                if let Some(frame) = stage.encode_resize(nw, nh, None, None) {
+                    link.send(frame.map_err(|e| e.to_string())?)?;
                 }
-                Ok(Input::Key(hid, text, down)) => key_ops(hid, text, down),
-                Ok(Input::Text(t)) => t.chars().flat_map(|c| [Operation::UnicodeKeyPressed(c), Operation::UnicodeKeyReleased(c)]).collect(),
-                Ok(Input::Resize(nw, nh)) => {
-                    if let Some(frame) = stage.encode_resize(nw, nh, None, None) {
-                        let frame = frame.map_err(|e| e.to_string())?;
-                        framed.write_all(&frame).map_err(|e| e.to_string())?;
-                    }
-                    continue;
-                }
-                Ok(Input::Close) | Err(mpsc::TryRecvError::Disconnected) => {
-                    if let Ok(outs) = stage.graceful_shutdown() {
-                        for o in outs {
-                            if let ActiveStageOutput::ResponseFrame(f) = o {
-                                let _ = framed.write_all(&f);
-                            }
+                continue;
+            }
+            In::Close => {
+                if let Ok(outs) = stage.graceful_shutdown() {
+                    for o in outs {
+                        if let ActiveStageOutput::ResponseFrame(f) = o {
+                            let _ = link.send(f);
                         }
                     }
-                    return Ok(());
                 }
-                Err(mpsc::TryRecvError::Empty) => break,
-            };
-            let events = input.apply(ops);
-            if !events.is_empty() {
-                let outs = stage.process_fastpath_input(&mut image, &events).map_err(|e| e.to_string())?;
-                match handle(outs, &mut framed, &image, &mut shown, sink)? {
-                    Flow::Go => {}
-                    Flow::Reactivate => reactivate(&factory, &mut framed, &mut stage, &mut image, &mut shown, sink)?,
-                }
+                return Ok(());
             }
-        }
-
-        // 2. Whatever the server sent (waits at most the socket's 15 ms read timeout).
-        let (action, payload) = match framed.read_pdu() {
-            Ok(x) => x,
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
-            Err(e) => return Err(format!("connection lost: {e}")),
         };
         let t = std::time::Instant::now();
-        let outs = stage.process(&mut image, action, &payload, None).map_err(|e| e.to_string())?;
+        let outs = stage.process(&mut image, action, &payload, received_at).map_err(|e| e.to_string())?;
         let decoded = t.elapsed();
         let px: usize = outs.iter().map(|o| if let ActiveStageOutput::GraphicsUpdate(r) = o { (r.right - r.left + 1) as usize * (r.bottom - r.top + 1) as usize } else { 0 }).sum();
         let t = std::time::Instant::now();
-        let flow = handle(outs, &mut framed, &image, &mut shown, sink)?;
+        let flow = handle(outs, link, &image, &mut shown, sink)?;
         prof.add(payload.len(), decoded, t.elapsed(), px);
         match flow {
             Flow::Go => {}
-            Flow::Reactivate => reactivate(&factory, &mut framed, &mut stage, &mut image, &mut shown, sink)?,
+            Flow::Reactivate => reactivate(&factory, link, ids, &mut stage, &mut image, &mut shown, sink)?,
         }
     }
 }
@@ -410,11 +528,12 @@ struct Profile {
     pdus: usize,
     decode: Duration,
     deliver: Duration,
+    wait: Duration,
     pixels: usize,
 }
 impl Profile {
     fn new() -> Self {
-        Profile { on: std::env::var_os("RZ_PROFILE").is_some(), since: std::time::Instant::now(), bytes: 0, pdus: 0, decode: Duration::ZERO, deliver: Duration::ZERO, pixels: 0 }
+        Profile { on: std::env::var_os("RZ_PROFILE").is_some(), since: std::time::Instant::now(), bytes: 0, pdus: 0, decode: Duration::ZERO, deliver: Duration::ZERO, wait: Duration::ZERO, pixels: 0 }
     }
     fn add(&mut self, bytes: usize, decode: Duration, deliver: Duration, pixels: usize) {
         if !self.on {
@@ -429,11 +548,12 @@ impl Profile {
         if dt >= Duration::from_secs(2) {
             let s = dt.as_secs_f64();
             eprintln!(
-                "profile: {:.1} Mbit/s in, {:.0} pdus/s, decode {:.0}% , deliver {:.0}%, {:.1} Mpx/s updated",
+                "profile: {:.1} Mbit/s in, {:.0} pdus/s, decode {:.0}% , deliver {:.0}%, waiting for data {:.0}%, {:.1} Mpx/s updated",
                 self.bytes as f64 * 8.0 / s / 1e6,
                 self.pdus as f64 / s,
                 self.decode.as_secs_f64() / s * 100.0,
                 self.deliver.as_secs_f64() / s * 100.0,
+                self.wait.as_secs_f64() / s * 100.0,
                 self.pixels as f64 / s / 1e6
             );
             *self = Profile::new();
@@ -452,7 +572,8 @@ enum Flow {
 /// user's session) and on some resizes; the connection stays up throughout.
 fn reactivate(
     factory: &ironrdp_connector::connection_activation::ConnectionActivationFactory,
-    framed: &mut Framed<Tls>,
+    link: &Link,
+    ids: &ChannelIds,
     stage: &mut ActiveStage,
     image: &mut DecodedImage,
     shown: &mut (u16, u16),
@@ -461,8 +582,7 @@ fn reactivate(
     use ironrdp_connector::Sequence as _;
     use ironrdp_connector::connection_activation::ConnectionActivationState;
     let mut seq = factory.create();
-    let sock = |f: &mut Framed<Tls>, t| f.get_inner_mut().0.sock.set_read_timeout(Some(Duration::from_millis(t)));
-    sock(framed, 20_000).map_err(|e| e.to_string())?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let mut buf = ironrdp_core::WriteBuf::new();
     let finished = loop {
         if let ConnectionActivationState::Finalized { .. } = seq.connection_activation_state() {
@@ -470,18 +590,27 @@ fn reactivate(
         }
         buf.clear();
         let written = match seq.next_pdu_hint() {
-            Some(hint) => {
-                let pdu = framed.read_by_hint(hint).map_err(|e| format!("reactivation: {e}"))?;
-                seq.step(&pdu, framed.last_read_at(), &mut buf)
+            Some(_) => {
+                // The activation PDUs are slow-path; picture updates still in flight are dropped.
+                let (pdu, at) = loop {
+                    let wait = deadline.saturating_duration_since(std::time::Instant::now());
+                    match link.rx.recv_timeout(wait) {
+                        Ok(In::Pdu(ironrdp_pdu::Action::X224, p, at)) => break (p, at),
+                        Ok(In::Pdu(..)) | Ok(In::Resize(..)) => {}
+                        Ok(In::Lost(e)) => return Err(e),
+                        Ok(In::Close) => return Err("closed during reactivation".into()),
+                        Err(_) => return Err("reactivation: the server stopped answering".into()),
+                    }
+                };
+                seq.step(&pdu, at, &mut buf)
             }
             None => seq.step_no_input(&mut buf),
         }
         .map_err(|e| format!("reactivation: {e}"))?;
         if let Some(n) = written.size() {
-            framed.write_all(&buf[..n]).map_err(|e| format!("reactivation: {e}"))?;
+            link.send(buf[..n].to_vec())?;
         }
     };
-    sock(framed, 15).map_err(|e| e.to_string())?;
     let ConnectionActivationState::Finalized {
         desktop_size, share_id, static_channel_chunk_size, enable_server_pointer, pointer_software_rendering, ..
     } = finished
@@ -498,6 +627,7 @@ fn reactivate(
     ) {
         return Err("reactivation: the server sent an invalid channel chunk size".into());
     }
+    ids.user.store(seq.user_channel_id(), Ordering::Relaxed);
     if (desktop_size.width, desktop_size.height) != (image.width(), image.height()) {
         *image = DecodedImage::new(PixelFormat::BgrA32, desktop_size.width, desktop_size.height);
         sink.on_resize(desktop_size.width as u32, desktop_size.height as u32);
@@ -508,14 +638,14 @@ fn reactivate(
 
 fn handle(
     outs: Vec<ActiveStageOutput>,
-    framed: &mut Framed<Tls>,
+    link: &Link,
     image: &DecodedImage,
     shown: &mut (u16, u16),
     sink: &dyn FrameSink,
 ) -> Result<Flow, String> {
     for o in outs {
         match o {
-            ActiveStageOutput::ResponseFrame(f) => framed.write_all(&f).map_err(|e| e.to_string())?,
+            ActiveStageOutput::ResponseFrame(f) => link.send(f)?,
             ActiveStageOutput::GraphicsUpdate(r) => {
                 if (image.width(), image.height()) != *shown {
                     *shown = (image.width(), image.height());
@@ -525,12 +655,11 @@ fn handle(
                 let (w, h) = ((r.right - r.left + 1) as usize, (r.bottom - r.top + 1) as usize);
                 let stride = image.stride();
                 let data = image.data();
-                let mut px = Vec::with_capacity(w * h * 4);
-                for row in y..y + h {
-                    let o = row * stride + x * 4;
-                    px.extend_from_slice(&data[o..o + w * 4]);
+                let start = y * stride + x * 4;
+                let end = (y + h - 1) * stride + (x + w) * 4;
+                if end <= data.len() {
+                    sink.on_frame_in_place(x as u32, y as u32, w as u32, h as u32, &data[start..end], stride);
                 }
-                sink.on_frame(x as u32, y as u32, w as u32, h as u32, px);
             }
             ActiveStageOutput::Terminate(reason) => {
                 return Err(format!("the server ended the session: {}", reason.description()));

@@ -66,6 +66,8 @@ Builds the core, archives, signs, uploads with the App Store Connect API key and
   - GNOME sends Deactivate All after login; the app now runs the reactivation sequence.
   - GNOME won't share a locked screen. If the host has a saved SSH login, the app unlocks it first (`loginctl unlock-session`).
   - Without an H.264 decoder the app offers EGFX V10 with AVC off, so GNOME sends RemoteFX (the whole screen draws).
+  - On Apple devices pictures come as H.264 (AVC420), decoded by VideoToolbox; colour conversion runs on all cores (vendored ironrdp-egfx).
+  - **Lag when dragging large windows (root cause):** GNOME lets as many pictures be in flight as the round-trip time it measures with pings allows. One thread used to read, decode and answer pings, so a ping waited behind queued pictures; the "round trip" grew with the queue, GNOME sent further ahead, and the screen fell 1–3 s behind the mouse. Now a network thread answers pings and sends input at once, and pictures reach Swift in place (no copies across the bridge). Large window at 4K: 40–50 pictures/s, the picture settles ~60 ms after the mouse stops.
 - Hosts, pins and the Tailscale login are kept in the Keychain too, so a reinstall keeps them.
 
 ## Not tested yet

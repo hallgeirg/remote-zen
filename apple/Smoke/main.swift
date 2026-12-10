@@ -10,6 +10,9 @@ final class Desk: DesktopOutput, @unchecked Sendable {
     func frame(x: UInt32, y: UInt32, w: UInt32, h: UInt32, bgra: Data) {
         lock.withLock { frames += 1; bytes += bgra.count }
     }
+    func frameInPlace(x: UInt32, y: UInt32, w: UInt32, h: UInt32, address: UInt64, stride: UInt32) {
+        lock.withLock { frames += 1; bytes += Int(w * h * 4) }
+    }
     func clipboard(text: String) { lock.withLock { clip = text } }
     func closed(reason: String?) { lock.withLock { closedReason = .some(reason) } }
 }

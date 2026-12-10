@@ -43,6 +43,18 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
         redraw()
     }
 
+    func frameInPlace(x: UInt32, y: UInt32, w: UInt32, h: UInt32, address: UInt64, stride: UInt32) {
+        // The core's own picture memory, valid only during this call: straight into the texture.
+        guard let p = UnsafeRawPointer(bitPattern: UInt(address)) else { return }
+        lock.lock()
+        if let t = texture, Int(x + w) <= t.width, Int(y + h) <= t.height {
+            t.replace(region: MTLRegionMake2D(Int(x), Int(y), Int(w), Int(h)), mipmapLevel: 0,
+                      withBytes: p, bytesPerRow: Int(stride))
+        }
+        lock.unlock()
+        redraw()
+    }
+
     func clipboard(text: String) {
         DispatchQueue.main.async {
             #if os(macOS)

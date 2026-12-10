@@ -201,6 +201,18 @@ pub trait FrameSink: Send + Sync {
     fn on_resize(&self, width: u32, height: u32);
     /// New pixels for a rectangle: BGRA, tightly packed (`w * 4` bytes per row).
     fn on_frame(&self, x: u32, y: u32, w: u32, h: u32, bgra: Vec<u8>);
+    /// New pixels for a rectangle, read in place: `bgra` starts at the rectangle's
+    /// top-left pixel, rows are `stride` bytes apart, and it is only valid during the
+    /// call. Spares a copy of every picture (at 4K a moving window is ~20 MB a
+    /// picture). By default copies and calls [`Self::on_frame`].
+    fn on_frame_in_place(&self, x: u32, y: u32, w: u32, h: u32, bgra: &[u8], stride: usize) {
+        let row = w as usize * 4;
+        let mut px = Vec::with_capacity(row * h as usize);
+        for r in 0..h as usize {
+            px.extend_from_slice(&bgra[r * stride..r * stride + row]);
+        }
+        self.on_frame(x, y, w, h, px);
+    }
     /// Text the remote side put on its clipboard.
     fn on_clipboard(&self, text: String);
     fn on_closed(&self, reason: Option<String>);
