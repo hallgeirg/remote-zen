@@ -214,7 +214,7 @@ pub fn connect(socket: Socket, o: RdpOptions, store: Arc<TrustStore>, sink: Arc<
     framed.get_inner_mut().0.sock.set_read_timeout(Some(Duration::from_millis(15)))?;
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new().name("rz-rdp-session".into()).spawn(move || {
-        let reason = run(res, framed, rx, sink.as_ref()).err();
+        let reason = run(res, framed, rx, sink.as_ref()).err().map(explain);
         sink.on_closed(reason);
     })?;
     Ok(RdpSession { tx: Mutex::new(tx), trust, desktop })
@@ -340,6 +340,19 @@ fn run(res: ConnectionResult, mut framed: Framed<Tls>, rx: mpsc::Receiver<Input>
                 }
             }
         }
+    }
+}
+
+/// GNOME refuses to share a locked screen ("Session creation inhibited" in its log)
+/// and ends the connection as ERRINFO_RPC_INITIATED_DISCONNECT, whose text blames
+/// "an administrative tool". Say what is actually going on.
+fn explain(msg: String) -> String {
+    if msg.contains("initiated by an administrative tool") {
+        "the computer refused to share its screen. GNOME does this while the screen is locked: unlock it \
+         (at the computer, or over SSH with: loginctl unlock-session) and connect again"
+            .into()
+    } else {
+        msg
     }
 }
 
