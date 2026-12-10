@@ -17,6 +17,7 @@ final class AppModel: ObservableObject {
     init() {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("RemoteZen", isDirectory: true)
+        DataBackup.restoreIfMissing(in: dir)
         core = Core(dataDir: dir.path)
         hosts = core.hosts()
         if UserDefaults.standard.bool(forKey: "tailnetEnabled") { startTailnet() }
@@ -25,7 +26,14 @@ final class AppModel: ObservableObject {
     func reload() { hosts = core.hosts() }
 
     func save(_ h: Host) {
-        do { try core.saveHost(host: h); reload() } catch { errorMessage = "\(error)" }
+        do { try core.saveHost(host: h); reload(); backUp() } catch { errorMessage = "\(error)" }
+    }
+
+    /// Copies hosts, pins and the Tailscale login to the Keychain (see `DataBackup`).
+    func backUp() {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("RemoteZen", isDirectory: true)
+        DataBackup.save(from: dir)
     }
 
     func delete(_ h: Host) {
@@ -33,6 +41,7 @@ final class AppModel: ObservableObject {
         Keychain.delete(h.id + ".ssh")
         Keychain.delete(h.id + ".desktop")
         reload()
+        backUp()
     }
 
     // MARK: tailnet
@@ -46,6 +55,7 @@ final class AppModel: ObservableObject {
             while !Task.isCancelled {
                 let (st, ps) = await Task.detached { (core.tailnetStatus(), core.tailnetPeers()) }.value
                 guard let self else { return }
+                if st.state == "Running" && self.tailnet.state != "Running" { self.backUp() }
                 self.tailnet = st
                 self.peers = ps
                 try? await Task.sleep(for: .seconds(st.state == "Running" ? 5 : 1))
@@ -110,5 +120,49 @@ enum Keychain {
 
     static func delete(_ key: String) {
         SecItemDelete(query(key) as CFDictionary)
+    }
+}
+
+/// Deleting the app wipes its folder: saved hosts, pinned certificates and the
+/// Tailscale login. Keychain items survive that, so these small files are kept
+/// there too and put back when a fresh install starts. Passwords are already in
+/// the Keychain (`Keychain`), keyed by host id, so they line up again.
+enum DataBackup {
+    private static let files = ["hosts.json", "trust.txt", "tailscale/tailscaled.state"]
+
+    private static func query(_ file: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: "app.remotezen.backup",
+         kSecAttrAccount as String: file]
+    }
+
+    static func save(from dir: URL) {
+        for f in files {
+            guard let data = try? Data(contentsOf: dir.appendingPathComponent(f)), !data.isEmpty else { continue }
+            let q = query(f)
+            let attrs: [String: Any] = [kSecValueData as String: data]
+            if SecItemUpdate(q as CFDictionary, attrs as CFDictionary) == errSecItemNotFound {
+                var add = q
+                add[kSecValueData as String] = data
+                add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+                SecItemAdd(add as CFDictionary, nil)
+            }
+        }
+    }
+
+    static func restoreIfMissing(in dir: URL) {
+        for f in files {
+            let url = dir.appendingPathComponent(f)
+            guard !FileManager.default.fileExists(atPath: url.path) else { continue }
+            var q = query(f)
+            q[kSecReturnData as String] = true
+            q[kSecMatchLimit as String] = kSecMatchLimitOne
+            var out: AnyObject?
+            guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let data = out as? Data else { continue }
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: url, options: .atomic)
+            // A restored Tailscale login means the tailnet was on: start it again.
+            if f.hasPrefix("tailscale/") { UserDefaults.standard.set(true, forKey: "tailnetEnabled") }
+        }
     }
 }

@@ -3,12 +3,15 @@ import SwiftUI
 @main
 struct RemoteZenApp: App {
     @StateObject private var model = AppModel()
+    @Environment(\.scenePhase) private var phase
 
     var body: some Scene {
         WindowGroup {
             ContentView()
                 .environmentObject(model)
         }
+        // Certificates pinned during sessions are kept too (see DataBackup).
+        .onChange(of: phase) { _, p in if p != .active { model.backUp() } }
         #if os(macOS)
         .defaultSize(width: 1100, height: 720)
         #endif
