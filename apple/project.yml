@@ -24,6 +24,10 @@ targets:
       - package: SwiftTerm
       - sdk: SystemConfiguration.framework
       - sdk: Security.framework
+      # H.264 for RDP (core/rz-rdp/src/vt.rs).
+      - sdk: VideoToolbox.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
       - sdk: libresolv.tbd
     info:
       path: App/Info.plist

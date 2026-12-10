@@ -8,6 +8,9 @@
 //!   rectangles in a `FrameSink`.
 //! - Mouse, keyboard (scancodes from HID usages, Unicode for the rest), resize.
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod vt;
+
 use ironrdp_blocking::Framed;
 use ironrdp_connector::sspi::NetworkRequest;
 use ironrdp_connector::sspi::network_client::NetworkClient;
@@ -168,14 +171,32 @@ impl NetworkClient for NoNetwork {
     }
 }
 
-/// Graphics-pipeline settings. There is no H.264 decoder (yet), and IronRDP then
+/// Graphics-pipeline settings. On Apple devices pictures come as H.264, decoded by
+/// VideoToolbox in hardware: far less data and decoding time than RemoteFX.
+/// Elsewhere (or with RZ_NO_H264=1) there is no H.264 decoder, and IronRDP then
 /// drops every capability set that allows H.264, which leaves only V8: GNOME's
 /// updates on that path partly never reach the picture (black areas). Offering
 /// the V10 sets with H.264 switched off makes GNOME use RemoteFX instead, which
 /// IronRDP decodes in full.
-struct GfxCaps;
+struct GfxCaps {
+    avc: bool,
+}
 impl GraphicsPipelineHandler for GfxCaps {
     fn capabilities(&self) -> Vec<ironrdp_egfx::pdu::CapabilitySet> {
+        if self.avc {
+            use ironrdp_egfx::pdu::{
+                CapabilitiesV81Flags as V81, CapabilitiesV10Flags as V10, CapabilitiesV104Flags as V104, CapabilitiesV107Flags as V107,
+                CapabilitySet as C,
+            };
+            return vec![
+                C::V10_7 { flags: V107::SMALL_CACHE },
+                C::V10_6 { flags: V104::SMALL_CACHE },
+                C::V10_5 { flags: V104::SMALL_CACHE },
+                C::V10_4 { flags: V104::SMALL_CACHE },
+                C::V10_2 { flags: V10::SMALL_CACHE },
+                C::V8_1 { flags: V81::SMALL_CACHE | V81::AVC420_ENABLED },
+            ];
+        }
         use ironrdp_egfx::pdu::{
             CapabilitiesV8Flags as V8, CapabilitiesV10Flags as V10, CapabilitiesV103Flags as V103, CapabilitiesV104Flags as V104,
             CapabilitiesV107Flags as V107, CapabilitySet as C,
@@ -193,6 +214,14 @@ impl GraphicsPipelineHandler for GfxCaps {
     }
 }
 
+fn h264_pipeline() -> GraphicsPipelineClient {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    if std::env::var_os("RZ_NO_H264").is_none() {
+        return GraphicsPipelineClient::new(Box::new(GfxCaps { avc: true }), Some(Box::new(vt::VtDecoder::new())));
+    }
+    GraphicsPipelineClient::new(Box::new(GfxCaps { avc: false }), None)
+}
+
 type Tls = rustls::StreamOwned<rustls::ClientConnection, Socket>;
 
 /// Connects and logs in. Pictures then arrive through `sink` from a background thread.
@@ -205,7 +234,7 @@ pub fn connect(socket: Socket, o: RdpOptions, store: Arc<TrustStore>, sink: Arc<
     let mut framed = Framed::new(socket);
     let drdynvc = DrdynvcClient::new()
         .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())))
-        .with_dynamic_channel(GraphicsPipelineClient::new(Box::new(GfxCaps), None));
+        .with_dynamic_channel(h264_pipeline());
     let mut connector = ClientConnector::new(config(&o), client_addr).with_static_channel(drdynvc);
     let should_upgrade = ironrdp_blocking::connect_begin(&mut framed, &mut connector).map_err(|e| RdpError::Other(format!("connection: {e}")))?;
     let socket = framed.into_inner_no_leftover();
