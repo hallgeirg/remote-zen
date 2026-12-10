@@ -18,6 +18,24 @@ final class SessionModel: ObservableObject {
     }
 
     @Published var phase: Phase = .connecting
+
+    /// Files dropped on the desktop, copied to ~/Downloads on the host over SSH.
+    enum Upload: Equatable {
+        case sending(fraction: Double, what: String)
+        case done(String)
+        case failed(String)
+    }
+    @Published var upload: Upload?
+    /// A file drag is over the desktop.
+    @Published var dropTargeted = false
+    /// Dropped files waiting for the SSH login (asked in a sheet).
+    @Published var uploadNeedsLogin: UploadLogin?
+    struct UploadLogin: Identifiable {
+        let id = UUID()
+        let urls: [URL]
+        let temporary: Bool
+        let error: String?
+    }
     var host: Host
     let kind: SessionKind
     private let core: Core
@@ -97,6 +115,8 @@ final class SessionModel: ObservableObject {
                     }.value
                     c.session = s
                     c.startClipboardSync()
+                    c.onDropTargeted = { [weak self] t in self?.dropTargeted = t }
+                    c.onDropFiles = { [weak self] urls, temporary in self?.upload(urls, temporary: temporary) }
                     phase = .desktop(c)
                 }
                 if let pw = typedPassword, remember { Keychain.set(pw, for: keychainKey) }
@@ -139,6 +159,76 @@ final class SessionModel: ObservableObject {
                 phase = .needsUnlock("\(error)")
             }
         }
+    }
+
+    // MARK: uploads
+
+    func upload(_ urls: [URL], temporary: Bool) {
+        if case .sending = upload { return } // one batch at a time
+        guard host.sshEnabled else {
+            upload = .failed("Uploading files uses SSH. Turn on Terminal (SSH) for this host with Edit Host…, and Remote Login on the machine.")
+            if temporary { discard(urls) }
+            return
+        }
+        guard !host.sshUser.isEmpty, let pw = Keychain.get(host.id + ".ssh") else {
+            uploadNeedsLogin = UploadLogin(urls: urls, temporary: temporary, error: nil)
+            return
+        }
+        send(urls, temporary: temporary, password: pw, remember: false)
+    }
+
+    func uploadLogin(_ pending: UploadLogin, user: String, password: String, remember: Bool) {
+        uploadNeedsLogin = nil
+        if user != host.sshUser {
+            host.sshUser = user
+            model.save(host)
+        }
+        send(pending.urls, temporary: pending.temporary, password: password, remember: remember)
+    }
+
+    func cancelUploadLogin() {
+        if let p = uploadNeedsLogin, p.temporary { discard(p.urls) }
+        uploadNeedsLogin = nil
+    }
+
+    private func send(_ urls: [URL], temporary: Bool, password: String, remember: Bool) {
+        let what = urls.count == 1 ? urls[0].lastPathComponent : "\(urls.count) items"
+        upload = .sending(fraction: 0, what: what)
+        let reporter = UploadReporter { [weak self] sent, total in
+            Task { @MainActor in
+                guard let self, case .sending = self.upload else { return }
+                self.upload = .sending(fraction: total > 0 ? Double(sent) / Double(total) : 0, what: what)
+            }
+        }
+        let (core, host) = (self.core, self.host)
+        let scoped = urls.map { $0.startAccessingSecurityScopedResource() }
+        Task {
+            var retrying = false
+            defer {
+                for (u, s) in zip(urls, scoped) where s { u.stopAccessingSecurityScopedResource() }
+                if temporary && !retrying { discard(urls) }
+            }
+            do {
+                _ = try await Task.detached {
+                    try core.uploadFiles(host: host, sshPassword: password, paths: urls.map(\.path), progress: reporter)
+                }.value
+                if remember { Keychain.set(password, for: host.id + ".ssh") }
+                upload = .done("\(what) copied to Downloads on \(host.name.isEmpty ? host.address : host.name)")
+                try? await Task.sleep(for: .seconds(5))
+                if case .done = upload { upload = nil }
+            } catch CoreError.AuthFailed(let m) {
+                Keychain.delete(host.id + ".ssh")
+                upload = nil
+                retrying = true // keep temporary copies for the retry
+                uploadNeedsLogin = UploadLogin(urls: urls, temporary: temporary, error: m)
+            } catch {
+                upload = .failed("Couldn't upload \(what): \(error)")
+            }
+        }
+    }
+
+    private func discard(_ urls: [URL]) {
+        for u in urls { try? FileManager.default.removeItem(at: u.deletingLastPathComponent()) }
     }
 
     func close() {
@@ -305,6 +395,103 @@ private struct SessionBody: View {
         case .desktop(let c):
             DesktopHostView(controller: c)
                 .ignoresSafeArea(edges: .bottom)
+                .overlay { if session.dropTargeted { DropHint(host: session.host) } }
+                .overlay(alignment: .bottom) { UploadBanner(session: session) }
+                .sheet(item: $session.uploadNeedsLogin) { pending in
+                    UploadLoginSheet(session: session, pending: pending)
+                }
         }
+    }
+}
+
+/// Bridges the core's upload progress (background thread) to a closure.
+final class UploadReporter: UploadProgress, @unchecked Sendable {
+    private let f: (UInt64, UInt64) -> Void
+    init(_ f: @escaping (UInt64, UInt64) -> Void) { self.f = f }
+    func progress(sent: UInt64, total: UInt64) { f(sent, total) }
+}
+
+private struct DropHint: View {
+    let host: Host
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 4, dash: [10, 6]))
+                .background(Color.accentColor.opacity(0.12))
+            Label("Drop to copy to Downloads on \(host.name.isEmpty ? host.address : host.name)", systemImage: "square.and.arrow.down")
+                .font(.title3.bold())
+                .padding(14)
+                .background(.regularMaterial, in: Capsule())
+        }
+        .padding(6)
+        .allowsHitTesting(false)
+    }
+}
+
+private struct UploadBanner: View {
+    @ObservedObject var session: SessionModel
+    var body: some View {
+        Group {
+            switch session.upload {
+            case .sending(let fraction, let what):
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Copying \(what)…").font(.callout)
+                    ProgressView(value: fraction).frame(width: 280)
+                }
+                .padding(12)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+            case .done(let m):
+                Label(m, systemImage: "checkmark.circle.fill")
+                    .padding(12)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+            case .failed(let m):
+                HStack(alignment: .top) {
+                    Label(m, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Button { session.upload = nil } label: { Image(systemName: "xmark") }.buttonStyle(.borderless)
+                }
+                .padding(12)
+                .frame(maxWidth: 520)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+            case nil:
+                EmptyView()
+            }
+        }
+        .padding(.bottom, 24)
+    }
+}
+
+private struct UploadLoginSheet: View {
+    @ObservedObject var session: SessionModel
+    let pending: SessionModel.UploadLogin
+    @State private var user = ""
+    @State private var password = ""
+    @State private var remember = true
+
+    var body: some View {
+        Form {
+            Section {
+                TextField("User", text: $user).autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                SecureField("Password", text: $password)
+                Toggle("Remember in Keychain", isOn: $remember)
+            } header: {
+                Text("Log in to \(session.host.address) over SSH to copy files there")
+            } footer: {
+                if let e = pending.error { Text(e).foregroundStyle(.red) }
+                else { Text("Files go to the Downloads folder of this account.") }
+            }
+            HStack {
+                Button("Cancel", role: .cancel) { session.cancelUploadLogin() }
+                Spacer()
+                Button("Copy Files") { session.uploadLogin(pending, user: user, password: password, remember: remember) }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(user.isEmpty || password.isEmpty)
+            }
+        }
+        .formStyle(.grouped)
+        .frame(minWidth: 420)
+        .onAppear { user = session.host.sshUser.isEmpty ? session.host.desktopUser : session.host.sshUser }
     }
 }

@@ -274,3 +274,140 @@ async fn authenticate(handle: &mut client::Handle<Handler>, user: &str, auth: &S
         }
     }
 }
+
+// ---------------------------------------------------------------- uploads
+
+/// One file to upload: read from `local`, written to `remote` (a path relative to
+/// the remote home directory, or to the folder chosen for its batch).
+pub struct UploadFile {
+    pub local: std::path::PathBuf,
+    pub remote: String,
+    pub size: u64,
+}
+
+/// One dropped item: a file, or a folder with the files inside it.
+pub struct UploadItem {
+    /// The name it gets on the remote side (made unique there: "a (1).txt").
+    pub name: String,
+    pub is_dir: bool,
+    /// For a file: one entry with `remote` empty. For a folder: its files,
+    /// `remote` relative to the folder.
+    pub files: Vec<UploadFile>,
+}
+
+/// Quotes `s` for a POSIX shell.
+fn sh(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// Shell that picks a free name for `name` in `$d` and leaves it in `$f`.
+fn free_name(name: &str, is_dir: bool) -> String {
+    let (base, ext) = match name.rfind('.') {
+        Some(i) if i > 0 && !is_dir => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    format!(
+        r#"f="$d/"{n}; i=1; while [ -e "$f" ]; do f="$d/"{b}" ($i)"{e}; i=$((i+1)); done"#,
+        n = sh(name),
+        b = sh(base),
+        e = sh(ext)
+    )
+}
+
+/// Uploads dropped files and folders into `folder` (relative to the remote home,
+/// e.g. "Downloads") over one SSH login. Plain `sh`, `mkdir` and `cat` on the
+/// remote side, so it works on Linux and macOS without SFTP. `progress(sent, total)`
+/// is called as bytes go out. Returns each item's remote path.
+#[allow(clippy::too_many_arguments)]
+pub fn upload(
+    rt: &Runtime,
+    socket: Socket,
+    endpoint: &str,
+    user: &str,
+    auth: &SshAuth,
+    policy: NewKeyPolicy,
+    store: Arc<TrustStore>,
+    folder: &str,
+    items: Vec<UploadItem>,
+    progress: &(dyn Fn(u64, u64) + Sync),
+) -> Result<Vec<String>, SshError> {
+    let total: u64 = items.iter().flat_map(|i| &i.files).map(|f| f.size).sum();
+    rt.block_on(async {
+        let (handle, _) = login(socket, endpoint, user, auth, policy, store).await?;
+        let mut sent = 0u64;
+        let mut placed = Vec::new();
+        progress(0, total);
+        for item in &items {
+            let d = format!(r#"d="$HOME"/{}; mkdir -p "$d" || exit 1; "#, sh(folder));
+            let pick = free_name(&item.name, item.is_dir);
+            if item.is_dir {
+                let (status, out) = run(&handle, &format!(r#"{d}{pick}; mkdir "$f" && printf %s "$f""#), None, &mut sent, total, progress).await?;
+                if status != 0 {
+                    return Err(SshError::Other(format!("couldn't make the folder {}: {}", item.name, out.trim())));
+                }
+                for file in &item.files {
+                    let target = format!("{}/{}", out, file.remote);
+                    let cmd = format!(r#"t={}; mkdir -p "$(dirname "$t")" && cat > "$t""#, sh(&target));
+                    let (status, err) = run(&handle, &cmd, Some(&file.local), &mut sent, total, progress).await?;
+                    if status != 0 {
+                        return Err(SshError::Other(format!("couldn't write {}: {}", target, err.trim())));
+                    }
+                }
+                placed.push(out);
+            } else {
+                let Some(file) = item.files.first() else { continue };
+                let cmd = format!(r#"{d}{pick}; cat > "$f" && printf %s "$f""#);
+                let (status, out) = run(&handle, &cmd, Some(&file.local), &mut sent, total, progress).await?;
+                if status != 0 {
+                    return Err(SshError::Other(format!("couldn't write {}: {}", item.name, out.trim())));
+                }
+                placed.push(out);
+            }
+        }
+        let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
+        Ok(placed)
+    })
+}
+
+/// Runs `command` with the file at `input` (if any) as its standard input.
+/// Returns the exit status and what it printed.
+async fn run(
+    handle: &client::Handle<Handler>,
+    command: &str,
+    input: Option<&std::path::Path>,
+    sent: &mut u64,
+    total: u64,
+    progress: &(dyn Fn(u64, u64) + Sync),
+) -> Result<(u32, String), SshError> {
+    use tokio::io::AsyncReadExt as _;
+    let mut channel = handle.channel_open_session().await?;
+    channel.exec(true, command).await?;
+    if let Some(path) = input {
+        let mut file = tokio::fs::File::open(path).await.map_err(|e| SshError::Other(format!("{}: {e}", path.display())))?;
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = file.read(&mut buf).await.map_err(|e| SshError::Other(format!("{}: {e}", path.display())))?;
+            if n == 0 {
+                break;
+            }
+            channel.data(&buf[..n]).await?;
+            *sent += n as u64;
+            progress(*sent, total);
+        }
+    }
+    channel.eof().await?;
+    let (mut out, mut status) = (Vec::new(), None);
+    while let Some(msg) = channel.wait().await {
+        match msg {
+            ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => out.extend_from_slice(&data),
+            ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+            ChannelMsg::Eof | ChannelMsg::Close => {
+                if status.is_some() {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((status.unwrap_or(255), String::from_utf8_lossy(&out).into_owned()))
+}

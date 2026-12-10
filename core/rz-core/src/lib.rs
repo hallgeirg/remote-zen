@@ -129,6 +129,12 @@ pub trait DesktopOutput: Send + Sync {
     fn closed(&self, reason: Option<String>);
 }
 
+/// How far an upload has got. Called from a background thread.
+#[uniffi::export(with_foreign)]
+pub trait UploadProgress: Send + Sync {
+    fn progress(&self, sent: u64, total: u64);
+}
+
 struct TermAdapter(Arc<dyn TerminalOutput>);
 impl rz_ssh::TerminalSink for TermAdapter {
     fn on_data(&self, d: Vec<u8>) {
@@ -306,6 +312,36 @@ impl Core {
         self.run_unlock(&host, ssh_password)
     }
 
+    /// Copies dropped files and folders (local paths) into `~/Downloads` on the host
+    /// over SSH, keeping names unique there. Returns where each one landed.
+    pub fn upload_files(
+        &self,
+        host: Host,
+        ssh_password: String,
+        paths: Vec<String>,
+        progress: Arc<dyn UploadProgress>,
+    ) -> Result<Vec<String>, CoreError> {
+        let items = paths.iter().map(|p| upload_item(std::path::Path::new(p))).collect::<Result<Vec<_>, _>>().map_err(conn)?;
+        let (socket, policy) = self.dial(&host, host.ssh_port)?;
+        rz_ssh::upload(
+            &self.rt,
+            socket,
+            &format!("{}:{}", host.address, host.ssh_port),
+            &host.ssh_user,
+            &rz_ssh::SshAuth::Password(ssh_password),
+            policy,
+            self.trust.clone(),
+            "Downloads",
+            items,
+            &|sent, total| progress.progress(sent, total),
+        )
+        .map_err(|e| match e {
+            rz_ssh::SshError::Trust(t) => t.into(),
+            rz_ssh::SshError::AuthFailed(u) => CoreError::AuthFailed { message: format!("wrong SSH password for {u}") },
+            e => conn(e),
+        })
+    }
+
     pub fn open_terminal(
         &self,
         host: Host,
@@ -466,6 +502,31 @@ fn is_cgnat_tailscale(a: &str) -> bool {
         }
         Err(_) => a.starts_with("fd7a:115c:a1e0:"),
     }
+}
+
+/// A dropped file, or a folder with everything in it (symbolic links are skipped).
+fn upload_item(path: &std::path::Path) -> std::io::Result<rz_ssh::UploadItem> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "upload".into());
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_dir() {
+        let file = rz_ssh::UploadFile { local: path.to_path_buf(), remote: String::new(), size: meta.len() };
+        return Ok(rz_ssh::UploadItem { name, is_dir: false, files: vec![file] });
+    }
+    let mut files = Vec::new();
+    let mut todo = vec![path.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        for e in std::fs::read_dir(&dir)? {
+            let e = e?;
+            let t = e.file_type()?;
+            if t.is_dir() {
+                todo.push(e.path());
+            } else if t.is_file() {
+                let rel = e.path().strip_prefix(path).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
+                files.push(rz_ssh::UploadFile { local: e.path(), remote: rel, size: e.metadata()?.len() });
+            }
+        }
+    }
+    Ok(rz_ssh::UploadItem { name, is_dir: true, files })
 }
 
 fn device_name() -> String {

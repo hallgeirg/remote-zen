@@ -7,4 +7,4 @@ edition = "2024"
 russh = { version = "0.66", default-features = false, features = ["flate2", "aws-lc-rs"] }
 rz-common = { version = "0.1.0", path = "../rz-common" }
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util", "fs"] }

@@ -1,4 +1,5 @@
 import MetalKit
+import UniformTypeIdentifiers
 import SwiftUI
 
 /// Receives the remote picture from the core and draws it with Metal,
@@ -6,6 +7,10 @@ import SwiftUI
 final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchecked Sendable {
     var session: Desktop?
     var onClosed: ((String?) -> Void)?
+    /// Files dropped on the remote picture (main thread). `temporary`: our own copies, delete after use.
+    var onDropFiles: ((_ urls: [URL], _ temporary: Bool) -> Void)?
+    /// A drag with files is over the picture (true) or has left it (false).
+    var onDropTargeted: ((Bool) -> Void)?
     weak var view: MTKView?
 
     private let device = MTLCreateSystemDefaultDevice()!
@@ -227,6 +232,21 @@ final class DesktopMTKView: MTKView {
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { true } // origin top-left, like the remote screen
 
+    // Files dragged in from Finder are uploaded to the remote machine.
+    override func draggingEntered(_ s: NSDraggingInfo) -> NSDragOperation {
+        controller?.onDropTargeted?(true)
+        return .copy
+    }
+    override func draggingUpdated(_ s: NSDraggingInfo) -> NSDragOperation { .copy }
+    override func draggingExited(_ s: NSDraggingInfo?) { controller?.onDropTargeted?(false) }
+    override func performDragOperation(_ s: NSDraggingInfo) -> Bool {
+        controller?.onDropTargeted?(false)
+        let urls = s.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        guard !urls.isEmpty else { return false }
+        controller?.onDropFiles?(urls, false)
+        return true
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let t = tracking { removeTrackingArea(t) }
@@ -309,6 +329,7 @@ struct DesktopHostView: NSViewRepresentable {
     func makeNSView(context: Context) -> DesktopMTKView {
         let v = DesktopMTKView(frame: .zero)
         v.controller = controller
+        v.registerForDraggedTypes([.fileURL])
         controller.configure(v)
         DispatchQueue.main.async { v.window?.makeFirstResponder(v) }
         return v
@@ -319,7 +340,7 @@ struct DesktopHostView: NSViewRepresentable {
 // MARK: - iOS / iPadOS input
 
 #else
-final class DesktopMTKView: MTKView, UIKeyInput {
+final class DesktopMTKView: MTKView, UIKeyInput, UIDropInteractionDelegate {
     weak var controller: DesktopController?
     private var lastTouch = CGPoint.zero
 
@@ -335,6 +356,40 @@ final class DesktopMTKView: MTKView, UIKeyInput {
         twoFingerPan.allowedScrollTypesMask = .all
         addGestureRecognizer(twoFingerPan)
         addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(hover(_:))))
+        addInteraction(UIDropInteraction(delegate: self))
+    }
+
+    // Files dropped from Files or another app (iPad) are uploaded to the remote machine.
+    func dropInteraction(_ i: UIDropInteraction, canHandle session: UIDropSession) -> Bool {
+        session.hasItemsConforming(toTypeIdentifiers: [UTType.item.identifier])
+    }
+    func dropInteraction(_ i: UIDropInteraction, sessionDidEnter session: UIDropSession) { controller?.onDropTargeted?(true) }
+    func dropInteraction(_ i: UIDropInteraction, sessionDidExit session: UIDropSession) { controller?.onDropTargeted?(false) }
+    func dropInteraction(_ i: UIDropInteraction, sessionDidUpdate session: UIDropSession) -> UIDropProposal {
+        UIDropProposal(operation: .copy)
+    }
+    func dropInteraction(_ i: UIDropInteraction, performDrop session: UIDropSession) {
+        controller?.onDropTargeted?(false)
+        // The system's copies vanish when the handler returns: copy each into our own temporary folder.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("uploads/\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var urls: [URL] = []
+        for item in session.items {
+            group.enter()
+            _ = item.itemProvider.loadFileRepresentation(for: .item, openInPlace: false) { url, _, _ in
+                defer { group.leave() }
+                guard let url else { return }
+                let dest = dir.appendingPathComponent(url.lastPathComponent)
+                if (try? FileManager.default.copyItem(at: url, to: dest)) != nil {
+                    lock.lock(); urls.append(dest); lock.unlock()
+                }
+            }
+        }
+        group.notify(queue: .main) { [weak self] in
+            if urls.isEmpty { try? FileManager.default.removeItem(at: dir) } else { self?.controller?.onDropFiles?(urls, true) }
+        }
     }
 
     // One finger (or a trackpad/mouse click): left button at that spot.

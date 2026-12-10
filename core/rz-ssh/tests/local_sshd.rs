@@ -102,3 +102,50 @@ fn exec_runs_one_command() {
     assert_eq!(status, 0);
     let _ = std::fs::remove_file(&pins);
 }
+
+#[test]
+fn upload_files_and_folders_with_unique_names() {
+    let Some((addr, user, pem)) = env() else {
+        eprintln!("RZ_TEST_SSH_ADDR not set; skipping");
+        return;
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let pins = std::env::temp_dir().join(format!("rz-ssh-up-pins-{}.txt", std::process::id()));
+    let store = Arc::new(TrustStore::open(pins.clone()));
+    let auth = SshAuth::Key { pem, passphrase: None };
+    let local = std::env::temp_dir().join(format!("rz-up-{}", std::process::id()));
+    std::fs::create_dir_all(local.join("dir/sub")).unwrap();
+    std::fs::write(local.join("it's a file.txt"), "hello æøå").unwrap();
+    std::fs::write(local.join("dir/sub/deep.bin"), vec![7u8; 600_000]).unwrap();
+    let item = |p: &str, rel: Option<&str>| {
+        let path = local.join(p);
+        let size = std::fs::metadata(&path).unwrap().len();
+        rz_ssh::UploadFile { local: path, remote: rel.unwrap_or("").into(), size }
+    };
+    let items = || {
+        vec![
+            rz_ssh::UploadItem { name: "it's a file.txt".into(), is_dir: false, files: vec![item("it's a file.txt", None)] },
+            rz_ssh::UploadItem { name: "dir".into(), is_dir: true, files: vec![item("dir/sub/deep.bin", Some("sub/deep.bin"))] },
+        ]
+    };
+    let folder = format!("rz-upload-test-{}", std::process::id());
+    let sock = || Socket::connect_tcp(&addr, Duration::from_secs(5)).unwrap();
+    let last = Mutex::new((0, 0));
+    let progress = |s, t| *last.lock().unwrap() = (s, t);
+    let up = |items| rz_ssh::upload(&rt, sock(), &addr, &user, &auth, NewKeyPolicy::PinSilently, store.clone(), &folder, items, &progress).unwrap();
+    let first = up(items());
+    assert!(first[0].ends_with("/it's a file.txt"), "{first:?}");
+    assert!(first[1].ends_with("/dir"), "{first:?}");
+    assert_eq!(*last.lock().unwrap(), (600_000 + "hello æøå".len() as u64, 600_000 + "hello æøå".len() as u64));
+    let second = up(items());
+    assert!(second[0].ends_with("/it's a file (1).txt"), "{second:?}");
+    assert!(second[1].ends_with("/dir (1)"), "{second:?}");
+    let check = format!(
+        r#"cd ~/{folder} && cat "it's a file (1).txt" && echo && wc -c < "dir (1)/sub/deep.bin"; cd && rm -rf ~/{folder}"#
+    );
+    let (status, out) = exec(&rt, sock(), &addr, &user, &auth, NewKeyPolicy::PinSilently, store, &check, Duration::from_secs(10)).unwrap();
+    assert_eq!(status, 0, "{out}");
+    assert_eq!(out.split_whitespace().collect::<Vec<_>>(), ["hello", "æøå", "600000"]);
+    let _ = std::fs::remove_dir_all(&local);
+    let _ = std::fs::remove_file(&pins);
+}
