@@ -168,8 +168,30 @@ impl NetworkClient for NoNetwork {
     }
 }
 
-struct NoopGfx;
-impl GraphicsPipelineHandler for NoopGfx {}
+/// Graphics-pipeline settings. There is no H.264 decoder (yet), and IronRDP then
+/// drops every capability set that allows H.264, which leaves only V8: GNOME's
+/// updates on that path partly never reach the picture (black areas). Offering
+/// the V10 sets with H.264 switched off makes GNOME use RemoteFX instead, which
+/// IronRDP decodes in full.
+struct GfxCaps;
+impl GraphicsPipelineHandler for GfxCaps {
+    fn capabilities(&self) -> Vec<ironrdp_egfx::pdu::CapabilitySet> {
+        use ironrdp_egfx::pdu::{
+            CapabilitiesV8Flags as V8, CapabilitiesV10Flags as V10, CapabilitiesV103Flags as V103, CapabilitiesV104Flags as V104,
+            CapabilitiesV107Flags as V107, CapabilitySet as C,
+        };
+        vec![
+            C::V10_7 { flags: V107::SMALL_CACHE | V107::AVC_DISABLED },
+            C::V10_6 { flags: V104::SMALL_CACHE | V104::AVC_DISABLED },
+            C::V10_5 { flags: V104::SMALL_CACHE | V104::AVC_DISABLED },
+            C::V10_4 { flags: V104::SMALL_CACHE | V104::AVC_DISABLED },
+            C::V10_3 { flags: V103::AVC_DISABLED },
+            C::V10_2 { flags: V10::SMALL_CACHE | V10::AVC_DISABLED },
+            C::V10 { flags: V10::SMALL_CACHE | V10::AVC_DISABLED },
+            C::V8 { flags: V8::SMALL_CACHE },
+        ]
+    }
+}
 
 type Tls = rustls::StreamOwned<rustls::ClientConnection, Socket>;
 
@@ -183,7 +205,7 @@ pub fn connect(socket: Socket, o: RdpOptions, store: Arc<TrustStore>, sink: Arc<
     let mut framed = Framed::new(socket);
     let drdynvc = DrdynvcClient::new()
         .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())))
-        .with_dynamic_channel(GraphicsPipelineClient::new(Box::new(NoopGfx), None));
+        .with_dynamic_channel(GraphicsPipelineClient::new(Box::new(GfxCaps), None));
     let mut connector = ClientConnector::new(config(&o), client_addr).with_static_channel(drdynvc);
     let should_upgrade = ironrdp_blocking::connect_begin(&mut framed, &mut connector).map_err(|e| RdpError::Other(format!("connection: {e}")))?;
     let socket = framed.into_inner_no_leftover();
