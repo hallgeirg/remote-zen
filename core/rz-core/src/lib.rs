@@ -284,6 +284,13 @@ impl Core {
 
     // ---- sessions (blocking: call from a background task)
 
+    /// Logs in over SSH and unlocks the SSH user's locked desktop sessions, so
+    /// GNOME will share the screen. For when the desktop refused because it was
+    /// locked and no SSH password was saved yet.
+    pub fn unlock_desktop(&self, host: Host, ssh_password: String) -> Result<(), CoreError> {
+        self.run_unlock(&host, ssh_password)
+    }
+
     pub fn open_terminal(
         &self,
         host: Host,
@@ -329,7 +336,7 @@ impl Core {
     ) -> Result<Arc<Desktop>, CoreError> {
         if host.desktop == DesktopKind::Rdp && host.ssh_enabled {
             if let Some(pw) = ssh_password {
-                if let Err(e) = self.unlock_desktop(&host, pw) {
+                if let Err(e) = self.run_unlock(&host, pw) {
                     eprintln!("remote-zen: unlocking {} over SSH: {e}", host.address);
                 }
             }
@@ -382,7 +389,7 @@ echo "unlocked $n"
 "#;
 
 impl Core {
-    fn unlock_desktop(&self, host: &Host, password: String) -> Result<(), CoreError> {
+    fn run_unlock(&self, host: &Host, password: String) -> Result<(), CoreError> {
         let (socket, policy) = self.dial(host, host.ssh_port)?;
         let (status, out) = rz_ssh::exec(
             &self.rt,
@@ -395,7 +402,11 @@ impl Core {
             UNLOCK_SCRIPT,
             Duration::from_secs(10),
         )
-        .map_err(conn)?;
+        .map_err(|e| match e {
+            rz_ssh::SshError::Trust(t) => t.into(),
+            rz_ssh::SshError::AuthFailed(u) => CoreError::AuthFailed { message: format!("wrong SSH password for {u}") },
+            e => conn(e),
+        })?;
         if status != 0 {
             return Err(conn(format!("exit {status}: {}", out.trim())));
         }

@@ -8,6 +8,8 @@ final class SessionModel: ObservableObject {
     enum Phase {
         case connecting
         case needsLogin(String?)
+        /// The desktop refused because its screen is locked: ask for the SSH login to unlock it.
+        case needsUnlock(String?)
         case trust(endpoint: String, fingerprint: String, changedFrom: String?)
         case failed(String)
         case terminal(TerminalController)
@@ -78,7 +80,15 @@ final class SessionModel: ObservableObject {
                     phase = .terminal(c)
                 case .desktop:
                     let c = DesktopController()
-                    c.onClosed = { [weak self] r in self?.phase = .ended(r) }
+                    c.onClosed = { [weak self] r in
+                        guard let self else { return }
+                        // GNOME won't share a locked screen; unlocking needs the SSH login.
+                        if let r, r.contains("refused to share its screen"), self.host.sshEnabled {
+                            self.phase = .needsUnlock(nil)
+                        } else {
+                            self.phase = .ended(r)
+                        }
+                    }
                     // The SSH login (if saved) lets the core unlock a locked Linux
                     // desktop before RDP; GNOME won't share a locked screen.
                     let sshPassword = host.sshEnabled ? Keychain.get(host.id + ".ssh") : nil
@@ -103,6 +113,29 @@ final class SessionModel: ObservableObject {
                 }
             } catch {
                 phase = .failed("\(error)")
+            }
+        }
+    }
+
+    /// Unlocks the screen over SSH, then connects the desktop again.
+    func unlockAndConnect(user: String, password: String, remember: Bool) {
+        if user != host.sshUser {
+            host.sshUser = user
+            model.save(host)
+        }
+        phase = .connecting
+        let (core, host) = (self.core, self.host)
+        Task {
+            do {
+                try await Task.detached { try core.unlockDesktop(host: host, sshPassword: password) }.value
+                if remember { Keychain.set(password, for: host.id + ".ssh") }
+                connect(password: typedPassword ?? Keychain.get(keychainKey))
+            } catch CoreError.AuthFailed(let m) {
+                phase = .needsUnlock(m)
+            } catch CoreError.Connection(let m) {
+                phase = .needsUnlock(m)
+            } catch {
+                phase = .needsUnlock("\(error)")
             }
         }
     }
@@ -198,6 +231,31 @@ private struct SessionBody: View {
             .formStyle(.grouped)
             .frame(maxWidth: 520)
             .onAppear { user = session.user }
+        case .needsUnlock(let error):
+            Form {
+                Section {
+                    TextField("User", text: $user).autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        #endif
+                    SecureField("Password", text: $password)
+                    Toggle("Remember in Keychain", isOn: $remember)
+                } header: {
+                    Text("\(session.host.name)'s screen is locked. Log in over SSH to unlock it")
+                } footer: {
+                    if let error { Text(error).foregroundStyle(.red) }
+                    else { Text("Your account on \(session.host.address). With Remember on, Remote Zen unlocks it by itself next time.") }
+                }
+                Button("Unlock and Connect") { session.unlockAndConnect(user: user, password: password, remember: remember) }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(user.isEmpty || password.isEmpty)
+            }
+            .formStyle(.grouped)
+            .frame(maxWidth: 520)
+            .onAppear {
+                user = session.host.sshUser.isEmpty ? session.host.desktopUser : session.host.sshUser
+                password = ""
+            }
         case .trust(let endpoint, let fp, let changedFrom):
             VStack(alignment: .leading, spacing: 14) {
                 Label(changedFrom == nil ? "First connection to this machine" : "This machine's identity changed",
