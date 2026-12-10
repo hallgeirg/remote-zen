@@ -9,3 +9,4 @@ apple/build/
 apple/RemoteZen.xcodeproj/
 apple/RzCore.xcframework/
 apple/Generated/
+!apple/App/Assets.xcassets/**/*.png
