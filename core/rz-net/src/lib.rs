@@ -33,6 +33,10 @@ pub struct Peer {
     pub os: String,
     pub online: bool,
     pub ips: Vec<String>,
+    /// Owned by the same Tailscale account as this node.
+    pub mine: bool,
+    /// The owning account's display name (or login), e.g. for devices shared with us.
+    pub owner: String,
 }
 
 fn cs(s: &str) -> CString {
@@ -69,9 +73,17 @@ impl Node {
 
     pub fn peers(&self) -> Result<Vec<Peer>> {
         let st = self.status()?;
+        let me = st["Self"]["UserID"].as_i64();
         let mut out: Vec<Peer> = st["Peer"]
             .as_object()
-            .map(|m| m.values().map(peer).collect())
+            .map(|m| {
+                m.values()
+                    // Sharee nodes are other accounts' devices that may connect to us
+                    // (Funnel ingress and the like), not machines we can use.
+                    .filter(|v| !v["ShareeNode"].as_bool().unwrap_or(false))
+                    .map(|v| peer(v, me, &st["User"]))
+                    .collect()
+            })
             .unwrap_or_default();
         out.sort_by(|a, b| b.online.cmp(&a.online).then(a.name.cmp(&b.name)));
         Ok(out)
@@ -102,8 +114,14 @@ impl Drop for Node {
     }
 }
 
-fn peer(v: &Value) -> Peer {
+fn peer(v: &Value, me: Option<i64>, users: &Value) -> Peer {
     let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
+    let uid = v["UserID"].as_i64();
+    let user = uid.map(|u| &users[u.to_string()]);
+    let owner = user
+        .and_then(|u| u["DisplayName"].as_str().filter(|n| !n.is_empty()).or(u["LoginName"].as_str()))
+        .unwrap_or("")
+        .to_string();
     Peer {
         name: s("HostName"),
         dns: s("DNSName").trim_end_matches('.').to_string(),
@@ -113,5 +131,28 @@ fn peer(v: &Value) -> Peer {
             .as_array()
             .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
             .unwrap_or_default(),
+        mine: me.is_some() && uid == me,
+        owner,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owner_and_mine() {
+        let users = serde_json::json!({
+            "1": {"LoginName": "me@example.com", "DisplayName": "Me"},
+            "2": {"LoginName": "friend@github", "DisplayName": ""},
+        });
+        let mine = peer(&serde_json::json!({"HostName": "nas", "UserID": 1}), Some(1), &users);
+        assert!(mine.mine);
+        assert_eq!(mine.owner, "Me");
+        let shared = peer(&serde_json::json!({"HostName": "pi", "UserID": 2}), Some(1), &users);
+        assert!(!shared.mine);
+        assert_eq!(shared.owner, "friend@github");
+        let unknown = peer(&serde_json::json!({"HostName": "x"}), None, &users);
+        assert!(!unknown.mine);
     }
 }

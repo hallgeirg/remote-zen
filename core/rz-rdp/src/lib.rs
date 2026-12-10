@@ -8,6 +8,7 @@
 //!   rectangles in a `FrameSink`.
 //! - Mouse, keyboard (scancodes from HID usages, Unicode for the rest), resize.
 
+mod clip;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod vt;
 
@@ -127,6 +128,7 @@ enum Input {
     Key(u16, Option<String>, bool),
     Text(String),
     Resize(u32, u32),
+    Clipboard(String),
     Close,
 }
 
@@ -149,6 +151,10 @@ impl RdpSession {
     /// Ask the server to change the desktop size (needs its display-control channel).
     pub fn resize(&self, w: u32, h: u32) {
         let _ = self.tx.lock().unwrap().send(Input::Resize(w, h));
+    }
+    /// Text copied on this device, offered to the remote clipboard.
+    pub fn set_clipboard(&self, text: String) {
+        let _ = self.tx.lock().unwrap().send(Input::Clipboard(text));
     }
     pub fn close(&self) {
         let _ = self.tx.lock().unwrap().send(Input::Close);
@@ -242,7 +248,8 @@ pub fn connect(socket: Socket, o: RdpOptions, store: Arc<TrustStore>, sink: Arc<
     let drdynvc = DrdynvcClient::new()
         .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())))
         .with_dynamic_channel(h264_pipeline());
-    let mut connector = ClientConnector::new(config(&o), client_addr).with_static_channel(drdynvc);
+    let clipboard = clip::Clipboard::default();
+    let mut connector = ClientConnector::new(config(&o), client_addr).with_static_channel(drdynvc).with_static_channel(clipboard.channel());
     let should_upgrade = ironrdp_blocking::connect_begin(&mut framed, &mut connector).map_err(|e| RdpError::Other(format!("connection: {e}")))?;
     let socket = framed.into_inner_no_leftover();
 
@@ -278,7 +285,7 @@ pub fn connect(socket: Socket, o: RdpOptions, store: Arc<TrustStore>, sink: Arc<
     std::thread::Builder::new().name("rz-rdp-io".into()).spawn(move || io_loop(framed, app_rx, dec_tx, out_rx, &io_ids))?;
     std::thread::Builder::new().name("rz-rdp-session".into()).spawn(move || {
         let link = Link { rx: dec_rx, tx: out_tx };
-        let reason = run(res, &link, &ids, sink.as_ref()).err().map(explain);
+        let reason = run(res, &link, &ids, &clipboard, sink.as_ref()).err().map(explain);
         sink.on_closed(reason);
     })?;
     Ok(RdpSession { tx: Mutex::new(tx), trust, desktop })
@@ -319,6 +326,7 @@ const IO_POLL: Duration = Duration::from_millis(4);
 enum In {
     Pdu(ironrdp_pdu::Action, Vec<u8>, Option<ironrdp_core::MonotonicInstant>),
     Resize(u32, u32),
+    Clipboard(String),
     Close,
     Lost(String),
 }
@@ -382,6 +390,10 @@ fn io_loop(mut framed: Framed<Tls>, app: mpsc::Receiver<Input>, dec: mpsc::Sende
                 Ok(Input::Text(t)) => t.chars().flat_map(|c| [Operation::UnicodeKeyPressed(c), Operation::UnicodeKeyReleased(c)]).collect(),
                 Ok(Input::Resize(w, h)) => {
                     let _ = dec.send(In::Resize(w, h));
+                    continue;
+                }
+                Ok(Input::Clipboard(t)) => {
+                    let _ = dec.send(In::Clipboard(t));
                     continue;
                 }
                 Ok(Input::Close) | Err(mpsc::TryRecvError::Disconnected) => {
@@ -448,7 +460,7 @@ fn rtt_reply(action: ironrdp_pdu::Action, frame: &[u8], ids: &ChannelIds) -> Opt
     Some(buf.into_inner())
 }
 
-fn run(res: ConnectionResult, link: &Link, ids: &ChannelIds, sink: &dyn FrameSink) -> Result<(), String> {
+fn run(res: ConnectionResult, link: &Link, ids: &ChannelIds, clipboard: &clip::Clipboard, sink: &dyn FrameSink) -> Result<(), String> {
     let (w, h) = (res.desktop_size.width, res.desktop_size.height);
     let mut image = DecodedImage::new(PixelFormat::BgrA32, w, h);
     let factory = res.activation_factory.clone();
@@ -482,6 +494,13 @@ fn run(res: ConnectionResult, link: &Link, ids: &ChannelIds, sink: &dyn FrameSin
                 }
                 continue;
             }
+            In::Clipboard(t) => {
+                clipboard.set_local(t);
+                for f in clipboard.drain(&mut stage, |t| sink.on_clipboard(t))? {
+                    link.send(f)?;
+                }
+                continue;
+            }
             In::Close => {
                 if let Ok(outs) = stage.graceful_shutdown() {
                     for o in outs {
@@ -500,6 +519,9 @@ fn run(res: ConnectionResult, link: &Link, ids: &ChannelIds, sink: &dyn FrameSin
         let t = std::time::Instant::now();
         let flow = handle(outs, link, &image, &mut shown, sink)?;
         prof.add(payload.len(), decoded, t.elapsed(), px);
+        for f in clipboard.drain(&mut stage, |t| sink.on_clipboard(t))? {
+            link.send(f)?;
+        }
         match flow {
             Flow::Go => {}
             Flow::Reactivate => reactivate(&factory, link, ids, &mut stage, &mut image, &mut shown, sink)?,
@@ -596,7 +618,7 @@ fn reactivate(
                     let wait = deadline.saturating_duration_since(std::time::Instant::now());
                     match link.rx.recv_timeout(wait) {
                         Ok(In::Pdu(ironrdp_pdu::Action::X224, p, at)) => break (p, at),
-                        Ok(In::Pdu(..)) | Ok(In::Resize(..)) => {}
+                        Ok(In::Pdu(..)) | Ok(In::Resize(..)) | Ok(In::Clipboard(..)) => {}
                         Ok(In::Lost(e)) => return Err(e),
                         Ok(In::Close) => return Err("closed during reactivation".into()),
                         Err(_) => return Err("reactivation: the server stopped answering".into()),

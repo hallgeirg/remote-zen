@@ -27,15 +27,20 @@ struct ContentView: View {
     @State private var selection: String?
     @State private var editing: Host?
 
+    /// Devices on the person's own Tailscale account, shown in "My devices".
+    private var myPeers: [TailnetPeer] { model.tailnet.state == "Running" ? model.peers.filter(\.mine) : [] }
+    /// Saved hosts that aren't one of those devices.
+    private var otherHosts: [Host] { model.hosts.filter { h in !myPeers.contains { $0.matches(h) } } }
+
     var body: some View {
         NavigationSplitView {
             List(selection: $selection) {
                 Section("Hosts") {
-                    if model.hosts.isEmpty {
-                        Text("No hosts yet. Add one with +, or from your tailnet below.")
+                    if otherHosts.isEmpty {
+                        Text(model.tailnet.state == "Running" ? "Add other machines with +." : "No hosts yet. Add one with +, or connect to Tailscale below.")
                             .font(.callout).foregroundStyle(.secondary)
                     }
-                    ForEach(model.hosts) { h in
+                    ForEach(otherHosts) { h in
                         NavigationLink(value: h.id) { HostRow(host: h) }
                             .contextMenu {
                                 Button("Edit…") { editing = h }
@@ -43,7 +48,7 @@ struct ContentView: View {
                             }
                     }
                 }
-                TailnetSection(onAdded: { h in selection = h.id; editing = h })
+                TailnetSection(peers: myPeers, onAdded: { h in selection = h.id; editing = h }, onEdit: { editing = $0 })
             }
             .navigationTitle("Remote Zen")
             .toolbar {
@@ -60,9 +65,22 @@ struct ContentView: View {
         } detail: {
             if let id = selection, let h = model.hosts.first(where: { $0.id == id }) {
                 HostDetail(host: h, onEdit: { editing = h }).id(h.id)
+            } else if let id = selection, let p = model.peer(selection: id) {
+                VStack(spacing: 12) {
+                    ProgressView()
+                    Text("Checking what \(p.name) offers…").foregroundStyle(.secondary)
+                }
             } else {
                 ContentUnavailableView("Pick a host", systemImage: "desktopcomputer",
                                        description: Text("Each host has two ways in: Terminal and Desktop."))
+            }
+        }
+        // One of my own devices, not set up yet: set it up from what answers on it, then open it.
+        .onChange(of: selection) { _, id in
+            guard let id, let p = model.peer(selection: id) else { return }
+            Task {
+                let h = await model.hostForOwnDevice(p)
+                if selection == id { selection = h.id }
             }
         }
         .sheet(item: $editing) { h in
@@ -82,16 +100,23 @@ struct HostRow: View {
                 Text(host.name.isEmpty ? host.address : host.name).fontWeight(.medium)
                 if host.tailnet { Image(systemName: "network").font(.caption).foregroundStyle(.secondary) }
             }
-            HStack(spacing: 6) {
-                if host.sshEnabled { Label("Terminal", systemImage: "terminal").labelStyle(.titleAndIcon) }
-                switch host.desktop {
-                case .vnc: Label("VNC", systemImage: "display")
-                case .rdp: Label("RDP", systemImage: "display")
-                case .none: EmptyView()
-                }
-            }
-            .font(.caption).foregroundStyle(.secondary)
+            ServicesLine(host: host)
         }
+    }
+}
+
+struct ServicesLine: View {
+    let host: Host
+    var body: some View {
+        HStack(spacing: 6) {
+            if host.sshEnabled { Label("Terminal", systemImage: "terminal").labelStyle(.titleAndIcon) }
+            switch host.desktop {
+            case .vnc: Label("VNC", systemImage: "display")
+            case .rdp: Label("RDP", systemImage: "display")
+            case .none: EmptyView()
+            }
+        }
+        .font(.caption).foregroundStyle(.secondary)
     }
 }
 
@@ -99,46 +124,88 @@ struct HostRow: View {
 
 struct TailnetSection: View {
     @EnvironmentObject var model: AppModel
+    /// The person's own devices (already filtered by the caller).
+    let peers: [TailnetPeer]
     let onAdded: (Host) -> Void
+    let onEdit: (Host) -> Void
     @State private var adding: String?
 
+    private var shared: [TailnetPeer] { model.peers.filter { !$0.mine && $0.online } }
+
     var body: some View {
-        Section("Tailnet") {
-            switch model.tailnet.state {
-            case "Off":
-                Button { model.startTailnet() } label: { Label("Connect to Tailscale", systemImage: "network") }
-            case "Running":
-                if let me = model.tailnet.selfName {
-                    Text("This device: \(me)").font(.caption).foregroundStyle(.secondary)
-                }
-                ForEach(model.peers.filter(\.online), id: \.dnsName) { p in
-                    HStack {
-                        VStack(alignment: .leading) {
-                            Text(p.name)
-                            Text(p.os).font(.caption).foregroundStyle(.secondary)
+        switch model.tailnet.state {
+        case "Running":
+            Section {
+                ForEach(peers.filter { p in p.online || model.host(for: p) != nil }, id: \.dnsName) { p in
+                    if let h = model.host(for: p) {
+                        NavigationLink(value: h.id) {
+                            DeviceRow(name: h.name.isEmpty ? p.name : h.name, detail: nil, online: p.online) { ServicesLine(host: h) }
                         }
-                        Spacer()
-                        if model.hosts.contains(where: { $0.address == p.dnsName }) {
-                            Image(systemName: "checkmark").foregroundStyle(.secondary)
-                        } else if adding == p.dnsName {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Button("Add") {
-                                adding = p.dnsName
-                                Task { let h = await model.addFromTailnet(p); adding = nil; onAdded(h) }
-                            }
-                            .buttonStyle(.borderless)
+                        .contextMenu {
+                            Button("Edit…") { onEdit(h) }
+                            Button("Check Again") { model.delete(h) }
+                        }
+                    } else {
+                        NavigationLink(value: AppModel.peerSelection(p)) {
+                            DeviceRow(name: p.name, detail: p.os, online: p.online) { EmptyView() }
                         }
                     }
                 }
-            default:
-                if let url = model.tailnet.authUrl.flatMap(URL.init(string:)) {
+            } header: {
+                Text("My devices")
+            } footer: {
+                if let me = model.tailnet.selfName { Text("This device: \(me)") }
+            }
+            if !shared.isEmpty {
+                Section("Shared with me") {
+                    ForEach(shared, id: \.dnsName) { p in
+                        HStack {
+                            DeviceRow(name: p.name, detail: p.owner.isEmpty ? p.os : "\(p.os) · from \(p.owner)", online: true) { EmptyView() }
+                            Spacer()
+                            if model.host(for: p) != nil {
+                                Image(systemName: "checkmark").foregroundStyle(.secondary)
+                            } else if adding == p.dnsName {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Button("Add") {
+                                    adding = p.dnsName
+                                    Task { let h = await model.addFromTailnet(p); adding = nil; onAdded(h) }
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                    }
+                }
+            }
+        default:
+            Section("Tailnet") {
+                if model.tailnet.state == "Off" {
+                    Button { model.startTailnet() } label: { Label("Connect to Tailscale", systemImage: "network") }
+                } else if let url = model.tailnet.authUrl.flatMap(URL.init(string:)) {
                     Button { openURL(url) } label: { Label("Sign in to Tailscale", systemImage: "person.badge.key") }
                 } else {
                     HStack { ProgressView().controlSize(.small); Text(model.tailnet.state.isEmpty ? "Starting…" : model.tailnet.state) }
                 }
             }
         }
+    }
+}
+
+struct DeviceRow<Extra: View>: View {
+    let name: String
+    let detail: String?
+    let online: Bool
+    @ViewBuilder let extra: () -> Extra
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Circle().fill(online ? Color.green : Color.secondary.opacity(0.4)).frame(width: 7, height: 7)
+                Text(name).fontWeight(.medium)
+            }
+            if let detail { Text(detail).font(.caption).foregroundStyle(.secondary) }
+            extra()
+        }
+        .opacity(online ? 1 : 0.6)
     }
 }
 

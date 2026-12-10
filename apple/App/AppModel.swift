@@ -76,6 +76,29 @@ final class AppModel: ObservableObject {
         return h
     }
 
+    /// The saved host for a tailnet device, if any.
+    func host(for p: TailnetPeer) -> Host? { hosts.first { p.matches($0) } }
+
+    /// Sidebar selection value for one of my own devices that has no saved host yet.
+    static func peerSelection(_ p: TailnetPeer) -> String { "peer:" + p.dnsName }
+    func peer(selection: String) -> TailnetPeer? {
+        guard selection.hasPrefix("peer:") else { return nil }
+        return peers.first { Self.peerSelection($0) == selection }
+    }
+
+    /// My own devices need no "Add": the first time one is opened it's saved as a
+    /// host from what answers on it. Logins are asked on first connect and remembered.
+    private var preparing: [String: Task<Host, Never>] = [:]
+    func hostForOwnDevice(_ p: TailnetPeer) async -> Host {
+        if let h = host(for: p) { return h }
+        if let t = preparing[p.dnsName] { return await t.value }
+        let t = Task { await addFromTailnet(p) }
+        preparing[p.dnsName] = t
+        let h = await t.value
+        preparing[p.dnsName] = nil
+        return h
+    }
+
     /// A host pointing at the built-in test VNC server, for trying the desktop view.
     func addTestScreen() {
         do {
@@ -85,6 +108,15 @@ final class AppModel: ObservableObject {
                           sshEnabled: false, sshPort: 22, sshUser: "", desktop: .vnc, desktopPort: port, desktopUser: ""))
             }
         } catch { errorMessage = "\(error)" }
+    }
+}
+
+extension TailnetPeer {
+    /// Whether a saved host points at this device (by MagicDNS name, short name or IP).
+    func matches(_ h: Host) -> Bool {
+        let a = h.address.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        let d = dnsName.lowercased()
+        return !a.isEmpty && (a == d || a == d.split(separator: ".").first.map(String.init) || a == ip)
     }
 }
 

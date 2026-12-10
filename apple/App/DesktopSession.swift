@@ -55,19 +55,62 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
         redraw()
     }
 
+    /// Text copied on the remote desktop: put it on this device's clipboard.
     func clipboard(text: String) {
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak self] in
             #if os(macOS)
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
+            self?.pasteboardCount = NSPasteboard.general.changeCount
             #else
             UIPasteboard.general.string = text
+            self?.pasteboardCount = UIPasteboard.general.changeCount
             #endif
         }
     }
 
     func closed(reason: String?) {
-        DispatchQueue.main.async { [weak self] in self?.onClosed?(reason) }
+        DispatchQueue.main.async { [weak self] in
+            self?.stopClipboardSync()
+            self?.onClosed?(reason)
+        }
+    }
+
+    // MARK: clipboard, this device → remote (main thread)
+
+    private var clipTimer: Timer?
+    /// The pasteboard's change count when last sent (or set from the remote side).
+    private var pasteboardCount = -1
+
+    /// While the session is open, text copied on this device is offered to the remote desktop.
+    func startClipboardSync() {
+        stopClipboardSync()
+        sendClipboardIfChanged()
+        clipTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.sendClipboardIfChanged() }
+        }
+    }
+
+    func stopClipboardSync() {
+        clipTimer?.invalidate()
+        clipTimer = nil
+    }
+
+    private func sendClipboardIfChanged() {
+        #if os(macOS)
+        guard NSApp.isActive else { return }
+        let pb = NSPasteboard.general
+        guard pb.changeCount != pasteboardCount else { return }
+        pasteboardCount = pb.changeCount
+        guard let text = pb.string(forType: .string) else { return }
+        #else
+        guard UIApplication.shared.applicationState == .active else { return }
+        let pb = UIPasteboard.general
+        guard pb.changeCount != pasteboardCount else { return }
+        pasteboardCount = pb.changeCount
+        guard pb.hasStrings, let text = pb.string else { return }
+        #endif
+        session?.setClipboard(text: text)
     }
 
     private var redrawQueued = false

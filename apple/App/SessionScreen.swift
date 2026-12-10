@@ -96,6 +96,7 @@ final class SessionModel: ObservableObject {
                         try core.openDesktop(host: host, password: password, sshPassword: sshPassword, width: 1920, height: 1080, view: c)
                     }.value
                     c.session = s
+                    c.startClipboardSync()
                     phase = .desktop(c)
                 }
                 if let pw = typedPassword, remember { Keychain.set(pw, for: keychainKey) }
@@ -143,7 +144,7 @@ final class SessionModel: ObservableObject {
     func close() {
         switch phase {
         case .terminal(let c): c.session?.close()
-        case .desktop(let c): c.session?.close()
+        case .desktop(let c): c.stopClipboardSync(); c.session?.close()
         default: break
         }
     }
@@ -230,7 +231,8 @@ private struct SessionBody: View {
             }
             .formStyle(.grouped)
             .frame(maxWidth: 520)
-            .onAppear { user = session.user }
+            // The same account is usually used for SSH and the desktop.
+            .onAppear { user = session.user.isEmpty ? (session.kind == .terminal ? session.host.desktopUser : session.host.sshUser) : session.user }
         case .needsUnlock(let error):
             Form {
                 Section {

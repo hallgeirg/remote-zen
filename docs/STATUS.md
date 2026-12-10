@@ -16,7 +16,10 @@ M1 (terminal), M2 (VNC) and M3 (RDP) are built in the Rust core and wired into o
 
 ### The app
 
-- **Hosts list**, plus a **Tailnet** section: "Connect to Tailscale" → sign-in link → online machines with **Add**. Adding a machine checks which of SSH, RDP and VNC it answers on and fills in the host.
+- **Hosts list**, plus the tailnet after "Connect to Tailscale" → sign-in link:
+  - **My devices**: machines on your own Tailscale account (same `UserID` as this node). No Add step: the first time you pick one, the app checks which of SSH, RDP and VNC answer and saves it as a host; logins are asked on first connect and kept in the Keychain. "Check Again" (right-click) forgets it so it's checked anew. Remote Zen's own nodes on your other devices are left out.
+  - **Shared with me**: machines shared from other accounts, with the owner's name and an **Add** button.
+- **Shared clipboard** in Desktop sessions, text both ways: RDP over the CLIPRDR channel (`core/rz-rdp/src/clip.rs`, tested live against GNOME with `rdp_probe --clip`), VNC over RFB cut text. The app offers this device's clipboard whenever it changes while the session is open.
 - **Each host has two big buttons: Terminal and Desktop.**
   - Terminal uses SwiftTerm.
   - Desktop uses a Metal view, with mouse, scroll, keyboard and modifier keys on the Mac, and touch, gestures and a keyboard toggle on iPad and iPhone.

@@ -93,6 +93,10 @@ pub struct TailnetPeer {
     pub os: String,
     pub online: bool,
     pub ip: Option<String>,
+    /// On the same Tailscale account as this app: ready to use without adding.
+    pub mine: bool,
+    /// The account the device belongs to (who shared it, when not `mine`).
+    pub owner: String,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -252,6 +256,8 @@ impl Core {
         node.peers()
             .unwrap_or_default()
             .into_iter()
+            // Remote Zen itself on the person's other devices: nothing to connect to.
+            .filter(|p| !p.name.starts_with("remote-zen"))
             .map(|p| {
                 let label = p.dns.split('.').next().unwrap_or("").to_string();
                 TailnetPeer {
@@ -260,6 +266,8 @@ impl Core {
                     os: p.os,
                     online: p.online,
                     ip: p.ips.first().cloned(),
+                    mine: p.mine,
+                    owner: p.owner,
                 }
             })
             .collect()
@@ -526,9 +534,13 @@ impl Desktop {
             DesktopInner::Rdp(s) => s.type_text(text),
         }
     }
+    /// Text copied on this device, for pasting on the remote desktop.
     pub fn set_clipboard(&self, text: String) {
-        if let DesktopInner::Vnc(s) = &self.inner {
-            let _ = s.set_clipboard(&text);
+        match &self.inner {
+            DesktopInner::Vnc(s) => {
+                let _ = s.set_clipboard(&text);
+            }
+            DesktopInner::Rdp(s) => s.set_clipboard(text),
         }
     }
     pub fn resize(&self, width: u32, height: u32) {

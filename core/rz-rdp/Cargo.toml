@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 ironrdp-blocking = "0.12"
+ironrdp-cliprdr = "0.9"
 ironrdp-connector = "0.12"
 ironrdp-core = "0.3"
 ironrdp-displaycontrol = "0.10"

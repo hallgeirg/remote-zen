@@ -42,7 +42,9 @@ impl FrameSink for Sink {
             eprintln!("[{:>6} ms] frame {x},{y} {w}x{h}", T0.get().map_or(0, |t| t.elapsed().as_millis()));
         }
     }
-    fn on_clipboard(&self, _: String) {}
+    fn on_clipboard(&self, t: String) {
+        eprintln!("remote clipboard: {t:?}");
+    }
     fn on_closed(&self, r: Option<String>) {
         self.0.lock().unwrap().closed = Some(r);
     }
@@ -53,7 +55,7 @@ fn main() -> anyhow::Result<()> {
     let flag = |n: &str| args.iter().position(|a| a == n);
     let value = |n: &str| flag(n).and_then(|i| args.get(i + 1)).cloned();
     let pos: Vec<&String> = args.iter().enumerate()
-        .filter(|(i, a)| !a.starts_with("--") && !(*i > 0 && matches!(args[i - 1].as_str(), "--port" | "--seconds" | "--drag" | "--to" | "--dblclick" | "--step")))
+        .filter(|(i, a)| !a.starts_with("--") && !(*i > 0 && matches!(args[i - 1].as_str(), "--port" | "--seconds" | "--clip" | "--drag" | "--to" | "--dblclick" | "--step")))
         .map(|(_, a)| a).collect();
     let host = pos.first().context("usage: rdp_probe <host> <username> [--port N] [--tailnet] [--seconds N]")?.to_string();
     let username = pos.get(1).context("username required")?.to_string();
@@ -111,6 +113,27 @@ fn main() -> anyhow::Result<()> {
         }
         s.pointer(x, y, 0);
         ms(500);
+    } else if let Some(t) = value("--clip") {
+        // In the focused text window: select all and copy (the remote text is printed
+        // when it arrives), then offer `t` to the remote clipboard, paste it over the
+        // text and save. Use only on a test window of your own.
+        let ctrl = |k: u16| {
+            s.key(0xE0, None, true);
+            s.key(k, None, true);
+            s.key(k, None, false);
+            s.key(0xE0, None, false);
+            std::thread::sleep(Duration::from_millis(400));
+        };
+        std::thread::sleep(Duration::from_secs(3));
+        ctrl(0x04); // A
+        ctrl(0x06); // C
+        std::thread::sleep(Duration::from_secs(2));
+        s.set_clipboard(t);
+        std::thread::sleep(Duration::from_secs(1));
+        ctrl(0x04); // A
+        ctrl(0x19); // V
+        ctrl(0x16); // S
+        std::thread::sleep(Duration::from_secs(secs));
     } else if flag("--ctrl-w").is_some() {
         // Close the focused tab or window.
         s.key(0xE0, None, true);
