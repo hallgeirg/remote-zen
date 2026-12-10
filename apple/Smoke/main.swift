@@ -37,7 +37,7 @@ let vncHost = Host(id: newHostId(), name: "Test screen", address: "127.0.0.1", t
 try core.saveHost(host: vncHost)
 wait("host saved and listed") { core.hosts().contains { $0.id == vncHost.id } }
 let d = Desk()
-let desktop = try core.openDesktop(host: vncHost, password: nil, width: 1280, height: 800, view: d)
+let desktop = try core.openDesktop(host: vncHost, password: nil, sshPassword: nil, width: 1280, height: 800, view: d)
 wait("desktop size reported") { d.lock.withLock { d.size != nil } }
 wait("desktop frames arrive") { d.lock.withLock { d.frames > 3 } }
 desktop.pointer(x: 100, y: 100, buttons: 1)

@@ -134,33 +134,8 @@ pub fn connect(
     store: Arc<TrustStore>,
     sink: Arc<dyn TerminalSink>,
 ) -> Result<SshSession, SshError> {
-    let result = Arc::new(Mutex::new(None));
-    let handler = Handler { endpoint: o.endpoint.clone(), policy: o.policy, store, result: result.clone() };
-    let config = Arc::new(client::Config {
-        keepalive_interval: Some(Duration::from_secs(30)),
-        ..Default::default()
-    });
-
     let (handle, channel, trust) = rt.block_on(async {
-        let stream = into_async(socket).map_err(|e| SshError::Other(e.to_string()))?;
-        let mut handle = match client::connect_stream(config, stream, handler).await {
-            Ok(h) => h,
-            Err(e) => {
-                // A refused host key surfaces as a generic error; report the real reason.
-                if let Some(Err(t)) = result.lock().unwrap().take() {
-                    return Err(SshError::Trust(t));
-                }
-                return Err(e.into());
-            }
-        };
-        let trust = match result.lock().unwrap().take() {
-            Some(Ok(t)) => t,
-            Some(Err(t)) => return Err(SshError::Trust(t)),
-            None => return Err(SshError::Other("server key was never checked".into())),
-        };
-
-        authenticate(&mut handle, &o.user, &o.auth).await?;
-
+        let (handle, trust) = login(socket, &o.endpoint, &o.user, &o.auth, o.policy, store).await?;
         let channel = handle.channel_open_session().await?;
         channel.request_pty(false, "xterm-256color", o.cols, o.rows, 0, 0, &[]).await?;
         channel.request_shell(false).await?;
@@ -193,6 +168,81 @@ pub fn connect(
     });
 
     Ok(SshSession { tx, trust })
+}
+
+/// Connects, checks the host key against the trust store and logs in.
+async fn login(
+    socket: Socket,
+    endpoint: &str,
+    user: &str,
+    auth: &SshAuth,
+    policy: NewKeyPolicy,
+    store: Arc<TrustStore>,
+) -> Result<(client::Handle<Handler>, TrustOutcome), SshError> {
+    let result = Arc::new(Mutex::new(None));
+    let handler = Handler { endpoint: endpoint.to_string(), policy, store, result: result.clone() };
+    let config = Arc::new(client::Config {
+        keepalive_interval: Some(Duration::from_secs(30)),
+        ..Default::default()
+    });
+    let stream = into_async(socket).map_err(|e| SshError::Other(e.to_string()))?;
+    let mut handle = match client::connect_stream(config, stream, handler).await {
+        Ok(h) => h,
+        Err(e) => {
+            // A refused host key surfaces as a generic error; report the real reason.
+            if let Some(Err(t)) = result.lock().unwrap().take() {
+                return Err(SshError::Trust(t));
+            }
+            return Err(e.into());
+        }
+    };
+    let trust = match result.lock().unwrap().take() {
+        Some(Ok(t)) => t,
+        Some(Err(t)) => return Err(SshError::Trust(t)),
+        None => return Err(SshError::Other("server key was never checked".into())),
+    };
+    authenticate(&mut handle, user, auth).await?;
+    Ok((handle, trust))
+}
+
+/// Runs one command (no terminal) and returns its exit status and output
+/// (stdout and stderr together). Gives up after `timeout`.
+#[allow(clippy::too_many_arguments)]
+pub fn exec(
+    rt: &Runtime,
+    socket: Socket,
+    endpoint: &str,
+    user: &str,
+    auth: &SshAuth,
+    policy: NewKeyPolicy,
+    store: Arc<TrustStore>,
+    command: &str,
+    timeout: Duration,
+) -> Result<(u32, String), SshError> {
+    rt.block_on(async {
+        tokio::time::timeout(timeout, async {
+            let (handle, _) = login(socket, endpoint, user, auth, policy, store).await?;
+            let mut channel = handle.channel_open_session().await?;
+            channel.exec(true, command).await?;
+            let (mut out, mut status) = (Vec::new(), None);
+            while let Some(msg) = channel.wait().await {
+                match msg {
+                    ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => out.extend_from_slice(&data),
+                    ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+                    ChannelMsg::Eof | ChannelMsg::Close => {
+                        if status.is_some() {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
+            Ok((status.unwrap_or(255), String::from_utf8_lossy(&out).into_owned()))
+        })
+        .await
+        .map_err(|_| SshError::Other(format!("`{command}` took longer than {timeout:?}")))?
+    })
 }
 
 async fn authenticate(handle: &mut client::Handle<Handler>, user: &str, auth: &SshAuth) -> Result<(), SshError> {

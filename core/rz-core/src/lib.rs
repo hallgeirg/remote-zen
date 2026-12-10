@@ -315,7 +315,25 @@ impl Core {
         }
     }
 
-    pub fn open_desktop(&self, host: Host, password: Option<String>, width: u32, height: u32, view: Arc<dyn DesktopOutput>) -> Result<Arc<Desktop>, CoreError> {
+    /// `ssh_password`: the host's SSH login, if saved. For RDP it is used first to
+    /// unlock the person's locked desktop session (GNOME won't share a locked
+    /// screen); that step never stops the connection.
+    pub fn open_desktop(
+        &self,
+        host: Host,
+        password: Option<String>,
+        ssh_password: Option<String>,
+        width: u32,
+        height: u32,
+        view: Arc<dyn DesktopOutput>,
+    ) -> Result<Arc<Desktop>, CoreError> {
+        if host.desktop == DesktopKind::Rdp && host.ssh_enabled {
+            if let Some(pw) = ssh_password {
+                if let Err(e) = self.unlock_desktop(&host, pw) {
+                    eprintln!("remote-zen: unlocking {} over SSH: {e}", host.address);
+                }
+            }
+        }
         let (socket, policy) = self.dial(&host, host.desktop_port)?;
         let sink = Arc::new(DeskAdapter(view));
         let password = password.unwrap_or_default();
@@ -351,7 +369,43 @@ impl Core {
     }
 }
 
+/// Unlocks the SSH user's own locked graphical sessions (systemd-logind). A
+/// no-op where nothing is locked or there is no loginctl.
+const UNLOCK_SCRIPT: &str = r#"command -v loginctl >/dev/null || exit 0
+n=0
+for s in $(loginctl list-sessions --no-legend | awk -v u="$(id -un)" '$3 == u { print $1 }'); do
+  if [ "$(loginctl show-session "$s" -p LockedHint --value 2>/dev/null)" = yes ]; then
+    loginctl unlock-session "$s" && n=$((n + 1))
+  fi
+done
+echo "unlocked $n"
+"#;
+
 impl Core {
+    fn unlock_desktop(&self, host: &Host, password: String) -> Result<(), CoreError> {
+        let (socket, policy) = self.dial(host, host.ssh_port)?;
+        let (status, out) = rz_ssh::exec(
+            &self.rt,
+            socket,
+            &format!("{}:{}", host.address, host.ssh_port),
+            &host.ssh_user,
+            &rz_ssh::SshAuth::Password(password),
+            policy,
+            self.trust.clone(),
+            UNLOCK_SCRIPT,
+            Duration::from_secs(10),
+        )
+        .map_err(conn)?;
+        if status != 0 {
+            return Err(conn(format!("exit {status}: {}", out.trim())));
+        }
+        // GNOME Shell drops the lock screen asynchronously; give it a moment.
+        if !out.contains("unlocked 0") {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+        Ok(())
+    }
+
     fn write_hosts(&self, hs: &[Host]) -> Result<(), CoreError> {
         let json = serde_json::to_vec_pretty(hs).map_err(conn)?;
         std::fs::write(self.dir.join("hosts.json"), json).map_err(conn)

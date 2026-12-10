@@ -2,7 +2,7 @@
 //! Skipped (passes trivially) when RZ_TEST_SSH_ADDR is not set.
 
 use rz_common::{NewKeyPolicy, Socket, TrustError, TrustOutcome, TrustStore};
-use rz_ssh::{SshAuth, SshError, SshOptions, TerminalSink, connect};
+use rz_ssh::{SshAuth, SshError, SshOptions, TerminalSink, connect, exec};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -77,5 +77,28 @@ fn shell_round_trip_with_host_key_pinning() {
         let _ = rx.recv_timeout(Duration::from_millis(200));
     }
     s.close();
+    let _ = std::fs::remove_file(&pins);
+}
+
+#[test]
+fn exec_runs_one_command() {
+    let Some((addr, user, key)) = env() else {
+        eprintln!("skipped: run scripts/test-sshd.sh first");
+        return;
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let pins = std::env::temp_dir().join(format!("rz-ssh-exec-pins-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&pins);
+    let store = Arc::new(TrustStore::open(pins.clone()));
+    let auth = SshAuth::Key { pem: key, passphrase: None };
+    let sock = || Socket::connect_tcp(&addr, Duration::from_secs(5)).unwrap();
+    let (status, out) =
+        exec(&rt, sock(), &addr, &user, &auth, NewKeyPolicy::PinSilently, store.clone(), "echo hi; echo err >&2; exit 3", Duration::from_secs(10))
+            .unwrap();
+    assert_eq!(status, 3);
+    assert!(out.contains("hi") && out.contains("err"), "{out:?}");
+    // The key pinned above is accepted next time without asking.
+    let (status, _) = exec(&rt, sock(), &addr, &user, &auth, NewKeyPolicy::AskFirst, store, "true", Duration::from_secs(10)).unwrap();
+    assert_eq!(status, 0);
     let _ = std::fs::remove_file(&pins);
 }

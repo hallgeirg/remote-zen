@@ -79,8 +79,11 @@ final class SessionModel: ObservableObject {
                 case .desktop:
                     let c = DesktopController()
                     c.onClosed = { [weak self] r in self?.phase = .ended(r) }
+                    // The SSH login (if saved) lets the core unlock a locked Linux
+                    // desktop before RDP; GNOME won't share a locked screen.
+                    let sshPassword = host.sshEnabled ? Keychain.get(host.id + ".ssh") : nil
                     let s = try await Task.detached {
-                        try core.openDesktop(host: host, password: password, width: 1920, height: 1080, view: c)
+                        try core.openDesktop(host: host, password: password, sshPassword: sshPassword, width: 1920, height: 1080, view: c)
                     }.value
                     c.session = s
                     phase = .desktop(c)
