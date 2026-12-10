@@ -279,6 +279,7 @@ fn run(res: ConnectionResult, mut framed: Framed<Tls>, rx: mpsc::Receiver<Input>
     // graphics pipeline into `image` and resizes it on ResetGraphics (GNOME on a
     // 4K screen: 3840x2160 right after login), so check before every update.
     let mut shown = (w, h);
+    let mut prof = Profile::new();
     let mut stage: ActiveStage = ActiveStageBuilder {
         static_channels: res.static_channels,
         user_channel_id: res.user_channel_id,
@@ -339,8 +340,14 @@ fn run(res: ConnectionResult, mut framed: Framed<Tls>, rx: mpsc::Receiver<Input>
             Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
             Err(e) => return Err(format!("connection lost: {e}")),
         };
+        let t = std::time::Instant::now();
         let outs = stage.process(&mut image, action, &payload, None).map_err(|e| e.to_string())?;
-        match handle(outs, &mut framed, &image, &mut shown, sink)? {
+        let decoded = t.elapsed();
+        let px: usize = outs.iter().map(|o| if let ActiveStageOutput::GraphicsUpdate(r) = o { (r.right - r.left + 1) as usize * (r.bottom - r.top + 1) as usize } else { 0 }).sum();
+        let t = std::time::Instant::now();
+        let flow = handle(outs, &mut framed, &image, &mut shown, sink)?;
+        prof.add(payload.len(), decoded, t.elapsed(), px);
+        match flow {
             Flow::Go => {}
             Flow::Reactivate => reactivate(&factory, &mut framed, &mut stage, &mut image, &mut shown, sink)?,
         }
@@ -357,6 +364,45 @@ fn explain(msg: String) -> String {
             .into()
     } else {
         msg
+    }
+}
+
+/// RZ_PROFILE=1: every 2 s, where the time went (stderr).
+struct Profile {
+    on: bool,
+    since: std::time::Instant,
+    bytes: usize,
+    pdus: usize,
+    decode: Duration,
+    deliver: Duration,
+    pixels: usize,
+}
+impl Profile {
+    fn new() -> Self {
+        Profile { on: std::env::var_os("RZ_PROFILE").is_some(), since: std::time::Instant::now(), bytes: 0, pdus: 0, decode: Duration::ZERO, deliver: Duration::ZERO, pixels: 0 }
+    }
+    fn add(&mut self, bytes: usize, decode: Duration, deliver: Duration, pixels: usize) {
+        if !self.on {
+            return;
+        }
+        self.bytes += bytes;
+        self.pdus += 1;
+        self.decode += decode;
+        self.deliver += deliver;
+        self.pixels += pixels;
+        let dt = self.since.elapsed();
+        if dt >= Duration::from_secs(2) {
+            let s = dt.as_secs_f64();
+            eprintln!(
+                "profile: {:.1} Mbit/s in, {:.0} pdus/s, decode {:.0}% , deliver {:.0}%, {:.1} Mpx/s updated",
+                self.bytes as f64 * 8.0 / s / 1e6,
+                self.pdus as f64 / s,
+                self.decode.as_secs_f64() / s * 100.0,
+                self.deliver.as_secs_f64() / s * 100.0,
+                self.pixels as f64 / s / 1e6
+            );
+            *self = Profile::new();
+        }
     }
 }
 
