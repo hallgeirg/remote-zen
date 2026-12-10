@@ -59,15 +59,20 @@ Builds the core, archives, signs, uploads with the App Store Connect API key and
 - Encryption: standard algorithms only, not for France, which App Store Connect records as exempt; `ITSAppUsesNonExemptEncryption` is NO, so builds don't ask.
 - The icon is drawn by `apple/tools/make-icon.swift`.
 
-## Not tested yet (needs your machines or your logins)
+## Tested live (2026-12-10)
 
-1. **RDP to Fedora (mainframe):**
-   ```bash
-   cd core && cargo run --release -p rz-rdp --example rdp_probe -- mainframe.tail2d4f18.ts.net <user>
-   ```
-   It asks for the password, trusts the certificate on the first run, and saves `s2-frame.png`.
-2. **VNC to the Mac mini with your Mac account:** use `vnc_probe`, or the app.
-3. **The app by hand.** The iOS Simulator access request timed out while you were away, so I didn't click through the UI. The Mac build is at `apple/build/DerivedData/Build/Products/Debug/RemoteZen.app`.
+- **RDP to Fedora 44 / GNOME 50 (mainframe)** works, through TestFlight on the Mac. On the way:
+  - GNOME's Remote Desktop has its own login (`grdctl rdp set-credentials`), not the Linux password. A wrong one now reads as such.
+  - GNOME sends Deactivate All after login; the app now runs the reactivation sequence.
+  - GNOME won't share a locked screen. If the host has a saved SSH login, the app unlocks it first (`loginctl unlock-session`).
+  - Without an H.264 decoder the app offers EGFX V10 with AVC off, so GNOME sends RemoteFX (the whole screen draws).
+- Hosts, pins and the Tailscale login are kept in the Keychain too, so a reinstall keeps them.
+
+## Not tested yet
+
+1. **VNC to the Mac mini with your Mac account.**
+2. **iPhone/iPad** by hand (TestFlight builds exist).
+3. Why TestFlight sometimes wants the app deleted before updating (waiting for a screenshot of the message).
 
 ## Choices made without you (easy to change)
 
