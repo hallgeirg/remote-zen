@@ -258,6 +258,7 @@ fn rgba_to_bgra(mut v: Vec<u8>) -> Vec<u8> {
 fn run(res: ConnectionResult, mut framed: Framed<Tls>, rx: mpsc::Receiver<Input>, sink: &dyn FrameSink) -> Result<(), String> {
     let (w, h) = (res.desktop_size.width, res.desktop_size.height);
     let mut image = DecodedImage::new(PixelFormat::BgrA32, w, h);
+    let factory = res.activation_factory.clone();
     sink.on_resize(w as u32, h as u32);
     let mut stage: ActiveStage = ActiveStageBuilder {
         static_channels: res.static_channels,
@@ -306,8 +307,9 @@ fn run(res: ConnectionResult, mut framed: Framed<Tls>, rx: mpsc::Receiver<Input>
             let events = input.apply(ops);
             if !events.is_empty() {
                 let outs = stage.process_fastpath_input(&mut image, &events).map_err(|e| e.to_string())?;
-                if handle(outs, &mut framed, &image, sink)? {
-                    return Ok(());
+                match handle(outs, &mut framed, &image, sink)? {
+                    Flow::Go => {}
+                    Flow::Reactivate => reactivate(&factory, &mut framed, &mut stage, &mut image, sink)?,
                 }
             }
         }
@@ -319,8 +321,9 @@ fn run(res: ConnectionResult, mut framed: Framed<Tls>, rx: mpsc::Receiver<Input>
             Err(e) => return Err(format!("connection lost: {e}")),
         };
         let outs = stage.process(&mut image, action, &payload, None).map_err(|e| e.to_string())?;
-        if handle(outs, &mut framed, &image, sink)? {
-            return Ok(());
+        match handle(outs, &mut framed, &image, sink)? {
+            Flow::Go => {}
+            Flow::Reactivate => reactivate(&factory, &mut framed, &mut stage, &mut image, sink)?,
         }
 
         // 3. Graphics-pipeline output (GNOME's normal path).
@@ -340,8 +343,70 @@ fn run(res: ConnectionResult, mut framed: Framed<Tls>, rx: mpsc::Receiver<Input>
     }
 }
 
-/// Returns true when the server ended the session.
-fn handle(outs: Vec<ActiveStageOutput>, framed: &mut Framed<Tls>, image: &DecodedImage, sink: &dyn FrameSink) -> Result<bool, String> {
+enum Flow {
+    Go,
+    /// The server sent Deactivate All: run the reactivation sequence, then go on.
+    Reactivate,
+}
+
+/// The Deactivation-Reactivation Sequence ([MS-RDPBCGR] 1.3.1.3). GNOME sends
+/// Deactivate All right after login (when the login screen hands over to the
+/// user's session) and on some resizes; the connection stays up throughout.
+fn reactivate(
+    factory: &ironrdp_connector::connection_activation::ConnectionActivationFactory,
+    framed: &mut Framed<Tls>,
+    stage: &mut ActiveStage,
+    image: &mut DecodedImage,
+    sink: &dyn FrameSink,
+) -> Result<(), String> {
+    use ironrdp_connector::Sequence as _;
+    use ironrdp_connector::connection_activation::ConnectionActivationState;
+    let mut seq = factory.create();
+    let sock = |f: &mut Framed<Tls>, t| f.get_inner_mut().0.sock.set_read_timeout(Some(Duration::from_millis(t)));
+    sock(framed, 20_000).map_err(|e| e.to_string())?;
+    let mut buf = ironrdp_core::WriteBuf::new();
+    let finished = loop {
+        if let ConnectionActivationState::Finalized { .. } = seq.connection_activation_state() {
+            break seq.connection_activation_state();
+        }
+        buf.clear();
+        let written = match seq.next_pdu_hint() {
+            Some(hint) => {
+                let pdu = framed.read_by_hint(hint).map_err(|e| format!("reactivation: {e}"))?;
+                seq.step(&pdu, framed.last_read_at(), &mut buf)
+            }
+            None => seq.step_no_input(&mut buf),
+        }
+        .map_err(|e| format!("reactivation: {e}"))?;
+        if let Some(n) = written.size() {
+            framed.write_all(&buf[..n]).map_err(|e| format!("reactivation: {e}"))?;
+        }
+    };
+    sock(framed, 15).map_err(|e| e.to_string())?;
+    let ConnectionActivationState::Finalized {
+        desktop_size, share_id, static_channel_chunk_size, enable_server_pointer, pointer_software_rendering, ..
+    } = finished
+    else {
+        unreachable!()
+    };
+    if !stage.reactivate(
+        seq.io_channel_id(),
+        seq.user_channel_id(),
+        share_id,
+        enable_server_pointer,
+        pointer_software_rendering,
+        static_channel_chunk_size,
+    ) {
+        return Err("reactivation: the server sent an invalid channel chunk size".into());
+    }
+    if (desktop_size.width, desktop_size.height) != (image.width(), image.height()) {
+        *image = DecodedImage::new(PixelFormat::BgrA32, desktop_size.width, desktop_size.height);
+        sink.on_resize(desktop_size.width as u32, desktop_size.height as u32);
+    }
+    Ok(())
+}
+
+fn handle(outs: Vec<ActiveStageOutput>, framed: &mut Framed<Tls>, image: &DecodedImage, sink: &dyn FrameSink) -> Result<Flow, String> {
     for o in outs {
         match o {
             ActiveStageOutput::ResponseFrame(f) => framed.write_all(&f).map_err(|e| e.to_string())?,
@@ -360,13 +425,11 @@ fn handle(outs: Vec<ActiveStageOutput>, framed: &mut Framed<Tls>, image: &Decode
             ActiveStageOutput::Terminate(reason) => {
                 return Err(format!("the server ended the session: {}", reason.description()));
             }
-            ActiveStageOutput::DeactivateAll => {
-                return Err("the server restarted the session (reconnect to continue)".into());
-            }
+            ActiveStageOutput::DeactivateAll => return Ok(Flow::Reactivate),
             _ => {}
         }
     }
-    Ok(false)
+    Ok(Flow::Go)
 }
 
 fn pointer_ops(x: u16, y: u16, b: u8, prev: u8) -> Vec<Operation> {
