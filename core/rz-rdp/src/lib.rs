@@ -204,14 +204,7 @@ pub fn connect(socket: Socket, o: RdpOptions, store: Arc<TrustStore>, sink: Arc<
     let upgraded = ironrdp_blocking::mark_as_upgraded(should_upgrade, &mut connector);
     let mut framed = Framed::new(tls);
     let outcome = ironrdp_blocking::connect_finalize(upgraded, connector, &mut framed, &mut NoNetwork, ServerName::new(o.host.clone()), server_public_key, None)
-        .map_err(|e| {
-            let m = e.to_string();
-            if m.contains("LOGON") || m.contains("logon") || m.contains("credssp") || m.contains("CredSSP") {
-                RdpError::AuthFailed(m)
-            } else {
-                RdpError::Other(format!("login: {m}"))
-            }
-        })?;
+        .map_err(|e| login_error(&e))?;
     let res = match outcome {
         ConnectionOutcome::Connected(r) => r,
         ConnectionOutcome::Redirected(_) => return Err(RdpError::Other("the server redirected to another machine (not supported yet)".into())),
@@ -225,6 +218,34 @@ pub fn connect(socket: Socket, o: RdpOptions, store: Arc<TrustStore>, sink: Arc<
         sink.on_closed(reason);
     })?;
     Ok(RdpSession { tx: Mutex::new(tx), trust, desktop })
+}
+
+/// IronRDP's message names only the stage ("[CredSSP] CredSSP"); the reason is in
+/// the error's sources. A refused user name or password becomes `AuthFailed` (the
+/// app asks again); anything else keeps the whole chain so it can be read.
+fn login_error(e: &ironrdp_connector::ConnectorError) -> RdpError {
+    use ironrdp_connector::sspi::{self, ErrorKind};
+    let mut chain = vec![e.to_string()];
+    let mut sspi_err: Option<&sspi::Error> = None;
+    let mut src = std::error::Error::source(e);
+    while let Some(s) = src {
+        chain.push(s.to_string());
+        sspi_err = sspi_err.or_else(|| s.downcast_ref::<sspi::Error>());
+        src = s.source();
+    }
+    let detail = chain.join(": ");
+    let Some(se) = sspi_err else { return RdpError::Other(format!("login: {detail}")) };
+    let refused = matches!(se.error_type, ErrorKind::LogonDenied | ErrorKind::NoCredentials)
+        || se.nstatus.is_some_and(|n| matches!(n.0, 0xc000_006d | 0xc000_006a | 0xc000_0064 | 0xc000_0072 | 0xc000_0234));
+    if refused {
+        RdpError::AuthFailed(
+            "wrong user name or password. On Fedora/GNOME this is the Remote Desktop user name and password \
+             set in Settings → System → Remote Desktop, not your Linux account password"
+                .into(),
+        )
+    } else {
+        RdpError::Other(format!("login (CredSSP): {detail}"))
+    }
 }
 
 fn rgba_to_bgra(mut v: Vec<u8>) -> Vec<u8> {
