@@ -60,6 +60,7 @@ unsafe extern "C" {
     ) -> CFDictionaryRef;
     static kCFTypeDictionaryKeyCallBacks: CFDictionaryKeyCallBacks;
     static kCFTypeDictionaryValueCallBacks: CFDictionaryValueCallBacks;
+    static kCFBooleanTrue: CFTypeRef;
 }
 
 #[link(name = "CoreMedia", kind = "framework")]
@@ -127,6 +128,8 @@ unsafe extern "C" {
         info_out: *mut u32,
     ) -> OSStatus;
     fn VTDecompressionSessionInvalidate(session: VTDecompressionSessionRef);
+    fn VTSessionSetProperty(session: *mut c_void, key: CFStringRef, value: CFTypeRef) -> OSStatus;
+    static kVTDecompressionPropertyKey_RealTime: CFStringRef;
 }
 
 /// 'NV12', full range: luma plane + interleaved CbCr plane.
@@ -208,6 +211,8 @@ impl VtDecoder {
                 self.session = null_mut();
                 return Err(DecoderError::msg(format!("no H.264 decoder session ({st})")));
             }
+            // A live screen, not a film: decode each picture as soon as it arrives.
+            VTSessionSetProperty(self.session, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
         }
         Ok(())
     }

@@ -171,8 +171,10 @@ impl NetworkClient for NoNetwork {
     }
 }
 
-/// Graphics-pipeline settings. On Apple devices pictures come as H.264, decoded by
-/// VideoToolbox in hardware: far less data and decoding time than RemoteFX.
+/// Graphics-pipeline settings. On Apple devices pictures come as H.264 4:2:0
+/// (AVC420), decoded by VideoToolbox in hardware: far less data and decoding time
+/// than RemoteFX. AVC444 (RZ_AVC444=1) is sharper for coloured text but needs two
+/// hardware decodes per picture (~10 ms each), which halves the frame rate at 4K.
 /// Elsewhere (or with RZ_NO_H264=1) there is no H.264 decoder, and IronRDP then
 /// drops every capability set that allows H.264, which leaves only V8: GNOME's
 /// updates on that path partly never reach the picture (black areas). Offering
@@ -188,6 +190,10 @@ impl GraphicsPipelineHandler for GfxCaps {
                 CapabilitiesV81Flags as V81, CapabilitiesV10Flags as V10, CapabilitiesV104Flags as V104, CapabilitiesV107Flags as V107,
                 CapabilitySet as C,
             };
+            if std::env::var_os("RZ_AVC444").is_none() {
+                // H.264 4:2:0 only: one hardware decode per picture instead of AVC444's two.
+                return vec![C::V8_1 { flags: V81::SMALL_CACHE | V81::AVC420_ENABLED }];
+            }
             return vec![
                 C::V10_7 { flags: V107::SMALL_CACHE },
                 C::V10_6 { flags: V104::SMALL_CACHE },

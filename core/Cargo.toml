@@ -1,3 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["rz-common", "rz-core", "rz-ffi-spike", "rz-net", "rz-rdp", "rz-ssh", "rz-vnc"]
+
+# IronRDP's graphics pipeline with the AVC444 colour work spread over all cores
+# (vendor/ironrdp-egfx, marked "remote-zen:"); upstream does it on one.
+[patch.crates-io]
+ironrdp-egfx = { path = "vendor/ironrdp-egfx" }
