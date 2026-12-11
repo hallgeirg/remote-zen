@@ -101,7 +101,7 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
         clipTimer = nil
     }
 
-    private func sendClipboardIfChanged() {
+    func sendClipboardIfChanged() {
         #if os(macOS)
         guard NSApp.isActive else { return }
         let pb = NSPasteboard.general
@@ -131,6 +131,42 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
             self.view?.setNeedsDisplay()
             #endif
         }
+    }
+
+    // MARK: keyboard
+
+    /// Linux desktops: the Mac's Command key works as Control (Cmd+C copies, Cmd+V
+    /// pastes, as on the Mac); Command pressed on its own is the Super key (GNOME's
+    /// Activities). Macs get Command as Command.
+    var commandIsControl = false
+    private var commandDown = false
+    private var commandUsed = false
+    private var controlDown = false
+
+    /// Every key from the keyboard goes through here (HID usage page 7).
+    func key(_ hid: UInt16, text: String?, down: Bool) {
+        let isCommand = hid == 0xE3 || hid == 0xE7
+        if isCommand {
+            commandDown = down
+            if commandIsControl {
+                if down {
+                    commandUsed = false
+                } else if commandUsed {
+                    session?.key(hidUsage: 0xE0, text: nil, down: false)
+                } else {
+                    chord([0xE3])
+                }
+                return
+            }
+        }
+        if hid == 0xE0 || hid == 0xE4 { controlDown = down }
+        // Paste: make sure the remote clipboard has what was just copied here first.
+        if down && hid == 0x19 && (commandDown || controlDown) { sendClipboardIfChanged() }
+        if commandIsControl && commandDown && down && !isCommand && !commandUsed {
+            session?.key(hidUsage: 0xE0, text: nil, down: true)
+            commandUsed = true
+        }
+        session?.key(hidUsage: hid, text: text, down: down)
     }
 
     /// Presses the keys in order and lets go in reverse (a shortcut such as Ctrl+Left).
@@ -303,11 +339,11 @@ final class DesktopMTKView: MTKView {
     }
     override func keyDown(with e: NSEvent) {
         guard let hid = macKeyCodeToHID[e.keyCode] else { return }
-        controller?.session?.key(hidUsage: hid, text: text(e), down: true)
+        controller?.key(hid, text: text(e), down: true)
     }
     override func keyUp(with e: NSEvent) {
         guard let hid = macKeyCodeToHID[e.keyCode] else { return }
-        controller?.session?.key(hidUsage: hid, text: nil, down: false)
+        controller?.key(hid, text: nil, down: false)
     }
     override func flagsChanged(with e: NSEvent) {
         guard let hid = macKeyCodeToHID[e.keyCode] else { return }
@@ -321,7 +357,7 @@ final class DesktopMTKView: MTKView {
         default: return
         }
         let down = e.modifierFlags.contains(flag)
-        controller?.session?.key(hidUsage: hid, text: nil, down: down)
+        controller?.key(hid, text: nil, down: down)
         if e.keyCode == 57 { controller?.session?.key(hidUsage: hid, text: nil, down: !down) } // caps lock: send the toggle as a tap
     }
     // Let Cmd-key combinations reach the remote machine instead of our menus.
@@ -329,6 +365,9 @@ final class DesktopMTKView: MTKView {
         guard window?.firstResponder === self, e.type == .keyDown, e.modifierFlags.contains(.command) else { return false }
         if ["q", "w", "`"].contains(e.charactersIgnoringModifiers ?? "") { return false } // keep quit/close/window cycling local
         keyDown(with: e)
+        // AppKit sends no keyUp for Command shortcuts: let go here, or the remote side
+        // would think the key is still held (and repeat it).
+        if let hid = macKeyCodeToHID[e.keyCode] { controller?.key(hid, text: nil, down: false) }
         return true
     }
 }
@@ -458,7 +497,7 @@ final class DesktopMTKView: MTKView, UIKeyInput, UIDropInteractionDelegate {
         for p in presses {
             guard let k = p.key else { continue }
             let typed = k.modifierFlags.intersection([.command, .control]).isEmpty ? k.characters : nil
-            controller?.session?.key(hidUsage: UInt16(k.keyCode.rawValue), text: typed, down: true)
+            controller?.key(UInt16(k.keyCode.rawValue), text: typed, down: true)
             handled = true
         }
         if !handled { super.pressesBegan(presses, with: event) }
@@ -467,7 +506,7 @@ final class DesktopMTKView: MTKView, UIKeyInput, UIDropInteractionDelegate {
         var handled = false
         for p in presses {
             guard let k = p.key else { continue }
-            controller?.session?.key(hidUsage: UInt16(k.keyCode.rawValue), text: nil, down: false)
+            controller?.key(UInt16(k.keyCode.rawValue), text: nil, down: false)
             handled = true
         }
         if !handled { super.pressesEnded(presses, with: event) }

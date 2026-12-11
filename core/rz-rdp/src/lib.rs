@@ -280,11 +280,12 @@ pub fn connect(socket: Socket, o: RdpOptions, store: Arc<TrustStore>, sink: Arc<
     let (tx, app_rx) = mpsc::channel();
     let (dec_tx, dec_rx) = mpsc::channel();
     let (out_tx, out_rx) = mpsc::channel();
+    let (clip_tx, clip_rx) = mpsc::channel();
     let ids = Arc::new(ChannelIds { user: AtomicU16::new(res.user_channel_id), message: res.message_channel_id });
     let io_ids = ids.clone();
-    std::thread::Builder::new().name("rz-rdp-io".into()).spawn(move || io_loop(framed, app_rx, dec_tx, out_rx, &io_ids))?;
+    std::thread::Builder::new().name("rz-rdp-io".into()).spawn(move || io_loop(framed, app_rx, dec_tx, out_rx, clip_rx, &io_ids))?;
     std::thread::Builder::new().name("rz-rdp-session".into()).spawn(move || {
-        let link = Link { rx: dec_rx, tx: out_tx };
+        let link = Link { rx: dec_rx, tx: out_tx, clip_done: clip_tx };
         let reason = run(res, &link, &ids, &clipboard, sink.as_ref()).err().map(explain);
         sink.on_closed(reason);
     })?;
@@ -335,6 +336,8 @@ enum In {
 struct Link {
     rx: mpsc::Receiver<In>,
     tx: mpsc::Sender<Vec<u8>>,
+    /// Told when the clipboard frames for an `In::Clipboard` have been queued.
+    clip_done: mpsc::Sender<()>,
 }
 impl Link {
     /// Never fails: when the network thread has gone, the reason it went (or the
@@ -363,7 +366,14 @@ struct ChannelIds {
 /// behind the mouse whenever decoding could not keep up (large windows at 4K).
 /// Everything else goes to the session thread in order; its frame acknowledgements
 /// still go out only after a picture is decoded, which is what paces the server.
-fn io_loop(mut framed: Framed<Tls>, app: mpsc::Receiver<Input>, dec: mpsc::Sender<In>, out: mpsc::Receiver<Vec<u8>>, ids: &ChannelIds) {
+fn io_loop(
+    mut framed: Framed<Tls>,
+    app: mpsc::Receiver<Input>,
+    dec: mpsc::Sender<In>,
+    out: mpsc::Receiver<Vec<u8>>,
+    clip_done: mpsc::Receiver<()>,
+    ids: &ChannelIds,
+) {
     let mut input = Database::new();
     let mut prev_buttons = 0u8;
     let mut app_open = true;
@@ -398,7 +408,28 @@ fn io_loop(mut framed: Framed<Tls>, app: mpsc::Receiver<Input>, dec: mpsc::Sende
                     continue;
                 }
                 Ok(Input::Clipboard(t)) => {
-                    let _ = dec.send(In::Clipboard(t));
+                    // Copy then paste: the new clipboard must reach the server before the
+                    // paste keys that follow, or the old text is pasted. Send the input
+                    // gathered so far, wait for the session thread's clipboard frames,
+                    // send them, then go on with the keys.
+                    if dec.send(In::Clipboard(t)).is_err() {
+                        return;
+                    }
+                    let _ = clip_done.recv_timeout(Duration::from_millis(500));
+                    let mut frames = Vec::new();
+                    for chunk in input_frames(&events) {
+                        frames.push(chunk);
+                    }
+                    events.clear();
+                    while let Ok(f) = out.try_recv() {
+                        frames.push(Ok(f));
+                    }
+                    for f in frames {
+                        if let Err(e) = f.and_then(|f| framed.write_all(&f).map_err(|e| format!("connection lost: {e}"))) {
+                            let _ = dec.send(In::Lost(e));
+                            return;
+                        }
+                    }
                     continue;
                 }
                 Ok(Input::Close) | Err(mpsc::TryRecvError::Disconnected) => {
@@ -410,10 +441,7 @@ fn io_loop(mut framed: Framed<Tls>, app: mpsc::Receiver<Input>, dec: mpsc::Sende
             };
             events.extend(input.apply(ops));
         }
-        for chunk in events.chunks(ironrdp_pdu::input::fast_path::FastPathInput::MAX_EVENTS) {
-            let frame = ironrdp_pdu::input::fast_path::FastPathInput::new(chunk.to_vec())
-                .map_err(|e| e.to_string())
-                .and_then(|pdu| ironrdp_core::encode_vec(&pdu).map_err(|e| e.to_string()));
+        for frame in input_frames(&events) {
             let sent = frame.and_then(|f| framed.write_all(&f).map_err(|e| format!("connection lost: {e}")));
             if let Err(e) = sent {
                 let _ = dec.send(In::Lost(e));
@@ -440,6 +468,18 @@ fn io_loop(mut framed: Framed<Tls>, app: mpsc::Receiver<Input>, dec: mpsc::Sende
             }
         }
     }
+}
+
+/// Fast-path input frames for `events`.
+fn input_frames(events: &[ironrdp_pdu::input::fast_path::FastPathInputEvent]) -> Vec<Result<Vec<u8>, String>> {
+    events
+        .chunks(ironrdp_pdu::input::fast_path::FastPathInput::MAX_EVENTS)
+        .map(|chunk| {
+            ironrdp_pdu::input::fast_path::FastPathInput::new(chunk.to_vec())
+                .map_err(|e| e.to_string())
+                .and_then(|pdu| ironrdp_core::encode_vec(&pdu).map_err(|e| e.to_string()))
+        })
+        .collect()
 }
 
 /// The answer to a round-trip-time ping ([MS-RDPBCGR] 2.2.14.1.1), if `frame` is one.
@@ -504,6 +544,7 @@ fn run(res: ConnectionResult, link: &Link, ids: &ChannelIds, clipboard: &clip::C
                 for f in clipboard.drain(&mut stage, |t| sink.on_clipboard(t))? {
                     link.send(f)?;
                 }
+                let _ = link.clip_done.send(());
                 continue;
             }
             In::Close => {

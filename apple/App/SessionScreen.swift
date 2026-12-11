@@ -164,6 +164,7 @@ final class SessionModel: ObservableObject {
                         try core.openDesktop(host: host, password: password, sshPassword: sshPassword, width: 1920, height: 1080, view: c)
                     }.value
                     c.session = s
+                    c.commandIsControl = remoteOS == .linux
                     c.startClipboardSync()
                     c.onDropTargeted = { [weak self] t in self?.dropTargeted = t }
                     c.onDropFiles = { [weak self] urls, temporary in self?.upload(urls, temporary: temporary) }

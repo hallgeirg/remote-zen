@@ -24,7 +24,8 @@ M1 (terminal), M2 (VNC) and M3 (RDP) are built in the Rust core and wired into o
   - Mac (VNC): Mission Control (Ctrl+Up), Launchpad (opened over SSH, macOS 15 and older), Show Desktop (F11), previous/next space (Ctrl+Left/Right).
   - GNOME (RDP, Linux VNC): Activities (Super), Show Applications (Super twice), previous/next workspace (Super+Page Up/Down).
 - **File upload by drag and drop** in Desktop sessions (Mac: from Finder; iPad: from Files or another app): files and folders are copied over SSH into `~/Downloads` on the host, with unique names ("a (1).txt") and a progress bar. Uses the host's SSH login (asked once, kept in the Keychain). Plain `sh`/`mkdir`/`cat` on the remote side, no SFTP (`rz_ssh::upload`, tested live against Fedora in `tests/local_sshd.rs`).
-- **Shared clipboard** in Desktop sessions, text both ways: RDP over the CLIPRDR channel (`core/rz-rdp/src/clip.rs`, tested live against GNOME with `rdp_probe --clip`), VNC over RFB cut text. The app offers this device's clipboard whenever it changes while the session is open.
+- **Shared clipboard** in Desktop sessions, text both ways: RDP over the CLIPRDR channel (`core/rz-rdp/src/clip.rs`, tested live against GNOME with `rdp_probe --clip`), VNC over RFB cut text. The app offers this device's clipboard whenever it changes while the session is open, and again right before a paste shortcut; over RDP the new clipboard reaches the server before the paste keys (tested with copy-then-immediate-paste against GNOME).
+- **Command key on Linux desktops** works as Control (Cmd+C, Cmd+V, Cmd+X, Cmd+A… as on a Mac); Command pressed alone is Super (GNOME's Activities). Macs get Command as Command.
 - **Each host has two big buttons: Terminal and Desktop.**
   - Terminal uses SwiftTerm.
   - Desktop uses a Metal view, with mouse, scroll, keyboard and modifier keys on the Mac, and touch, gestures and a keyboard toggle on iPad and iPhone.

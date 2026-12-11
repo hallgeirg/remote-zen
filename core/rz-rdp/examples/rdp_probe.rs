@@ -129,7 +129,7 @@ fn main() -> anyhow::Result<()> {
         ctrl(0x06); // C
         std::thread::sleep(Duration::from_secs(2));
         s.set_clipboard(t);
-        std::thread::sleep(Duration::from_secs(1));
+        // No pause: the paste right after the copy must get the new text.
         ctrl(0x04); // A
         ctrl(0x19); // V
         ctrl(0x16); // S
