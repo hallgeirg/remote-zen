@@ -74,6 +74,7 @@ func openURL(_ url: URL) {
 #if os(macOS)
 struct TerminalHostView: NSViewRepresentable {
     let controller: TerminalController
+    var active = true
     func makeNSView(context: Context) -> SwiftTerm.TerminalView {
         let v = SwiftTerm.TerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
         v.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
@@ -81,11 +82,17 @@ struct TerminalHostView: NSViewRepresentable {
         DispatchQueue.main.async { v.window?.makeFirstResponder(v) }
         return v
     }
-    func updateNSView(_ v: SwiftTerm.TerminalView, context: Context) {}
+    func makeCoordinator() -> ActiveState { ActiveState() }
+    func updateNSView(_ v: SwiftTerm.TerminalView, context: Context) {
+        v.isHidden = !active
+        if active && !context.coordinator.wasActive { DispatchQueue.main.async { v.window?.makeFirstResponder(v) } }
+        context.coordinator.wasActive = active
+    }
 }
 #else
 struct TerminalHostView: UIViewRepresentable {
     let controller: TerminalController
+    var active = true
     func makeUIView(context: Context) -> SwiftTerm.TerminalView {
         let v = SwiftTerm.TerminalView(frame: CGRect(x: 0, y: 0, width: 400, height: 600))
         v.font = UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
@@ -93,6 +100,12 @@ struct TerminalHostView: UIViewRepresentable {
         DispatchQueue.main.async { _ = v.becomeFirstResponder() }
         return v
     }
-    func updateUIView(_ v: SwiftTerm.TerminalView, context: Context) {}
+    func makeCoordinator() -> ActiveState { ActiveState() }
+    func updateUIView(_ v: SwiftTerm.TerminalView, context: Context) {
+        v.isHidden = !active
+        if active && !context.coordinator.wasActive { _ = v.becomeFirstResponder() }
+        if !active && context.coordinator.wasActive { _ = v.resignFirstResponder() }
+        context.coordinator.wasActive = active
+    }
 }
 #endif

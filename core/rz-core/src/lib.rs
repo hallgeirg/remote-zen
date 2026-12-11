@@ -342,6 +342,32 @@ impl Core {
         })
     }
 
+    /// Runs one shell command on the host over SSH and returns what it printed.
+    /// For small actions (opening Launchpad on a Mac, reading its version).
+    pub fn ssh_command(&self, host: Host, ssh_password: String, command: String) -> Result<String, CoreError> {
+        let (socket, policy) = self.dial(&host, host.ssh_port)?;
+        let (status, out) = rz_ssh::exec(
+            &self.rt,
+            socket,
+            &format!("{}:{}", host.address, host.ssh_port),
+            &host.ssh_user,
+            &rz_ssh::SshAuth::Password(ssh_password),
+            policy,
+            self.trust.clone(),
+            &command,
+            Duration::from_secs(10),
+        )
+        .map_err(|e| match e {
+            rz_ssh::SshError::Trust(t) => t.into(),
+            rz_ssh::SshError::AuthFailed(u) => CoreError::AuthFailed { message: format!("wrong SSH password for {u}") },
+            e => conn(e),
+        })?;
+        if status != 0 {
+            return Err(conn(format!("`{command}` failed: {}", out.trim())));
+        }
+        Ok(out)
+    }
+
     pub fn open_terminal(
         &self,
         host: Host,

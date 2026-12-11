@@ -30,11 +30,61 @@ final class SessionModel: ObservableObject {
     @Published var dropTargeted = false
     /// Dropped files waiting for the SSH login (asked in a sheet).
     @Published var uploadNeedsLogin: UploadLogin?
+    /// Something that needs the host's SSH login first: copying files, or opening Launchpad.
     struct UploadLogin: Identifiable {
         let id = UUID()
-        let urls: [URL]
-        let temporary: Bool
+        var urls: [URL] = []
+        var temporary = false
+        var launchpad = false
         let error: String?
+    }
+
+    // MARK: special keys
+
+    enum RemoteOS { case mac, linux }
+    /// Which special keys to offer: GNOME for RDP and Linux VNC, macOS for Macs.
+    var remoteOS: RemoteOS {
+        if host.desktop == .rdp { return .linux }
+        if let p = model.peers.first(where: { $0.matches(host) }) { return p.os.lowercased().contains("mac") ? .mac : .linux }
+        return host.desktopUser.isEmpty ? .linux : .mac
+    }
+    /// The Mac's major macOS version, once read over SSH (Launchpad is gone from macOS 26).
+    @Published var macMajor: Int?
+    var showsLaunchpad: Bool { remoteOS == .mac && host.sshEnabled && (macMajor ?? 0) <= 15 }
+
+    /// Reads the Mac's macOS version when its SSH login is saved.
+    func readMacVersion() {
+        guard remoteOS == .mac, host.sshEnabled, !host.sshUser.isEmpty, let pw = Keychain.get(host.id + ".ssh") else { return }
+        let (core, host) = (self.core, self.host)
+        Task {
+            let out = try? await Task.detached { try core.sshCommand(host: host, sshPassword: pw, command: "sw_vers -productMajorVersion") }.value
+            if let v = out.flatMap({ Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }) { macMajor = v }
+        }
+    }
+
+    /// Launchpad has no default shortcut, so it's opened over SSH.
+    func launchpad() {
+        guard !host.sshUser.isEmpty, let pw = Keychain.get(host.id + ".ssh") else {
+            uploadNeedsLogin = UploadLogin(launchpad: true, error: nil)
+            return
+        }
+        openLaunchpad(password: pw, remember: false)
+    }
+
+    private func openLaunchpad(password: String, remember: Bool) {
+        let (core, host) = (self.core, self.host)
+        Task {
+            do {
+                _ = try await Task.detached { try core.sshCommand(host: host, sshPassword: password, command: "open -a Launchpad") }.value
+                if remember { Keychain.set(password, for: host.id + ".ssh") }
+                if macMajor == nil { readMacVersion() }
+            } catch CoreError.AuthFailed(let m) {
+                Keychain.delete(host.id + ".ssh")
+                uploadNeedsLogin = UploadLogin(launchpad: true, error: m)
+            } catch {
+                upload = .failed("Couldn't open Launchpad: \(error)")
+            }
+        }
     }
     var host: Host
     let kind: SessionKind
@@ -117,6 +167,7 @@ final class SessionModel: ObservableObject {
                     c.startClipboardSync()
                     c.onDropTargeted = { [weak self] t in self?.dropTargeted = t }
                     c.onDropFiles = { [weak self] urls, temporary in self?.upload(urls, temporary: temporary) }
+                    readMacVersion()
                     phase = .desktop(c)
                 }
                 if let pw = typedPassword, remember { Keychain.set(pw, for: keychainKey) }
@@ -183,7 +234,11 @@ final class SessionModel: ObservableObject {
             host.sshUser = user
             model.save(host)
         }
-        send(pending.urls, temporary: pending.temporary, password: password, remember: remember)
+        if pending.launchpad {
+            openLaunchpad(password: password, remember: remember)
+        } else {
+            send(pending.urls, temporary: pending.temporary, password: password, remember: remember)
+        }
     }
 
     func cancelUploadLogin() {
@@ -241,31 +296,21 @@ final class SessionModel: ObservableObject {
 }
 
 struct SessionScreen: View {
-    let host: Host
-    let kind: SessionKind
+    @ObservedObject var session: SessionModel
+    /// Shown and focused (other open sessions stay connected in the background).
+    let active: Bool
     let onClose: () -> Void
-    @EnvironmentObject var model: AppModel
-    @StateObject private var s = Holder()
-
-    /// Builds the SessionModel once, with the environment's AppModel.
-    final class Holder: ObservableObject {
-        var session: SessionModel?
-    }
 
     var body: some View {
-        let session = s.session ?? {
-            let m = SessionModel(host: host, kind: kind, model: model)
-            s.session = m
-            m.start()
-            return m
-        }()
-        SessionBody(session: session, onClose: { session.close(); onClose() })
+        SessionBody(session: session, active: active, onClose: onClose)
     }
 }
 
 private struct SessionBody: View {
     @ObservedObject var session: SessionModel
+    let active: Bool
     let onClose: () -> Void
+    @AppStorage("showSideKeys") private var showSideKeys = true
     @State private var user = ""
     @State private var password = ""
     @State private var remember = true
@@ -276,19 +321,27 @@ private struct SessionBody: View {
     var body: some View {
         content
             .toolbar {
-                ToolbarItem {
-                    Button { onClose() } label: { Label("Disconnect", systemImage: "xmark.circle") }
-                }
-                #if os(iOS)
-                if case .desktop(let c) = session.phase {
-                    ToolbarItem {
-                        Button {
-                            keyboardShown.toggle()
-                            _ = keyboardShown ? c.view?.becomeFirstResponder() : c.view?.resignFirstResponder()
-                        } label: { Label("Keyboard", systemImage: "keyboard") }
+                if active {
+                    if case .desktop = session.phase {
+                        ToolbarItem {
+                            Button { showSideKeys.toggle() } label: { Label(showSideKeys ? "Hide Special Keys" : "Show Special Keys", systemImage: "sidebar.left") }
+                                .help(showSideKeys ? "Hide the special keys bar" : "Show the special keys bar")
+                        }
                     }
+                    ToolbarItem {
+                        Button { onClose() } label: { Label("Disconnect", systemImage: "xmark.circle") }
+                    }
+                    #if os(iOS)
+                    if case .desktop(let c) = session.phase {
+                        ToolbarItem {
+                            Button {
+                                keyboardShown.toggle()
+                                _ = keyboardShown ? c.view?.becomeFirstResponder() : c.view?.resignFirstResponder()
+                            } label: { Label("Keyboard", systemImage: "keyboard") }
+                        }
+                    }
+                    #endif
                 }
-                #endif
             }
     }
 
@@ -387,13 +440,16 @@ private struct SessionBody: View {
                 Button("Reconnect") { session.start() }
             }
         case .terminal(let c):
-            TerminalHostView(controller: c)
+            TerminalHostView(controller: c, active: active)
                 #if os(macOS)
                 .padding(4)
                 #endif
                 .background(Color.black)
         case .desktop(let c):
-            DesktopHostView(controller: c)
+            HStack(spacing: 0) {
+                if showSideKeys { SideKeys(controller: c, session: session) }
+                DesktopHostView(controller: c, active: active)
+            }
                 .ignoresSafeArea(edges: .bottom)
                 .overlay { if session.dropTargeted { DropHint(host: session.host) } }
                 .overlay(alignment: .bottom) { UploadBanner(session: session) }
@@ -477,15 +533,16 @@ private struct UploadLoginSheet: View {
                 SecureField("Password", text: $password)
                 Toggle("Remember in Keychain", isOn: $remember)
             } header: {
-                Text("Log in to \(session.host.address) over SSH to copy files there")
+                Text(pending.launchpad ? "Log in to \(session.host.address) over SSH to open Launchpad" : "Log in to \(session.host.address) over SSH to copy files there")
             } footer: {
                 if let e = pending.error { Text(e).foregroundStyle(.red) }
+                else if pending.launchpad { Text("Launchpad has no keyboard shortcut, so Remote Zen opens it over SSH (Remote Login).") }
                 else { Text("Files go to the Downloads folder of this account.") }
             }
             HStack {
                 Button("Cancel", role: .cancel) { session.cancelUploadLogin() }
                 Spacer()
-                Button("Copy Files") { session.uploadLogin(pending, user: user, password: password, remember: remember) }
+                Button(pending.launchpad ? "Open Launchpad" : "Copy Files") { session.uploadLogin(pending, user: user, password: password, remember: remember) }
                     .keyboardShortcut(.defaultAction)
                     .disabled(user.isEmpty || password.isEmpty)
             }
@@ -494,4 +551,63 @@ private struct UploadLoginSheet: View {
         .frame(minWidth: 420)
         .onAppear { user = session.host.sshUser.isEmpty ? session.host.desktopUser : session.host.sshUser }
     }
+}
+
+/// Special keys for the remote system, in a bar at the side like Sidecar's.
+private struct SideKeys: View {
+    let controller: DesktopController
+    @ObservedObject var session: SessionModel
+
+    var body: some View {
+        VStack(spacing: 6) {
+            switch session.remoteOS {
+            case .mac:
+                key("Mission Control", "rectangle.3.group") { controller.chord([Hid.ctrl, Hid.up]) }
+                if session.showsLaunchpad { key("Launchpad", "square.grid.3x3") { session.launchpad() } }
+                key("Show Desktop", "menubar.dock.rectangle") { controller.chord([Hid.f11]) }
+                Divider().frame(width: 28)
+                key("Previous Space", "arrow.left") { controller.chord([Hid.ctrl, Hid.left]) }
+                key("Next Space", "arrow.right") { controller.chord([Hid.ctrl, Hid.right]) }
+            case .linux:
+                key("Activities", "square.on.square") { controller.chord([Hid.superKey]) }
+                // Super twice: the overview, then its applications grid.
+                key("Show Applications", "square.grid.3x3") {
+                    controller.chord([Hid.superKey])
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { controller.chord([Hid.superKey]) }
+                }
+                Divider().frame(width: 28)
+                key("Previous Workspace", "arrow.left") { controller.chord([Hid.superKey, Hid.pageUp]) }
+                key("Next Workspace", "arrow.right") { controller.chord([Hid.superKey, Hid.pageDown]) }
+            }
+        }
+        .padding(.vertical, 10)
+        .padding(.horizontal, 6)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+        .padding(6)
+        .frame(maxHeight: .infinity)
+    }
+
+    private func key(_ title: String, _ icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 18, weight: .medium))
+                .frame(width: 40, height: 40)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .help(title)
+        .accessibilityLabel(title)
+    }
+}
+
+/// USB HID usages for the special keys.
+enum Hid {
+    static let ctrl: UInt16 = 0xE0
+    static let superKey: UInt16 = 0xE3
+    static let up: UInt16 = 0x52
+    static let left: UInt16 = 0x50
+    static let right: UInt16 = 0x4F
+    static let pageUp: UInt16 = 0x4B
+    static let pageDown: UInt16 = 0x4E
+    static let f11: UInt16 = 0x44
 }

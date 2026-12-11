@@ -12,6 +12,8 @@ final class AppModel: ObservableObject {
     @Published var tailnet = TailnetStatus(state: "Off", authUrl: nil, selfName: nil)
     @Published var peers: [TailnetPeer] = []
     @Published var errorMessage: String?
+    /// Open Terminal and Desktop sessions, across hosts; they keep running while another is shown.
+    @Published var sessions: [OpenSession] = []
     private var poll: Task<Void, Never>?
 
     init() {
@@ -42,6 +44,25 @@ final class AppModel: ObservableObject {
         Keychain.delete(h.id + ".desktop")
         reload()
         backUp()
+    }
+
+    // MARK: sessions
+
+    /// Opens a session. Terminal always opens a new one (several per host are fine);
+    /// Desktop returns the host's open desktop if there is one.
+    func openSession(_ h: Host, _ kind: SessionKind) -> OpenSession {
+        if kind == .desktop, let s = sessions.first(where: { $0.hostId == h.id && $0.kind == .desktop }) { return s }
+        let n = sessions.filter { $0.hostId == h.id && $0.kind == kind }.count
+        let m = SessionModel(host: h, kind: kind, model: self)
+        let s = OpenSession(model: m, number: n + 1)
+        sessions.append(s)
+        m.start()
+        return s
+    }
+
+    func closeSession(_ s: OpenSession) {
+        s.model.close()
+        sessions.removeAll { $0.id == s.id }
     }
 
     // MARK: tailnet
@@ -137,6 +158,24 @@ final class AppModel: ObservableObject {
                           sshEnabled: false, sshPort: 22, sshUser: "", desktop: .vnc, desktopPort: port, desktopUser: ""))
             }
         } catch { errorMessage = "\(error)" }
+    }
+}
+
+/// One open session in the sidebar.
+@MainActor
+final class OpenSession: Identifiable {
+    let id = "session:" + UUID().uuidString
+    let model: SessionModel
+    /// 1 for the first Terminal (or Desktop) to a host, 2 for the next…
+    let number: Int
+    var hostId: String { model.host.id }
+    var kind: SessionKind { model.kind }
+    init(model: SessionModel, number: Int) { self.model = model; self.number = number }
+
+    var title: String {
+        let h = model.host.name.isEmpty ? model.host.address : model.host.name
+        let k = kind == .terminal ? "Terminal" : "Desktop"
+        return "\(h) — \(k)\(number > 1 ? " \(number)" : "")"
     }
 }
 

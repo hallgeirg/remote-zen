@@ -19,6 +19,10 @@ M1 (terminal), M2 (VNC) and M3 (RDP) are built in the Rust core and wired into o
 - **Hosts list**, plus the tailnet after "Connect to Tailscale" → sign-in link:
   - **My devices**: machines on your own Tailscale account (same `UserID` as this node). No Add step: as soon as one is online, the app checks in the background which of SSH, RDP and VNC answer and saves it as a host; devices where nothing answers are checked again every 5 minutes. Logins are asked on first connect and kept in the Keychain. "Check Again" (right-click, or on the host screen) checks now. Remote Zen's own nodes on your other devices are left out.
   - **Shared with me**: machines shared from other accounts, with the owner's name and an **Add** button.
+- **Several sessions at once**: every Terminal opens a new session (several to the same machine are fine), Desktop reuses that machine's open desktop. Open sessions are listed under **Sessions** at the top of the sidebar and keep running while another one is shown; right-click → Disconnect closes one.
+- **Special keys bar** (like Sidecar's) at the left of a Desktop session, toggled from the toolbar:
+  - Mac (VNC): Mission Control (Ctrl+Up), Launchpad (opened over SSH, macOS 15 and older), Show Desktop (F11), previous/next space (Ctrl+Left/Right).
+  - GNOME (RDP, Linux VNC): Activities (Super), Show Applications (Super twice), previous/next workspace (Super+Page Up/Down).
 - **File upload by drag and drop** in Desktop sessions (Mac: from Finder; iPad: from Files or another app): files and folders are copied over SSH into `~/Downloads` on the host, with unique names ("a (1).txt") and a progress bar. Uses the host's SSH login (asked once, kept in the Keychain). Plain `sh`/`mkdir`/`cat` on the remote side, no SFTP (`rz_ssh::upload`, tested live against Fedora in `tests/local_sshd.rs`).
 - **Shared clipboard** in Desktop sessions, text both ways: RDP over the CLIPRDR channel (`core/rz-rdp/src/clip.rs`, tested live against GNOME with `rdp_probe --clip`), VNC over RFB cut text. The app offers this device's clipboard whenever it changes while the session is open.
 - **Each host has two big buttons: Terminal and Desktop.**

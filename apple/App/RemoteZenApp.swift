@@ -35,6 +35,17 @@ struct ContentView: View {
     var body: some View {
         NavigationSplitView {
             List(selection: $selection) {
+                if !model.sessions.isEmpty {
+                    Section("Sessions") {
+                        ForEach(model.sessions) { s in
+                            SessionRow(session: s.model, title: s.title)
+                                .tag(s.id)
+                                .contextMenu {
+                                    Button("Disconnect") { close(s) }
+                                }
+                        }
+                    }
+                }
                 Section("Hosts") {
                     if otherHosts.isEmpty {
                         Text(model.tailnet.state == "Running" ? "Add other machines with +." : "No hosts yet. Add one with +, or connect to Tailscale below.")
@@ -63,12 +74,25 @@ struct ContentView: View {
             .navigationSplitViewColumnWidth(min: 240, ideal: 280)
             #endif
         } detail: {
-            if let id = selection, let h = model.hosts.first(where: { $0.id == id })
-                ?? model.peers.first(where: { $0.dnsName == id }).flatMap(model.host(for:)) {
-                HostDetail(host: h, onEdit: { editing = h }).id(h.id)
-            } else {
-                ContentUnavailableView("Pick a host", systemImage: "desktopcomputer",
-                                       description: Text("Each host has two ways in: Terminal and Desktop."))
+            ZStack {
+                // Every open session stays alive; only the selected one is shown.
+                ForEach(model.sessions) { s in
+                    SessionScreen(session: s.model, active: selection == s.id) { close(s) }
+                        .opacity(selection == s.id ? 1 : 0)
+                        .allowsHitTesting(selection == s.id)
+                }
+                if let s = model.sessions.first(where: { $0.id == selection }) {
+                    Color.clear.frame(width: 0, height: 0).navigationTitle(s.title)
+                } else if let id = selection, let h = model.hosts.first(where: { $0.id == id })
+                    ?? model.peers.first(where: { $0.dnsName == id }).flatMap(model.host(for:)) {
+                    HostDetail(host: h, onEdit: { editing = h }, onOpen: { kind in
+                        selection = model.openSession(h, kind).id
+                    })
+                    .id(h.id)
+                } else {
+                    ContentUnavailableView("Pick a host", systemImage: "desktopcomputer",
+                                           description: Text("Each host has two ways in: Terminal and Desktop."))
+                }
             }
         }
         .sheet(item: $editing) { h in
@@ -77,6 +101,39 @@ struct ContentView: View {
         .alert("Something went wrong", isPresented: Binding(get: { model.errorMessage != nil }, set: { if !$0 { model.errorMessage = nil } })) {
             Button("OK") { model.errorMessage = nil }
         } message: { Text(model.errorMessage ?? "") }
+    }
+}
+
+extension ContentView {
+    fileprivate func close(_ s: OpenSession) {
+        if selection == s.id { selection = s.hostId }
+        model.closeSession(s)
+    }
+}
+
+/// A session in the sidebar, with whether it's up.
+struct SessionRow: View {
+    @ObservedObject var session: SessionModel
+    let title: String
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: session.kind == .terminal ? "terminal" : "display")
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).fontWeight(.medium).lineLimit(1)
+                Text(status).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+    private var status: String {
+        switch session.phase {
+        case .connecting: "Connecting…"
+        case .needsLogin, .needsUnlock: "Waiting for login"
+        case .trust: "Waiting for you"
+        case .failed: "Couldn't connect"
+        case .ended: "Disconnected"
+        case .terminal, .desktop: "Connected"
+        }
     }
 }
 
@@ -216,36 +273,35 @@ struct HostDetail: View {
     @EnvironmentObject var model: AppModel
     let host: Host
     let onEdit: () -> Void
-    @State private var active: SessionKind?
+    let onOpen: (SessionKind) -> Void
 
     var body: some View {
-        Group {
-            if let kind = active {
-                SessionScreen(host: host, kind: kind) { active = nil }
-            } else {
-                VStack(spacing: 24) {
-                    VStack(spacing: 4) {
-                        Text(host.name.isEmpty ? host.address : host.name).font(.largeTitle.bold())
-                        Text(host.address + (host.tailnet ? " · via Tailscale" : "")).foregroundStyle(.secondary)
-                    }
-                    HStack(spacing: 16) {
-                        if host.sshEnabled {
-                            BigButton(title: "Terminal", subtitle: "SSH\(host.sshUser.isEmpty ? "" : " as \(host.sshUser)")", icon: "terminal") { active = .terminal }
-                        }
-                        if host.desktop != .none {
-                            BigButton(title: "Desktop", subtitle: host.desktop == .rdp ? "RDP" : "VNC", icon: "display") { active = .desktop }
-                        }
-                    }
-                    if !host.sshEnabled && host.desktop == .none {
-                        Text("Nothing answers on \(host.name.isEmpty ? host.address : host.name) yet. Turn on Remote Login (SSH), Screen Sharing (VNC) or Remote Desktop (RDP) there; Remote Zen checks again every few minutes.")
-                            .multilineTextAlignment(.center).foregroundStyle(.secondary).frame(maxWidth: 420)
-                        if host.tailnet { Button("Check Again") { model.checkAgain(host) } }
-                    }
-                    Button("Edit Host…", action: onEdit)
-                }
-                .padding()
+        VStack(spacing: 24) {
+            VStack(spacing: 4) {
+                Text(host.name.isEmpty ? host.address : host.name).font(.largeTitle.bold())
+                Text(host.address + (host.tailnet ? " · via Tailscale" : "")).foregroundStyle(.secondary)
             }
+            HStack(spacing: 16) {
+                if host.sshEnabled {
+                    BigButton(title: "Terminal", subtitle: "SSH\(host.sshUser.isEmpty ? "" : " as \(host.sshUser)")", icon: "terminal") { onOpen(.terminal) }
+                }
+                if host.desktop != .none {
+                    BigButton(title: "Desktop", subtitle: host.desktop == .rdp ? "RDP" : "VNC", icon: "display") { onOpen(.desktop) }
+                }
+            }
+            if host.sshEnabled || host.desktop != .none {
+                Text("Each Terminal opens a new session; open sessions are listed at the top of the sidebar.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            if !host.sshEnabled && host.desktop == .none {
+                Text("Nothing answers on \(host.name.isEmpty ? host.address : host.name) yet. Turn on Remote Login (SSH), Screen Sharing (VNC) or Remote Desktop (RDP) there; Remote Zen checks again every few minutes.")
+                    .multilineTextAlignment(.center).foregroundStyle(.secondary).frame(maxWidth: 420)
+                if host.tailnet { Button("Check Again") { model.checkAgain(host) } }
+            }
+            Button("Edit Host…", action: onEdit)
         }
+        .padding()
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .navigationTitle(host.name.isEmpty ? host.address : host.name)
     }
 }

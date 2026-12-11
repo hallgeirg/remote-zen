@@ -133,6 +133,12 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
         }
     }
 
+    /// Presses the keys in order and lets go in reverse (a shortcut such as Ctrl+Left).
+    func chord(_ keys: [UInt16]) {
+        for k in keys { session?.key(hidUsage: k, text: nil, down: true) }
+        for k in keys.reversed() { session?.key(hidUsage: k, text: nil, down: false) }
+    }
+
     // MARK: geometry
 
     /// Where the remote picture sits inside a view of `size` (points), aspect-fit.
@@ -223,6 +229,9 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
 }
 
 // MARK: - macOS input
+
+/// Whether a session's view was the shown one at the last update.
+final class ActiveState { var wasActive = true }
 
 #if os(macOS)
 final class DesktopMTKView: MTKView {
@@ -326,6 +335,7 @@ final class DesktopMTKView: MTKView {
 
 struct DesktopHostView: NSViewRepresentable {
     let controller: DesktopController
+    var active = true
     func makeNSView(context: Context) -> DesktopMTKView {
         let v = DesktopMTKView(frame: .zero)
         v.controller = controller
@@ -334,7 +344,13 @@ struct DesktopHostView: NSViewRepresentable {
         DispatchQueue.main.async { v.window?.makeFirstResponder(v) }
         return v
     }
-    func updateNSView(_ v: DesktopMTKView, context: Context) {}
+    func makeCoordinator() -> ActiveState { ActiveState() }
+    func updateNSView(_ v: DesktopMTKView, context: Context) {
+        // Another session is shown: step aside, and take the keyboard back when shown again.
+        v.isHidden = !active
+        if active && !context.coordinator.wasActive { DispatchQueue.main.async { v.window?.makeFirstResponder(v) } }
+        context.coordinator.wasActive = active
+    }
 }
 
 // MARK: - iOS / iPadOS input
@@ -477,6 +493,7 @@ final class DesktopMTKView: MTKView, UIKeyInput, UIDropInteractionDelegate {
 
 struct DesktopHostView: UIViewRepresentable {
     let controller: DesktopController
+    var active = true
     func makeUIView(context: Context) -> DesktopMTKView {
         let v = DesktopMTKView(frame: .zero)
         v.controller = controller
@@ -484,6 +501,11 @@ struct DesktopHostView: UIViewRepresentable {
         v.setUp()
         return v
     }
-    func updateUIView(_ v: DesktopMTKView, context: Context) {}
+    func makeCoordinator() -> ActiveState { ActiveState() }
+    func updateUIView(_ v: DesktopMTKView, context: Context) {
+        v.isHidden = !active
+        if !active && context.coordinator.wasActive { _ = v.resignFirstResponder() }
+        context.coordinator.wasActive = active
+    }
 }
 #endif
