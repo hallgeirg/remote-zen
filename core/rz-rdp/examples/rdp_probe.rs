@@ -55,7 +55,7 @@ fn main() -> anyhow::Result<()> {
     let flag = |n: &str| args.iter().position(|a| a == n);
     let value = |n: &str| flag(n).and_then(|i| args.get(i + 1)).cloned();
     let pos: Vec<&String> = args.iter().enumerate()
-        .filter(|(i, a)| !a.starts_with("--") && !(*i > 0 && matches!(args[i - 1].as_str(), "--port" | "--seconds" | "--clip" | "--drag" | "--to" | "--dblclick" | "--step")))
+        .filter(|(i, a)| !a.starts_with("--") && !(*i > 0 && matches!(args[i - 1].as_str(), "--port" | "--seconds" | "--clip" | "--drag" | "--to" | "--dblclick" | "--step" | "--keys")))
         .map(|(_, a)| a).collect();
     let host = pos.first().context("usage: rdp_probe <host> <username> [--port N] [--tailnet] [--seconds N]")?.to_string();
     let username = pos.get(1).context("username required")?.to_string();
@@ -133,6 +133,20 @@ fn main() -> anyhow::Result<()> {
         ctrl(0x04); // A
         ctrl(0x19); // V
         ctrl(0x16); // S
+        std::thread::sleep(Duration::from_secs(secs));
+    } else if let Some(seq) = value("--keys") {
+        // e.g. "E3 600 E3": hex tokens are keys (HID usages, "E0+50" is a chord), decimal tokens wait (ms).
+        std::thread::sleep(Duration::from_secs(2));
+        for tok in seq.split_whitespace() {
+            if tok.starts_with("0x") || tok.contains('+') || tok.chars().any(|c| c.is_ascii_alphabetic()) {
+                let hex = tok.trim_start_matches("0x");
+                let keys: Vec<u16> = hex.split('+').map(|k| u16::from_str_radix(k.trim_start_matches("0x"), 16)).collect::<Result<_, _>>()?;
+                for k in &keys { s.key(*k, None, true); }
+                for k in keys.iter().rev() { s.key(*k, None, false); }
+            } else {
+                std::thread::sleep(Duration::from_millis(tok.parse()?));
+            }
+        }
         std::thread::sleep(Duration::from_secs(secs));
     } else if flag("--ctrl-w").is_some() {
         // Close the focused tab or window.

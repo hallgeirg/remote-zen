@@ -3,6 +3,7 @@
 //!
 //! cargo run --release --example vnc_probe -- <host:port> [username] [seconds]
 //! The password is read from the terminal (or RZ_PASSWORD if set).
+//! `--clip TEXT` sets the server's clipboard; `--no-png` skips the frame file.
 //! `--fake` instead of a host starts the built-in test server.
 
 use rz_common::{FrameSink, Socket};
@@ -50,8 +51,9 @@ impl FrameSink for Sink {
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let mut addr = args.get(1).cloned().unwrap_or("127.0.0.1:5900".into());
-    let username = args.get(2).filter(|a| a.parse::<u64>().is_err()).cloned().unwrap_or_default();
+    let username = args.get(2).filter(|a| a.parse::<u64>().is_err() && !a.starts_with("--")).cloned().unwrap_or_default();
     let seconds: u64 = args.iter().skip(2).find_map(|a| a.parse().ok()).unwrap_or(5);
+    let png = !args.iter().any(|a| a == "--no-png");
     let _fake;
     let password = if addr == "--fake" {
         _fake = FakeServer::start(0, 1280, 800, None)?;
@@ -69,6 +71,13 @@ fn main() -> anyhow::Result<()> {
         "{}: \"{}\" {}x{}, login type {} (offered {:?}), connected in {:?}",
         s.info.version, s.info.name, s.info.width, s.info.height, s.info.security_used, s.info.security_types, t0.elapsed()
     );
+    // --clip "text": put text on the server's clipboard right after connecting.
+    if let Some(i) = args.iter().position(|a| a == "--clip") {
+        let text = args.get(i + 1).cloned().unwrap_or_default();
+        std::thread::sleep(Duration::from_millis(500));
+        s.set_clipboard(&text)?;
+        println!("sent clipboard {text:?}");
+    }
     std::thread::sleep(Duration::from_secs(seconds));
     let st = sink.0.lock().unwrap();
     println!(
@@ -77,6 +86,9 @@ fn main() -> anyhow::Result<()> {
     );
     if let Some(r) = &st.closed {
         println!("closed: {r:?}");
+    }
+    if !png {
+        return Ok(());
     }
     let f = std::io::BufWriter::new(std::fs::File::create("s1-frame.png")?);
     let mut enc = png::Encoder::new(f, st.size.0, st.size.1);

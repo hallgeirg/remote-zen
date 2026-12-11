@@ -18,6 +18,8 @@ final class SessionModel: ObservableObject {
     }
 
     @Published var phase: Phase = .connecting
+    /// A name given in the sidebar (Rename…), instead of "host — Terminal 2".
+    @Published var customName: String?
 
     /// Files dropped on the desktop, copied to ~/Downloads on the host over SSH.
     enum Upload: Equatable {
@@ -30,12 +32,11 @@ final class SessionModel: ObservableObject {
     @Published var dropTargeted = false
     /// Dropped files waiting for the SSH login (asked in a sheet).
     @Published var uploadNeedsLogin: UploadLogin?
-    /// Something that needs the host's SSH login first: copying files, or opening Launchpad.
+    /// Dropped files waiting for the host's SSH login.
     struct UploadLogin: Identifiable {
         let id = UUID()
         var urls: [URL] = []
         var temporary = false
-        var launchpad = false
         let error: String?
     }
 
@@ -48,49 +49,99 @@ final class SessionModel: ObservableObject {
         if let p = model.peers.first(where: { $0.matches(host) }) { return p.os.lowercased().contains("mac") ? .mac : .linux }
         return host.desktopUser.isEmpty ? .linux : .mac
     }
-    /// The Mac's major macOS version, once read over SSH (Launchpad is gone from macOS 26).
+    /// The Mac's major macOS version, once read over SSH (Launchpad became Apps in macOS 26).
     @Published var macMajor: Int?
-    var showsLaunchpad: Bool { remoteOS == .mac && host.sshEnabled && (macMajor ?? 0) <= 15 }
+    /// "Apps" on macOS 26 and later (and while the version isn't known), "Launchpad" before.
+    var appsTitle: String { (macMajor ?? 26) >= 26 ? "Apps" : "Launchpad" }
 
-    /// Reads the Mac's macOS version when its SSH login is saved.
+    /// A login for small SSH commands on this host: the saved SSH login, or on a Mac the
+    /// desktop login (Screen Sharing logs in with the same macOS account). Never asks.
+    func sshLogin() -> (host: Host, password: String)? {
+        guard host.sshEnabled else { return nil }
+        if !host.sshUser.isEmpty, let pw = Keychain.get(host.id + ".ssh") { return (host, pw) }
+        if remoteOS == .mac, host.desktop == .vnc, !host.desktopUser.isEmpty,
+           let pw = desktopPassword ?? Keychain.get(host.id + ".desktop") {
+            var h = host
+            h.sshUser = host.desktopUser
+            return (h, pw)
+        }
+        return nil
+    }
+
+    /// Runs a shell command on the host over SSH with `sshLogin()`.
+    func runSSH(_ command: String) async throws -> String {
+        guard let (h, pw) = sshLogin() else { throw CoreError.AuthFailed(message: "no saved login for SSH") }
+        let core = self.core
+        return try await Task.detached { try core.sshCommand(host: h, sshPassword: pw, command: command) }.value
+    }
+
+    /// Reads the Mac's macOS version (to name the Apps/Launchpad button).
     func readMacVersion() {
-        guard remoteOS == .mac, host.sshEnabled, !host.sshUser.isEmpty, let pw = Keychain.get(host.id + ".ssh") else { return }
-        let (core, host) = (self.core, self.host)
+        guard remoteOS == .mac, sshLogin() != nil else { return }
         Task {
-            let out = try? await Task.detached { try core.sshCommand(host: host, sshPassword: pw, command: "sw_vers -productMajorVersion") }.value
-            if let v = out.flatMap({ Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }) { macMajor = v }
+            let out = try? await runSSH("sw_vers -productVersion")
+            let major = out?.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ".").first
+            if let major, let v = Int(major) { macMajor = v }
         }
     }
 
-    /// Launchpad has no default shortcut, so it's opened over SSH.
-    func launchpad() {
-        guard !host.sshUser.isEmpty, let pw = Keychain.get(host.id + ".ssh") else {
-            uploadNeedsLogin = UploadLogin(launchpad: true, error: nil)
+    /// Opens the Mac's app grid: Apps (macOS 26+) or Launchpad. Neither has a keyboard
+    /// shortcut, so it's opened over SSH when the login is known, else typed into Spotlight.
+    func openApps(_ c: DesktopController) {
+        let name = appsTitle
+        guard sshLogin() != nil else { spotlight(name, c); return }
+        Task {
+            do { _ = try await runSSH("open -a Apps 2>/dev/null || open -a Launchpad") } catch { spotlight(name, c) }
+        }
+    }
+
+    private func spotlight(_ name: String, _ c: DesktopController) {
+        c.chord([Hid.superKey, Hid.space])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            c.typeText(name)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { c.chord([Hid.enter]) }
+        }
+    }
+
+    // MARK: Mac clipboard
+
+    /// macOS Screen Sharing ignores VNC's clipboard messages, so for a Mac the
+    /// clipboard goes over SSH instead: pbcopy before a paste, pbpaste after a copy.
+    private var clipboardHintShown = false
+
+    private func pushMacClipboard(_ text: String, _ done: @escaping () -> Void) {
+        let b64 = Data(text.utf8).base64EncodedString()
+        guard sshLogin() != nil, b64.count < 400_000 else {
+            if sshLogin() == nil { macClipboardUnavailable() }
+            done()
             return
         }
-        openLaunchpad(password: pw, remember: false)
-    }
-
-    private func openLaunchpad(password: String, remember: Bool) {
-        let (core, host) = (self.core, self.host)
         Task {
-            do {
-                _ = try await Task.detached { try core.sshCommand(host: host, sshPassword: password, command: "open -a Launchpad") }.value
-                if remember { Keychain.set(password, for: host.id + ".ssh") }
-                if macMajor == nil { readMacVersion() }
-            } catch CoreError.AuthFailed(let m) {
-                Keychain.delete(host.id + ".ssh")
-                uploadNeedsLogin = UploadLogin(launchpad: true, error: m)
-            } catch {
-                upload = .failed("Couldn't open Launchpad: \(error)")
-            }
+            do { _ = try await runSSH("printf %s '\(b64)' | base64 -D | LANG=en_US.UTF-8 pbcopy") } catch { macClipboardUnavailable() }
+            done()
         }
     }
+
+    private func pullMacClipboard(_ c: DesktopController) {
+        guard sshLogin() != nil else { return }
+        Task {
+            if let t = try? await runSSH("LANG=en_US.UTF-8 pbpaste 2>/dev/null"), !t.isEmpty { c.clipboard(text: t) }
+        }
+    }
+
+    private func macClipboardUnavailable() {
+        guard !clipboardHintShown else { return }
+        clipboardHintShown = true
+        upload = .failed("Copy and paste with a Mac goes over SSH. Turn on Remote Login on \(host.name.isEmpty ? host.address : host.name) (System Settings, General, Sharing), then connect again.")
+    }
+
     var host: Host
     let kind: SessionKind
     private let core: Core
     private let model: AppModel
     private var typedPassword: String?
+    /// The password the desktop connected with (on a Mac, its macOS account).
+    private var desktopPassword: String?
     private var remember = true
 
     init(host: Host, kind: SessionKind, model: AppModel) {
@@ -165,6 +216,17 @@ final class SessionModel: ObservableObject {
                     }.value
                     c.session = s
                     c.commandIsControl = remoteOS == .linux
+                    if remoteOS == .mac && host.desktop == .vnc {
+                        desktopPassword = password
+                        c.setRemoteClipboard = { [weak self] text, done in
+                            guard let self else { return done() }
+                            self.pushMacClipboard(text, done)
+                        }
+                        c.readRemoteClipboard = { [weak self, weak c] in
+                            guard let self, let c else { return }
+                            self.pullMacClipboard(c)
+                        }
+                    }
                     c.startClipboardSync()
                     c.onDropTargeted = { [weak self] t in self?.dropTargeted = t }
                     c.onDropFiles = { [weak self] urls, temporary in self?.upload(urls, temporary: temporary) }
@@ -222,11 +284,11 @@ final class SessionModel: ObservableObject {
             if temporary { discard(urls) }
             return
         }
-        guard !host.sshUser.isEmpty, let pw = Keychain.get(host.id + ".ssh") else {
+        guard let (h, pw) = sshLogin() else {
             uploadNeedsLogin = UploadLogin(urls: urls, temporary: temporary, error: nil)
             return
         }
-        send(urls, temporary: temporary, password: pw, remember: false)
+        send(urls, temporary: temporary, to: h, password: pw, remember: false)
     }
 
     func uploadLogin(_ pending: UploadLogin, user: String, password: String, remember: Bool) {
@@ -235,11 +297,7 @@ final class SessionModel: ObservableObject {
             host.sshUser = user
             model.save(host)
         }
-        if pending.launchpad {
-            openLaunchpad(password: password, remember: remember)
-        } else {
-            send(pending.urls, temporary: pending.temporary, password: password, remember: remember)
-        }
+        send(pending.urls, temporary: pending.temporary, to: host, password: password, remember: remember)
     }
 
     func cancelUploadLogin() {
@@ -247,7 +305,7 @@ final class SessionModel: ObservableObject {
         uploadNeedsLogin = nil
     }
 
-    private func send(_ urls: [URL], temporary: Bool, password: String, remember: Bool) {
+    private func send(_ urls: [URL], temporary: Bool, to host: Host, password: String, remember: Bool) {
         let what = urls.count == 1 ? urls[0].lastPathComponent : "\(urls.count) items"
         upload = .sending(fraction: 0, what: what)
         let reporter = UploadReporter { [weak self] sent, total in
@@ -256,7 +314,7 @@ final class SessionModel: ObservableObject {
                 self.upload = .sending(fraction: total > 0 ? Double(sent) / Double(total) : 0, what: what)
             }
         }
-        let (core, host) = (self.core, self.host)
+        let core = self.core
         let scoped = urls.map { $0.startAccessingSecurityScopedResource() }
         Task {
             var retrying = false
@@ -300,16 +358,22 @@ struct SessionScreen: View {
     @ObservedObject var session: SessionModel
     /// Shown and focused (other open sessions stay connected in the background).
     let active: Bool
+    /// Moves the session into a window of its own (nil: not offered here).
+    var onDetach: (() -> Void)? = nil
+    /// Puts a detached session back into the main window (nil: not offered here).
+    var onAttach: (() -> Void)? = nil
     let onClose: () -> Void
 
     var body: some View {
-        SessionBody(session: session, active: active, onClose: onClose)
+        SessionBody(session: session, active: active, onDetach: onDetach, onAttach: onAttach, onClose: onClose)
     }
 }
 
 private struct SessionBody: View {
     @ObservedObject var session: SessionModel
     let active: Bool
+    let onDetach: (() -> Void)?
+    let onAttach: (() -> Void)?
     let onClose: () -> Void
     @AppStorage("showSideKeys") private var showSideKeys = true
     @State private var user = ""
@@ -327,6 +391,18 @@ private struct SessionBody: View {
                         ToolbarItem {
                             Button { showSideKeys.toggle() } label: { Label(showSideKeys ? "Hide Special Keys" : "Show Special Keys", systemImage: "sidebar.left") }
                                 .help(showSideKeys ? "Hide the special keys bar" : "Show the special keys bar")
+                        }
+                    }
+                    if let onDetach {
+                        ToolbarItem {
+                            Button { onDetach() } label: { Label("Open in New Window", systemImage: "macwindow.badge.plus") }
+                                .help("Move this session into a window of its own")
+                        }
+                    }
+                    if let onAttach {
+                        ToolbarItem {
+                            Button { onAttach() } label: { Label("Back to Main Window", systemImage: "rectangle.on.rectangle") }
+                                .help("Put this session back into the main window")
                         }
                     }
                     ToolbarItem {
@@ -534,16 +610,15 @@ private struct UploadLoginSheet: View {
                 SecureField("Password", text: $password)
                 Toggle("Remember in Keychain", isOn: $remember)
             } header: {
-                Text(pending.launchpad ? "Log in to \(session.host.address) over SSH to open Launchpad" : "Log in to \(session.host.address) over SSH to copy files there")
+                Text("Log in to \(session.host.address) over SSH to copy files there")
             } footer: {
                 if let e = pending.error { Text(e).foregroundStyle(.red) }
-                else if pending.launchpad { Text("Launchpad has no keyboard shortcut, so Remote Zen opens it over SSH (Remote Login).") }
                 else { Text("Files go to the Downloads folder of this account.") }
             }
             HStack {
                 Button("Cancel", role: .cancel) { session.cancelUploadLogin() }
                 Spacer()
-                Button(pending.launchpad ? "Open Launchpad" : "Copy Files") { session.uploadLogin(pending, user: user, password: password, remember: remember) }
+                Button("Copy Files") { session.uploadLogin(pending, user: user, password: password, remember: remember) }
                     .keyboardShortcut(.defaultAction)
                     .disabled(user.isEmpty || password.isEmpty)
             }
@@ -564,17 +639,22 @@ private struct SideKeys: View {
             switch session.remoteOS {
             case .mac:
                 key("Mission Control", "rectangle.3.group") { controller.chord([Hid.ctrl, Hid.up]) }
-                if session.showsLaunchpad { key("Launchpad", "square.grid.3x3") { session.launchpad() } }
+                key(session.appsTitle, "square.grid.3x3") { session.openApps(controller) }
                 key("Show Desktop", "menubar.dock.rectangle") { controller.chord([Hid.f11]) }
                 Divider().frame(width: 28)
                 key("Previous Space", "arrow.left") { controller.chord([Hid.ctrl, Hid.left]) }
                 key("Next Space", "arrow.right") { controller.chord([Hid.ctrl, Hid.right]) }
             case .linux:
                 key("Activities", "square.on.square") { controller.chord([Hid.superKey]) }
-                // Super twice: the overview, then its applications grid.
+                // GNOME's "shift overview up" (Super+Alt+Up), twice: desktop, overview, app
+                // grid. Some layouts make one Alt key AltGr instead, so both are sent.
                 key("Show Applications", "square.grid.3x3") {
-                    controller.chord([Hid.superKey])
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { controller.chord([Hid.superKey]) }
+                    let up = {
+                        controller.chord([Hid.superKey, Hid.leftAlt, Hid.up])
+                        controller.chord([Hid.superKey, Hid.rightAlt, Hid.up])
+                    }
+                    up()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { up() }
                 }
                 Divider().frame(width: 28)
                 key("Previous Workspace", "arrow.left") { controller.chord([Hid.superKey, Hid.pageUp]) }
@@ -611,4 +691,8 @@ enum Hid {
     static let pageUp: UInt16 = 0x4B
     static let pageDown: UInt16 = 0x4E
     static let f11: UInt16 = 0x44
+    static let leftAlt: UInt16 = 0xE2
+    static let rightAlt: UInt16 = 0xE6
+    static let space: UInt16 = 0x2C
+    static let enter: UInt16 = 0x28
 }

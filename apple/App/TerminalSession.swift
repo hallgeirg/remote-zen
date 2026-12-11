@@ -5,11 +5,27 @@ import SwiftUI
 final class TerminalController: NSObject, TerminalOutput, TerminalViewDelegate, @unchecked Sendable {
     var session: Terminal?
     var onClosed: ((String?) -> Void)?
-    private weak var view: SwiftTerm.TerminalView?
+    /// The terminal's view, made once and kept: moving the session to another window
+    /// moves this same view, so the screen and scrollback come along.
+    private var view: SwiftTerm.TerminalView?
     private var pending = Data()
     private let lock = NSLock()
 
-    func attach(_ v: SwiftTerm.TerminalView) {
+    /// This session's terminal view (made on first use).
+    @MainActor func terminalView() -> SwiftTerm.TerminalView {
+        if let v = view { return v }
+        #if os(macOS)
+        let v = RZTerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
+        v.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        #else
+        let v = RZTerminalView(frame: CGRect(x: 0, y: 0, width: 400, height: 600))
+        v.font = UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        #endif
+        attach(v)
+        return v
+    }
+
+    private func attach(_ v: SwiftTerm.TerminalView) {
         view = v
         v.terminalDelegate = self
         lock.lock(); let early = pending; pending = Data(); lock.unlock()
@@ -75,36 +91,98 @@ func openURL(_ url: URL) {
 }
 
 #if os(macOS)
+/// Copy and paste with the Mac's own shortcuts: Cmd+C copies the selection, Cmd+V
+/// pastes (Ctrl+C still goes to the remote shell). Also a right-click menu.
+final class RZTerminalView: SwiftTerm.TerminalView {
+    override func performKeyEquivalent(with e: NSEvent) -> Bool {
+        guard window?.firstResponder === self, e.type == .keyDown,
+              e.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.capsLock, .numericPad, .function]) == .command
+        else { return super.performKeyEquivalent(with: e) }
+        switch e.charactersIgnoringModifiers?.lowercased() {
+        case "c": if getSelection() != nil { copy(self) }; return true
+        case "v": paste(self); return true
+        case "a": selectAll(self); return true
+        default: return super.performKeyEquivalent(with: e)
+        }
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let m = NSMenu()
+        let copyItem = NSMenuItem(title: "Copy", action: #selector(copy(_:)), keyEquivalent: "c")
+        copyItem.target = self
+        copyItem.isEnabled = getSelection() != nil
+        m.addItem(copyItem)
+        let pasteItem = NSMenuItem(title: "Paste", action: #selector(paste(_:)), keyEquivalent: "v")
+        pasteItem.target = self
+        m.addItem(pasteItem)
+        m.addItem(.separator())
+        let all = NSMenuItem(title: "Select All", action: #selector(selectAll(_:)), keyEquivalent: "a")
+        all.target = self
+        m.addItem(all)
+        return m
+    }
+}
+
 struct TerminalHostView: NSViewRepresentable {
     let controller: TerminalController
     var active = true
-    func makeNSView(context: Context) -> SwiftTerm.TerminalView {
-        let v = SwiftTerm.TerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
-        v.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
-        controller.attach(v)
+    /// A holder for the session's own terminal view (which outlives this window).
+    func makeNSView(context: Context) -> NSView {
+        let box = NSView()
+        let v = controller.terminalView()
+        v.removeFromSuperview()
+        v.frame = box.bounds
+        v.autoresizingMask = [.width, .height]
+        v.isHidden = !active
+        box.addSubview(v)
         DispatchQueue.main.async { v.window?.makeFirstResponder(v) }
-        return v
+        return box
     }
     func makeCoordinator() -> ActiveState { ActiveState() }
-    func updateNSView(_ v: SwiftTerm.TerminalView, context: Context) {
+    func updateNSView(_ box: NSView, context: Context) {
+        guard let v = box.subviews.first else { return }
         v.isHidden = !active
         if active && !context.coordinator.wasActive { DispatchQueue.main.async { v.window?.makeFirstResponder(v) } }
         context.coordinator.wasActive = active
     }
 }
 #else
+/// Copy and paste with an iPad keyboard: Cmd+C copies the selection, Cmd+V pastes
+/// (Ctrl+C still goes to the remote shell). Edit menu and touch: SwiftTerm's own copy/paste.
+final class RZTerminalView: SwiftTerm.TerminalView {
+    override var keyCommands: [UIKeyCommand]? {
+        let commands = [
+            UIKeyCommand(title: "Copy", action: #selector(copySelection), input: "c", modifierFlags: .command),
+            UIKeyCommand(title: "Paste", action: #selector(paste(_:)), input: "v", modifierFlags: .command),
+            UIKeyCommand(title: "Select All", action: #selector(selectAll(_:)), input: "a", modifierFlags: .command),
+        ]
+        for c in commands { c.wantsPriorityOverSystemBehavior = true }
+        return (super.keyCommands ?? []) + commands
+    }
+    /// Cmd+C with nothing selected does nothing (Ctrl+C is the shell's interrupt).
+    @objc private func copySelection() {
+        if getSelection() != nil { copy(self) }
+    }
+}
+
 struct TerminalHostView: UIViewRepresentable {
     let controller: TerminalController
     var active = true
-    func makeUIView(context: Context) -> SwiftTerm.TerminalView {
-        let v = SwiftTerm.TerminalView(frame: CGRect(x: 0, y: 0, width: 400, height: 600))
-        v.font = UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
-        controller.attach(v)
+    /// A holder for the session's own terminal view (which outlives this window).
+    func makeUIView(context: Context) -> UIView {
+        let box = UIView()
+        let v = controller.terminalView()
+        v.removeFromSuperview()
+        v.frame = box.bounds
+        v.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        v.isHidden = !active
+        box.addSubview(v)
         DispatchQueue.main.async { _ = v.becomeFirstResponder() }
-        return v
+        return box
     }
     func makeCoordinator() -> ActiveState { ActiveState() }
-    func updateUIView(_ v: SwiftTerm.TerminalView, context: Context) {
+    func updateUIView(_ box: UIView, context: Context) {
+        guard let v = box.subviews.first else { return }
         v.isHidden = !active
         if active && !context.coordinator.wasActive { _ = v.becomeFirstResponder() }
         if !active && context.coordinator.wasActive { _ = v.resignFirstResponder() }

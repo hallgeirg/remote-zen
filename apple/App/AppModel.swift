@@ -63,6 +63,17 @@ final class AppModel: ObservableObject {
     func closeSession(_ s: OpenSession) {
         s.model.close()
         sessions.removeAll { $0.id == s.id }
+        detached.remove(s.id)
+    }
+
+    /// Sessions shown in a window of their own instead of the main window.
+    @Published var detached: Set<String> = []
+
+    /// Gives a session a name of its own; an empty name brings back the automatic one.
+    func rename(_ s: OpenSession, to name: String) {
+        let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        objectWillChange.send()
+        s.model.customName = n.isEmpty ? nil : n
     }
 
     // MARK: tailnet
@@ -172,7 +183,8 @@ final class OpenSession: Identifiable {
     var kind: SessionKind { model.kind }
     init(model: SessionModel, number: Int) { self.model = model; self.number = number }
 
-    var title: String {
+    var title: String { model.customName ?? automaticTitle }
+    var automaticTitle: String {
         let h = model.host.name.isEmpty ? model.host.address : model.host.name
         let k = kind == .terminal ? "Terminal" : "Desktop"
         return "\(h) — \(k)\(number > 1 ? " \(number)" : "")"

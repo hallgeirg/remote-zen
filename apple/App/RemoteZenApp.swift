@@ -15,6 +15,43 @@ struct RemoteZenApp: App {
         #if os(macOS)
         .defaultSize(width: 1100, height: 720)
         #endif
+
+        // A session moved out of the main window ("Open in New Window").
+        WindowGroup("Session", id: "session", for: String.self) { $id in
+            DetachedSession(id: id)
+                .environmentObject(model)
+        }
+        #if os(macOS)
+        .defaultSize(width: 1280, height: 800)
+        #endif
+    }
+}
+
+/// One session in a window of its own. Closing the window puts the session back
+/// into the main window, still connected; Disconnect ends it.
+struct DetachedSession: View {
+    @EnvironmentObject var model: AppModel
+    let id: String?
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            if let id, let s = model.sessions.first(where: { $0.id == id }) {
+                SessionScreen(session: s.model, active: true, onAttach: { dismiss() }) {
+                    model.closeSession(s)
+                    dismiss()
+                }
+                .navigationTitle(s.title)
+                #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+                #endif
+                .onAppear { model.detached.insert(id) }
+                .onDisappear { model.detached.remove(id) }
+            } else {
+                // The session ended (or the window was restored after a restart).
+                Color.clear.onAppear { dismiss() }
+            }
+        }
     }
 }
 
@@ -26,6 +63,10 @@ struct ContentView: View {
     @EnvironmentObject var model: AppModel
     @State private var selection: String?
     @State private var editing: Host?
+    @State private var renaming: OpenSession?
+    @State private var newName = ""
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.supportsMultipleWindows) private var multipleWindows
 
     /// Devices on the person's own Tailscale account, shown in "My devices".
     private var myPeers: [TailnetPeer] { model.tailnet.state == "Running" ? model.peers.filter(\.mine) : [] }
@@ -38,9 +79,18 @@ struct ContentView: View {
                 if !model.sessions.isEmpty {
                     Section("Sessions") {
                         ForEach(model.sessions) { s in
-                            SessionRow(session: s.model, title: s.title)
+                            SessionRow(session: s.model, title: s.title, detached: model.detached.contains(s.id))
                                 .tag(s.id)
                                 .contextMenu {
+                                    Button("Rename…") { newName = s.title; renaming = s }
+                                    if multipleWindows {
+                                        if model.detached.contains(s.id) {
+                                            Button("Show Window") { openWindow(id: "session", value: s.id) }
+                                        } else {
+                                            Button("Open in New Window") { detach(s) }
+                                        }
+                                    }
+                                    Divider()
                                     Button("Disconnect") { close(s) }
                                 }
                         }
@@ -76,13 +126,23 @@ struct ContentView: View {
         } detail: {
             ZStack {
                 // Every open session stays alive; only the selected one is shown.
-                ForEach(model.sessions) { s in
-                    SessionScreen(session: s.model, active: selection == s.id) { close(s) }
+                ForEach(model.sessions.filter { !model.detached.contains($0.id) }) { s in
+                    SessionScreen(session: s.model, active: selection == s.id,
+                                  onDetach: multipleWindows ? { detach(s) } : nil) { close(s) }
                         .opacity(selection == s.id ? 1 : 0)
                         .allowsHitTesting(selection == s.id)
                 }
                 if let s = model.sessions.first(where: { $0.id == selection }) {
-                    Color.clear.frame(width: 0, height: 0).navigationTitle(s.title)
+                    if model.detached.contains(s.id) {
+                        ContentUnavailableView {
+                            Label("\(s.title) is in its own window", systemImage: "macwindow")
+                        } actions: {
+                            Button("Show Window") { openWindow(id: "session", value: s.id) }
+                        }
+                        .navigationTitle(s.title)
+                    } else {
+                        Color.clear.frame(width: 0, height: 0).navigationTitle(s.title)
+                    }
                 } else if let id = selection, let h = model.hosts.first(where: { $0.id == id })
                     ?? model.peers.first(where: { $0.dnsName == id }).flatMap(model.host(for:)) {
                     HostDetail(host: h, onEdit: { editing = h }, onOpen: { kind in
@@ -122,6 +182,20 @@ struct ContentView: View {
             exit(0)
         }
         #endif
+        // Picking a detached session in the sidebar brings its window to the front.
+        .onChange(of: selection) { _, id in
+            if let id, model.detached.contains(id) { openWindow(id: "session", value: id) }
+        }
+        .alert("Rename Session", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+            TextField("Name", text: $newName)
+            Button("Rename") {
+                if let s = renaming { model.rename(s, to: newName) }
+                renaming = nil
+            }
+            Button("Cancel", role: .cancel) { renaming = nil }
+        } message: {
+            Text("Leave it empty for the automatic name.")
+        }
         .sheet(item: $editing) { h in
             HostEditor(host: h) { saved in model.save(saved); selection = saved.id; editing = nil } onCancel: { editing = nil }
         }
@@ -132,6 +206,11 @@ struct ContentView: View {
 }
 
 extension ContentView {
+    fileprivate func detach(_ s: OpenSession) {
+        if selection == s.id { selection = s.hostId }
+        openWindow(id: "session", value: s.id)
+    }
+
     fileprivate func close(_ s: OpenSession) {
         if selection == s.id { selection = s.hostId }
         model.closeSession(s)
@@ -142,13 +221,14 @@ extension ContentView {
 struct SessionRow: View {
     @ObservedObject var session: SessionModel
     let title: String
+    var detached = false
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: session.kind == .terminal ? "terminal" : "display")
                 .foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).fontWeight(.medium).lineLimit(1)
-                Text(status).font(.caption).foregroundStyle(.secondary)
+                Text(detached ? "\(status), own window" : status).font(.caption).foregroundStyle(.secondary)
             }
         }
     }

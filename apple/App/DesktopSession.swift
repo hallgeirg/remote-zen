@@ -83,6 +83,17 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
 
     // MARK: clipboard, this device → remote (main thread)
 
+    /// Set for Macs (their Screen Sharing ignores VNC's clipboard): puts text on the
+    /// remote clipboard another way and calls back (any thread) when it's there.
+    var setRemoteClipboard: ((String, @escaping () -> Void) -> Void)?
+    /// Set for Macs: fetches the remote clipboard (after a copy there).
+    var readRemoteClipboard: (() -> Void)?
+    /// `setRemoteClipboard` calls not finished yet.
+    private var pushing = 0
+    /// Keys held back until the clipboard has reached the remote side (a paste waits for it).
+    private var held: [(hid: UInt16, text: String?, down: Bool)]?
+    private var holdId = 0
+
     private var clipTimer: Timer?
     /// The pasteboard's change count when last sent (or set from the remote side).
     private var pasteboardCount = -1
@@ -115,7 +126,24 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
         pasteboardCount = pb.changeCount
         guard pb.hasStrings, let text = pb.string else { return }
         #endif
-        session?.setClipboard(text: text)
+        if let push = setRemoteClipboard {
+            pushing += 1
+            push(text) { [weak self] in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.pushing -= 1
+                    if self.pushing == 0 { self.releaseHeld() }
+                }
+            }
+        } else {
+            session?.setClipboard(text: text)
+        }
+    }
+
+    private func releaseHeld() {
+        guard let keys = held else { return }
+        held = nil
+        for k in keys { process(k.hid, text: k.text, down: k.down) }
     }
 
     private var redrawQueued = false
@@ -145,6 +173,29 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
 
     /// Every key from the keyboard goes through here (HID usage page 7).
     func key(_ hid: UInt16, text: String?, down: Bool) {
+        if held != nil { held!.append((hid, text, down)); return }
+        let shortcut = commandDown || controlDown
+        if down && hid == 0x19 && shortcut {
+            // Paste: make sure the remote clipboard has what was just copied here first.
+            sendClipboardIfChanged()
+            if pushing > 0 {
+                held = [(hid, text, down)]
+                holdId += 1
+                let id = holdId
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                    if self?.holdId == id { self?.releaseHeld() }
+                }
+                return
+            }
+        }
+        process(hid, text: text, down: down)
+        // Copy or cut on a Mac: bring its clipboard here once it has changed.
+        if down && (hid == 0x06 || hid == 0x1B) && commandDown, let read = readRemoteClipboard {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { read() }
+        }
+    }
+
+    private func process(_ hid: UInt16, text: String?, down: Bool) {
         let isCommand = hid == 0xE3 || hid == 0xE7
         if isCommand {
             commandDown = down
@@ -160,14 +211,15 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
             }
         }
         if hid == 0xE0 || hid == 0xE4 { controlDown = down }
-        // Paste: make sure the remote clipboard has what was just copied here first.
-        if down && hid == 0x19 && (commandDown || controlDown) { sendClipboardIfChanged() }
         if commandIsControl && commandDown && down && !isCommand && !commandUsed {
             session?.key(hidUsage: 0xE0, text: nil, down: true)
             commandUsed = true
         }
         session?.key(hidUsage: hid, text: text, down: down)
     }
+
+    /// Types text that has no key of its own (one character at a time).
+    func typeText(_ text: String) { session?.typeText(text: text) }
 
     /// Presses the keys in order and lets go in reverse (a shortcut such as Ctrl+Left).
     func chord(_ keys: [UInt16]) {
