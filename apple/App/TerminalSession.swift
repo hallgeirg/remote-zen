@@ -39,13 +39,16 @@ final class TerminalController: NSObject, TerminalOutput, TerminalViewDelegate, 
     func output(data: Data) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            let bytes = self.kittyFilter.filter([UInt8](data))
             if let v = self.view {
-                v.feed(byteArray: ArraySlice(data))
+                v.feed(byteArray: ArraySlice(bytes))
             } else {
-                self.lock.lock(); self.pending.append(data); self.lock.unlock()
+                self.lock.lock(); self.pending.append(contentsOf: bytes); self.lock.unlock()
             }
         }
     }
+    /// Used on the main thread only (output arrives there in order).
+    private var kittyFilter = KittyKeyFilter()
 
     func closed(reason: String?) {
         DispatchQueue.main.async { [weak self] in self?.onClosed?(reason) }
