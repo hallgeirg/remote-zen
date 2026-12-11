@@ -165,6 +165,14 @@ struct ContentView: View {
             try? await Task.sleep(for: .seconds(1))
             selection = h.id
             try? await Task.sleep(for: .seconds(1))
+            // RZ_AUTOTEST_KIND=terminal: only open a Terminal and watch it for a while.
+            if ProcessInfo.processInfo.environment["RZ_AUTOTEST_KIND"] == "terminal" {
+                let s = model.openSession(h, .terminal)
+                selection = s.id; log("terminal opened")
+                try? await Task.sleep(for: .seconds(8))
+                if case .terminal = s.model.phase { log("done: terminal=connected") } else { log("done: terminal=\(s.model.phase)") }
+                exit(0)
+            }
             selection = model.openSession(h, .desktop).id; log("desktop opened")
             try? await Task.sleep(for: .seconds(8))
             selection = h.id; log("back to host")

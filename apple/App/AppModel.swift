@@ -1,6 +1,9 @@
 import Foundation
 import Security
 import SwiftUI
+#if os(macOS)
+import SystemConfiguration
+#endif
 
 extension Host: Identifiable {}
 
@@ -296,7 +299,8 @@ enum DataBackup {
 /// has no interface, and is already left out by the core.
 struct ThisDevice {
     let addresses: Set<String>
-    let hostLabel: String?
+    /// Names this computer goes by, normalised with `slug` (Mac only; iOS hides them).
+    let names: Set<String>
 
     static func current() -> ThisDevice {
         var set = Set<String>()
@@ -315,19 +319,46 @@ struct ThisDevice {
             }
             freeifaddrs(first)
         }
+        var names = Set<String>()
         #if os(macOS)
-        let label = ProcessInfo.processInfo.hostName.split(separator: ".").first.map { $0.lowercased() }
-        #else
-        let label: String? = nil // iOS reports "localhost"
+        // Tailscale on a Mac names the device after the computer name ("Erling's
+        // MacBook Pro"); its MagicDNS label is that name lowercased with dashes.
+        let raw: [String?] = [
+            ProcessInfo.processInfo.hostName.split(separator: ".").first.map(String.init),
+            SCDynamicStoreCopyComputerName(nil, nil) as String?,
+            SCDynamicStoreCopyLocalHostName(nil) as String?,
+        ]
+        for n in raw.compactMap({ $0 }) {
+            let s = slug(n)
+            if !s.isEmpty && s != "localhost" { names.insert(s) }
+        }
         #endif
-        return ThisDevice(addresses: set, hostLabel: label == "localhost" ? nil : label)
+        return ThisDevice(addresses: set, names: names)
+    }
+
+    /// "Erling’s MacBook Pro 16\" M1" → "erlings-macbook-pro-16-m1", as Tailscale does it.
+    static func slug(_ s: String) -> String {
+        var out = "", dash = false
+        for ch in s.lowercased() {
+            if "'’‘\"“”".contains(ch) { continue }
+            if ch.isASCII && (ch.isLetter || ch.isNumber) {
+                if dash && !out.isEmpty { out.append("-") }
+                out.append(ch); dash = false
+            } else { dash = true }
+        }
+        return out
     }
 
     func isThis(_ p: TailnetPeer) -> Bool {
         guard p.mine else { return false }
         if let ip = p.ip, addresses.contains(ip) { return true }
-        if let hostLabel, let peerLabel = p.dnsName.split(separator: ".").first?.lowercased() {
-            return peerLabel == hostLabel
+        if names.isEmpty { return false }
+        if names.contains(Self.slug(p.name)) { return true }
+        guard let label = p.dnsName.split(separator: ".").first.map({ Self.slug(String($0)) }) else { return false }
+        if names.contains(label) { return true }
+        // A name clash on the tailnet gets a number appended ("erlings-mac-mini-1").
+        if let r = label.range(of: "-[0-9]+$", options: .regularExpression) {
+            return names.contains(String(label[..<r.lowerBound]))
         }
         return false
     }
