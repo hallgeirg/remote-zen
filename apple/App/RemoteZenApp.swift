@@ -77,7 +77,7 @@ struct ContentView: View {
     private var myPeers: [TailnetPeer] { model.tailnet.state == "Running" ? model.peers.filter(\.mine) : [] }
     /// Saved hosts that aren't one of those devices.
     private var otherHosts: [Host] {
-        model.hosts.filter { h in !myPeers.contains { $0.matches(h) } && !(model.thisDevice?.matches(h) ?? false) }
+        model.hosts.filter { h in !myPeers.contains { $0.matches(h) } && !model.hiddenPeers.contains { $0.matches(h) } }
     }
 
     var body: some View {

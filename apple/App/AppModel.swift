@@ -16,6 +16,9 @@ final class AppModel: ObservableObject {
     @Published var peers: [TailnetPeer] = []
     /// This computer's own Tailscale device (left out of `peers`).
     @Published var thisDevice: TailnetPeer?
+    /// Tailnet devices left out of the lists: this computer, and iPhones, iPads and
+    /// Apple TVs. Hosts saved for them earlier are left out too.
+    @Published var hiddenPeers: [TailnetPeer] = []
     @Published var errorMessage: String?
     /// Open Terminal and Desktop sessions, across hosts; they keep running while another is shown.
     @Published var sessions: [OpenSession] = []
@@ -120,7 +123,9 @@ final class AppModel: ObservableObject {
                 // The computer this app runs on is no place to log in to: leave it out.
                 let me = ThisDevice.current()
                 self.thisDevice = ps.first(where: me.isThis)
-                self.peers = ps.filter { !me.isThis($0) }
+                // Nor are iPhones, iPads and Apple TVs: they run no SSH, VNC or RDP server.
+                self.hiddenPeers = ps.filter { me.isThis($0) || $0.isAppleMobile }
+                self.peers = ps.filter { !me.isThis($0) && !$0.isAppleMobile }
                 if st.state == "Running" { self.setUpOwnDevices() }
                 try? await Task.sleep(for: .seconds(st.state == "Running" ? 5 : 1))
             }
@@ -223,6 +228,9 @@ final class OpenSession: Identifiable {
 }
 
 extension TailnetPeer {
+    /// An iPhone, iPad or Apple TV: nothing on it can be logged in to remotely.
+    var isAppleMobile: Bool { ["ios", "ipados", "tvos"].contains(os.lowercased()) }
+
     /// Whether a saved host points at this device (by MagicDNS name, short name or IP).
     func matches(_ h: Host) -> Bool {
         let a = h.address.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
