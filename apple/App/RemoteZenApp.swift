@@ -283,6 +283,8 @@ struct TailnetSection: View {
     let onAdded: (Host) -> Void
     let onEdit: (Host) -> Void
     @State private var adding: String?
+    /// "Shared with me" starts folded; opening it is remembered.
+    @AppStorage("sharedWithMeOpen") private var sharedOpen = false
 
     private var shared: [TailnetPeer] { model.peers.filter { !$0.mine && $0.online } }
 
@@ -310,34 +312,48 @@ struct TailnetSection: View {
                             .tag(p.dnsName)
                     }
                 }
-            } header: {
-                Text("My devices")
-            } footer: {
-                if let me = model.tailnet.selfName { Text("This device: \(me)") }
-            }
-            if !shared.isEmpty {
-                Section("Shared with me") {
-                    ForEach(shared, id: \.dnsName) { p in
-                        HStack {
-                            DeviceRow(name: p.name, detail: p.owner.isEmpty ? p.os : "\(p.os) · from \(p.owner)", online: true) { EmptyView() }
-                            Spacer()
-                            if model.host(for: p) != nil {
-                                Image(systemName: "checkmark").foregroundStyle(.secondary)
-                            } else if adding == p.dnsName {
-                                ProgressView().controlSize(.small)
-                            } else {
-                                Button("Add") {
-                                    adding = p.dnsName
-                                    Task { let h = await model.addFromTailnet(p); adding = nil; onAdded(h) }
+                if !shared.isEmpty {
+                    DisclosureGroup(isExpanded: $sharedOpen) {
+                        ForEach(shared, id: \.dnsName) { p in
+                            HStack {
+                                DeviceRow(name: p.name, detail: p.owner.isEmpty ? p.os : "\(p.os) · from \(p.owner)", online: true) { EmptyView() }
+                                Spacer()
+                                if model.host(for: p) != nil {
+                                    Image(systemName: "checkmark").foregroundStyle(.secondary)
+                                        .help("Added to Hosts")
+                                } else if adding == p.dnsName {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Button("Add") {
+                                        adding = p.dnsName
+                                        Task { let h = await model.addFromTailnet(p); adding = nil; onAdded(h) }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .help("Add \(p.name) to Hosts")
                                 }
-                                .buttonStyle(.borderless)
                             }
+                        }
+                    } label: {
+                        HStack {
+                            Text("Shared with me")
+                            Spacer()
+                            Text("\(shared.count)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 1)
+                                .background(Color.secondary.opacity(0.18), in: Capsule())
                         }
                     }
                 }
+            } header: {
+                Text("Tailscale")
+            } footer: {
+                if let me = model.tailnet.selfName { Text("This device: \(me)") }
             }
         default:
-            Section("Tailnet") {
+            Section("Tailscale") {
                 if model.tailnet.state == "Off" {
                     Button { model.startTailnet() } label: { Label("Connect to Tailscale", systemImage: "network") }
                 } else if let url = model.tailnet.authUrl.flatMap(URL.init(string:)) {
@@ -391,7 +407,7 @@ struct HostDetail: View {
                 }
             }
             if host.sshEnabled || host.desktop != .none {
-                Text("Each Terminal opens a new session; open sessions are listed at the top of the sidebar.")
+                Text("Each Terminal opens a new session; open sessions are tabs at the top of the window.")
                     .font(.callout).foregroundStyle(.secondary)
             }
             if !host.sshEnabled && host.desktop == .none {
