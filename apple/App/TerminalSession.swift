@@ -138,17 +138,51 @@ final class RZTerminalView: SwiftTerm.TerminalView {
         let click = NSClickGestureRecognizer(target: self, action: #selector(clicked(_:)))
         click.delaysPrimaryMouseButtonEvents = false // selecting text still works
         addGestureRecognizer(click)
+        let t = CursorTracker()
+        t.view = self
+        tracker = t
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.activeInKeyWindow, .mouseMoved, .mouseEnteredAndExited, .cursorUpdate, .inVisibleRect], owner: t, userInfo: nil))
     }
     required init?(coder: NSCoder) { fatalError("not used") }
+    private var tracker: CursorTracker?
+
+    /// The web link at a point in this view, if any.
+    func link(at p: NSPoint) -> URL? {
+        let cell = cellSize
+        guard cell.width > 0, cell.height > 0, bounds.contains(p) else { return nil }
+        return webLink(col: Int(p.x / cell.width), visibleRow: Int((bounds.height - p.y) / cell.height))
+    }
 
     /// A plain click on a link opens it (Cmd+click is SwiftTerm's own).
     @objc private func clicked(_ g: NSClickGestureRecognizer) {
         guard g.state == .ended, !NSEvent.modifierFlags.contains(.command) else { return }
-        let p = g.location(in: self)
-        let cell = cellSize
-        guard cell.width > 0, cell.height > 0 else { return }
-        if let url = webLink(col: Int(p.x / cell.width), visibleRow: Int((bounds.height - p.y) / cell.height)) {
+        if let url = link(at: g.location(in: self)) {
             NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// The mouse pointer over the terminal: a pointing hand over a link, the text
+    /// beam over text, and the arrow over anything drawn on top of the terminal (the
+    /// "wants to open a link" bar). SwiftTerm's own cursor handling can't be overridden
+    /// (it isn't `open`) and gives the text beam everywhere, buttons on top included.
+    final class CursorTracker: NSResponder {
+        weak var view: RZTerminalView?
+        override func mouseEntered(with e: NSEvent) { update(e) }
+        override func mouseMoved(with e: NSEvent) { update(e) }
+        override func cursorUpdate(with e: NSEvent) { update(e) }
+        override func mouseExited(with e: NSEvent) {}
+
+        private func update(_ e: NSEvent) {
+            guard let v = view, let window = v.window, !v.isHiddenOrHasHiddenAncestor else { return }
+            if let content = window.contentView,
+               let hit = content.hitTest(content.superview?.convert(e.locationInWindow, from: nil) ?? e.locationInWindow),
+               hit !== v, !hit.isDescendant(of: v) {
+                NSCursor.arrow.set()
+            } else if v.link(at: v.convert(e.locationInWindow, from: nil)) != nil {
+                NSCursor.pointingHand.set()
+            } else {
+                NSCursor.iBeam.set()
+            }
         }
     }
 
@@ -214,19 +248,55 @@ final class RZTerminalView: SwiftTerm.TerminalView {
         tap.cancelsTouchesInView = false
         tap.delegate = linkTapDelegate
         addGestureRecognizer(tap)
+        pointer.view = self
+        addInteraction(UIPointerInteraction(delegate: pointer))
     }
     required init?(coder: NSCoder) { fatalError("not used") }
     private let linkTapDelegate = SimultaneousTaps()
+    private let pointer = LinkPointer()
+
+    /// The web link at a point (content coordinates: row 0 is the top of the
+    /// scrollback), and the cells it covers on that row.
+    func link(at p: CGPoint) -> (url: URL, rect: CGRect)? {
+        let cell = cellSize
+        guard cell.width > 0, cell.height > 0, p.x >= 0, p.y >= 0 else { return nil }
+        let t = getTerminal()
+        let line = Int(p.y / cell.height)
+        let row = line - t.buffer.yDisp
+        let col = Int(p.x / cell.width)
+        guard let url = webLink(col: col, visibleRow: row) else { return nil }
+        var first = col, last = col
+        while first > 0, webLink(col: first - 1, visibleRow: row) == url { first -= 1 }
+        while last + 1 < t.cols, webLink(col: last + 1, visibleRow: row) == url { last += 1 }
+        let rect = CGRect(x: CGFloat(first) * cell.width, y: CGFloat(line) * cell.height,
+                          width: CGFloat(last - first + 1) * cell.width, height: cell.height)
+        return (url, rect)
+    }
 
     /// A tap on a link opens it.
     @objc private func tapped(_ g: UITapGestureRecognizer) {
         guard g.state == .ended else { return }
-        let p = g.location(in: self) // content coordinates: row 0 is the top of the scrollback
-        let cell = cellSize
-        guard cell.width > 0, cell.height > 0 else { return }
-        let row = Int(p.y / cell.height) - getTerminal().buffer.yDisp
-        if let url = webLink(col: Int(p.x / cell.width), visibleRow: row) {
-            UIApplication.shared.open(url)
+        if let l = link(at: g.location(in: self)) {
+            UIApplication.shared.open(l.url)
+        }
+    }
+
+    /// With a trackpad or mouse: the pointer highlights a link, and is a text beam over text.
+    final class LinkPointer: NSObject, UIPointerInteractionDelegate {
+        weak var view: RZTerminalView?
+        func pointerInteraction(_ i: UIPointerInteraction, regionFor request: UIPointerRegionRequest, defaultRegion: UIPointerRegion) -> UIPointerRegion? {
+            guard let v = view else { return nil }
+            if let l = v.link(at: request.location) {
+                return UIPointerRegion(rect: l.rect, identifier: "link \(l.rect)")
+            }
+            return UIPointerRegion(rect: v.bounds, identifier: "text")
+        }
+        func pointerInteraction(_ i: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
+            guard let v = view else { return nil }
+            if region.identifier as? String == "text" {
+                return UIPointerStyle(shape: .verticalBeam(length: v.cellSize.height), constrainedAxes: [])
+            }
+            return UIPointerStyle(shape: .roundedRect(region.rect.insetBy(dx: -2, dy: 0), radius: 4), constrainedAxes: [])
         }
     }
 

@@ -74,6 +74,29 @@ final class AppModel: ObservableObject {
     /// Sessions shown in a window of their own instead of the main window.
     @Published var detached: Set<String> = []
 
+    /// What the main window shows: a session's id (a tab), a host's id, or a tailnet
+    /// device's MagicDNS name. Here (not in the view) so the Session menu can switch tabs.
+    @Published var selection: String?
+
+    /// Shows the session `offset` tabs away from the one shown (wrapping around).
+    func selectSession(offset: Int) {
+        guard !sessions.isEmpty else { return }
+        guard let i = sessions.firstIndex(where: { $0.id == selection }) else {
+            selection = (offset > 0 ? sessions.first : sessions.last)?.id
+            return
+        }
+        let n = sessions.count
+        selection = sessions[((i + offset) % n + n) % n].id
+    }
+
+    /// Moves a tab to where another one is (drag and drop).
+    func moveSession(_ id: String, to target: String) {
+        guard id != target, let from = sessions.firstIndex(where: { $0.id == id }),
+              let to = sessions.firstIndex(where: { $0.id == target }) else { return }
+        let s = sessions.remove(at: from)
+        sessions.insert(s, at: to)
+    }
+
     /// Gives a session a name of its own; an empty name brings back the automatic one.
     func rename(_ s: OpenSession, to name: String) {
         let n = name.trimmingCharacters(in: .whitespacesAndNewlines)

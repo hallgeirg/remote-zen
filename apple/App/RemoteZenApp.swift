@@ -10,6 +10,7 @@ struct RemoteZenApp: App {
             ContentView()
                 .environmentObject(model)
         }
+        .commands { SessionCommands(model: model) }
         // Certificates pinned during sessions are kept too (see DataBackup).
         .onChange(of: phase) { _, p in if p != .active { model.backUp() } }
         #if os(macOS)
@@ -61,7 +62,11 @@ enum SessionKind: String, Hashable {
 
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
-    @State private var selection: String?
+    /// Kept in the model, so the Session menu (Cmd+1…9, Cmd+Shift+[ ]) can switch tabs.
+    private var selection: String? {
+        get { model.selection }
+        nonmutating set { model.selection = newValue }
+    }
     @State private var editing: Host?
     @State private var renaming: OpenSession?
     @State private var newName = ""
@@ -77,27 +82,7 @@ struct ContentView: View {
 
     var body: some View {
         NavigationSplitView {
-            List(selection: $selection) {
-                if !model.sessions.isEmpty {
-                    Section("Sessions") {
-                        ForEach(model.sessions) { s in
-                            SessionRow(session: s.model, title: s.title, detached: model.detached.contains(s.id))
-                                .tag(s.id)
-                                .contextMenu {
-                                    Button("Rename…") { newName = s.title; renaming = s }
-                                    if multipleWindows {
-                                        if model.detached.contains(s.id) {
-                                            Button("Show Window") { openWindow(id: "session", value: s.id) }
-                                        } else {
-                                            Button("Open in New Window") { detach(s) }
-                                        }
-                                    }
-                                    Divider()
-                                    Button("Disconnect") { close(s) }
-                                }
-                        }
-                    }
-                }
+            List(selection: $model.selection) {
                 Section("Hosts") {
                     if otherHosts.isEmpty {
                         Text(model.tailnet.state == "Running" ? "Add other machines with +." : "No hosts yet. Add one with +, or connect to Tailscale below.")
@@ -126,35 +111,16 @@ struct ContentView: View {
             .navigationSplitViewColumnWidth(min: 240, ideal: 280)
             #endif
         } detail: {
-            ZStack {
-                // Every open session stays alive; only the selected one is shown.
-                ForEach(model.sessions.filter { !model.detached.contains($0.id) }) { s in
-                    SessionScreen(session: s.model, active: selection == s.id,
-                                  onDetach: multipleWindows ? { detach(s) } : nil) { close(s) }
-                        .opacity(selection == s.id ? 1 : 0)
-                        .allowsHitTesting(selection == s.id)
+            VStack(spacing: 0) {
+                if !model.sessions.isEmpty {
+                    SessionTabs(
+                        onRename: { s in newName = s.title; renaming = s },
+                        onDetach: multipleWindows ? { s in detach(s) } : nil,
+                        onShowWindow: { s in openWindow(id: "session", value: s.id) },
+                        onClose: { s in close(s) })
+                    Divider()
                 }
-                if let s = model.sessions.first(where: { $0.id == selection }) {
-                    if model.detached.contains(s.id) {
-                        ContentUnavailableView {
-                            Label("\(s.title) is in its own window", systemImage: "macwindow")
-                        } actions: {
-                            Button("Show Window") { openWindow(id: "session", value: s.id) }
-                        }
-                        .navigationTitle(s.title)
-                    } else {
-                        Color.clear.frame(width: 0, height: 0).navigationTitle(s.title)
-                    }
-                } else if let id = selection, let h = model.hosts.first(where: { $0.id == id })
-                    ?? model.peers.first(where: { $0.dnsName == id }).flatMap(model.host(for:)) {
-                    HostDetail(host: h, onEdit: { editing = h }, onOpen: { kind in
-                        selection = model.openSession(h, kind).id
-                    })
-                    .id(h.id)
-                } else {
-                    ContentUnavailableView("Pick a host", systemImage: "desktopcomputer",
-                                           description: Text("Each host has two ways in: Terminal and Desktop."))
-                }
+                detail
             }
         }
         #if DEBUG
@@ -216,41 +182,59 @@ struct ContentView: View {
 }
 
 extension ContentView {
+    /// The selected session (every open session stays alive; only this one is shown),
+    /// or the selected host, or a hint.
+    private var detail: some View {
+        ZStack {
+            // Every open session stays alive; only the selected one is shown.
+            ForEach(model.sessions.filter { !model.detached.contains($0.id) }) { s in
+                SessionScreen(session: s.model, active: selection == s.id,
+                              onDetach: multipleWindows ? { detach(s) } : nil) { close(s) }
+                    .opacity(selection == s.id ? 1 : 0)
+                    .allowsHitTesting(selection == s.id)
+            }
+            if let s = model.sessions.first(where: { $0.id == selection }) {
+                if model.detached.contains(s.id) {
+                    ContentUnavailableView {
+                        Label("\(s.title) is in its own window", systemImage: "macwindow")
+                    } actions: {
+                        Button("Show Window") { openWindow(id: "session", value: s.id) }
+                    }
+                    .navigationTitle(s.title)
+                } else {
+                    Color.clear.frame(width: 0, height: 0).navigationTitle(s.title)
+                }
+            } else if let id = selection, let h = model.hosts.first(where: { $0.id == id })
+                ?? model.peers.first(where: { $0.dnsName == id }).flatMap(model.host(for:)) {
+                HostDetail(host: h, onEdit: { editing = h }, onOpen: { kind in
+                    selection = model.openSession(h, kind).id
+                })
+                .id(h.id)
+            } else {
+                ContentUnavailableView("Pick a host", systemImage: "desktopcomputer",
+                                       description: Text("Each host has two ways in: Terminal and Desktop."))
+            }
+        }
+    }
+
     fileprivate func detach(_ s: OpenSession) {
-        if selection == s.id { selection = s.hostId }
+        if selection == s.id { selection = neighbour(of: s) }
         openWindow(id: "session", value: s.id)
     }
 
     fileprivate func close(_ s: OpenSession) {
-        if selection == s.id { selection = s.hostId }
+        if selection == s.id { selection = neighbour(of: s) }
         model.closeSession(s)
     }
-}
 
-/// A session in the sidebar, with whether it's up.
-struct SessionRow: View {
-    @ObservedObject var session: SessionModel
-    let title: String
-    var detached = false
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: session.kind == .terminal ? "terminal" : "display")
-                .foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).fontWeight(.medium).lineLimit(1)
-                Text(detached ? "\(status), own window" : status).font(.caption).foregroundStyle(.secondary)
-            }
-        }
-    }
-    private var status: String {
-        switch session.phase {
-        case .connecting: "Connecting…"
-        case .needsLogin, .needsUnlock: "Waiting for login"
-        case .trust: "Waiting for you"
-        case .failed: "Couldn't connect"
-        case .ended: "Disconnected"
-        case .terminal, .desktop: "Connected"
-        }
+    /// What to show when a tab goes away: the tab after it (or before it), skipping
+    /// sessions in windows of their own; with no tab left, its host.
+    private func neighbour(of s: OpenSession) -> String {
+        let here = model.sessions.filter { $0.id == s.id || !model.detached.contains($0.id) }
+        guard let i = here.firstIndex(where: { $0.id == s.id }) else { return s.hostId }
+        if i + 1 < here.count { return here[i + 1].id }
+        if i > 0 { return here[i - 1].id }
+        return s.hostId
     }
 }
 
