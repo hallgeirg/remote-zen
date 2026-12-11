@@ -93,10 +93,57 @@ func openURL(_ url: URL) {
     #endif
 }
 
+/// Links in terminal output (OSC 8 hyperlinks) open with a plain click or tap, in the
+/// default browser. SwiftTerm itself only opens them with Cmd+click (Mac).
+extension SwiftTerm.TerminalView {
+    /// The web link under a point in the view, if any (`visibleRow`: 0 is the top screen row).
+    func webLink(col: Int, visibleRow: Int) -> URL? {
+        guard let cd = getTerminal().getCharData(col: col, row: visibleRow),
+              let payload = cd.getPayload() as? String,
+              let semicolon = payload.firstIndex(of: ";") else { return nil }
+        // The payload is "params;url".
+        let link = String(payload[payload.index(after: semicolon)...])
+        guard let url = URL(string: link) ?? link.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed).flatMap(URL.init(string:)),
+              let scheme = url.scheme?.lowercased(), ["http", "https", "mailto"].contains(scheme) else { return nil }
+        return url
+    }
+
+    /// One character cell, measured the way SwiftTerm does.
+    var cellSize: CGSize {
+        let ct = font as CTFont
+        let height = ceil(CTFontGetAscent(ct) + CTFontGetDescent(ct) + CTFontGetLeading(ct))
+        #if os(macOS)
+        let width = font.advancement(forGlyph: font.glyph(withName: "W")).width
+        #else
+        let width = "W".size(withAttributes: [.font: font]).width
+        #endif
+        return CGSize(width: width, height: height)
+    }
+}
+
 #if os(macOS)
 /// Copy and paste with the Mac's own shortcuts: Cmd+C copies the selection, Cmd+V
 /// pastes (Ctrl+C still goes to the remote shell). Also a right-click menu.
 final class RZTerminalView: SwiftTerm.TerminalView {
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        let click = NSClickGestureRecognizer(target: self, action: #selector(clicked(_:)))
+        click.delaysPrimaryMouseButtonEvents = false // selecting text still works
+        addGestureRecognizer(click)
+    }
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    /// A plain click on a link opens it (Cmd+click is SwiftTerm's own).
+    @objc private func clicked(_ g: NSClickGestureRecognizer) {
+        guard g.state == .ended, !NSEvent.modifierFlags.contains(.command) else { return }
+        let p = g.location(in: self)
+        let cell = cellSize
+        guard cell.width > 0, cell.height > 0 else { return }
+        if let url = webLink(col: Int(p.x / cell.width), visibleRow: Int((bounds.height - p.y) / cell.height)) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     override func performKeyEquivalent(with e: NSEvent) -> Bool {
         guard window?.firstResponder === self, e.type == .keyDown,
               e.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.capsLock, .numericPad, .function]) == .command
@@ -153,6 +200,28 @@ struct TerminalHostView: NSViewRepresentable {
 /// Copy and paste with an iPad keyboard: Cmd+C copies the selection, Cmd+V pastes
 /// (Ctrl+C still goes to the remote shell). Edit menu and touch: SwiftTerm's own copy/paste.
 final class RZTerminalView: SwiftTerm.TerminalView {
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
+        tap.cancelsTouchesInView = false
+        tap.delegate = linkTapDelegate
+        addGestureRecognizer(tap)
+    }
+    required init?(coder: NSCoder) { fatalError("not used") }
+    private let linkTapDelegate = SimultaneousTaps()
+
+    /// A tap on a link opens it.
+    @objc private func tapped(_ g: UITapGestureRecognizer) {
+        guard g.state == .ended else { return }
+        let p = g.location(in: self) // content coordinates: row 0 is the top of the scrollback
+        let cell = cellSize
+        guard cell.width > 0, cell.height > 0 else { return }
+        let row = Int(p.y / cell.height) - getTerminal().buffer.yDisp
+        if let url = webLink(col: Int(p.x / cell.width), visibleRow: row) {
+            UIApplication.shared.open(url)
+        }
+    }
+
     override var keyCommands: [UIKeyCommand]? {
         let commands = [
             UIKeyCommand(title: "Copy", action: #selector(copySelection), input: "c", modifierFlags: .command),
@@ -166,6 +235,11 @@ final class RZTerminalView: SwiftTerm.TerminalView {
     @objc private func copySelection() {
         if getSelection() != nil { copy(self) }
     }
+}
+
+/// Lets the link tap work alongside SwiftTerm's own tap handling.
+final class SimultaneousTaps: NSObject, UIGestureRecognizerDelegate {
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
 }
 
 struct TerminalHostView: UIViewRepresentable {
