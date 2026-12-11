@@ -10,6 +10,13 @@ struct SessionTabs: View {
     let onShowWindow: (OpenSession) -> Void
     let onClose: (OpenSession) -> Void
 
+    /// Each tab's frame in the bar, for reordering by dragging (Mac).
+    @State private var frames: [String: CGRect] = [:]
+    /// The tab being dragged, and where its middle was when the drag began.
+    @State private var dragging: String?
+    @State private var dragStartMid: CGFloat = 0
+    @State private var dragX: CGFloat = 0
+
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
@@ -21,12 +28,12 @@ struct SessionTabs: View {
                                    onSelect: { model.selection = s.id },
                                    onClose: { onClose(s) })
                             .id(s.id)
-                            .draggable(s.id)
-                            .dropDestination(for: String.self) { ids, _ in
-                                guard let id = ids.first, model.sessions.contains(where: { $0.id == id }) else { return false }
-                                withAnimation(.snappy) { model.moveSession(id, to: s.id) }
-                                return true
-                            }
+                            .background(GeometryReader { g in
+                                Color.clear.preference(key: TabFrames.self, value: [s.id: g.frame(in: .named("tabs"))])
+                            })
+                            .offset(x: dragging == s.id ? dragX - (frames[s.id]?.midX ?? dragStartMid) : 0)
+                            .zIndex(dragging == s.id ? 1 : 0)
+                            .modifier(Reorder(id: s.id, drag: drag))
                             .contextMenu {
                                 Button("Rename…") { onRename(s) }
                                 if detached {
@@ -41,6 +48,8 @@ struct SessionTabs: View {
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
+                .coordinateSpace(name: "tabs")
+                .onPreferenceChange(TabFrames.self) { frames = $0 }
             }
             .onChange(of: model.selection) { _, id in
                 if let id, model.sessions.contains(where: { $0.id == id }) {
@@ -49,6 +58,59 @@ struct SessionTabs: View {
             }
         }
         .background(.bar)
+    }
+
+    /// Dragging a tab sideways moves it: it follows the pointer, and takes the place
+    /// of the tab its middle is over.
+    private func drag(_ id: String, _ phase: Reorder.Phase) {
+        switch phase {
+        case .changed(let dx):
+            if dragging != id {
+                dragging = id
+                dragStartMid = frames[id]?.midX ?? 0
+            }
+            dragX = dragStartMid + dx
+            if let target = frames.first(where: { $0.key != id && $0.value.minX < dragX && dragX < $0.value.maxX })?.key {
+                withAnimation(.snappy(duration: 0.2)) { model.moveSession(id, to: target) }
+            }
+        case .ended:
+            withAnimation(.snappy(duration: 0.2)) { dragging = nil }
+        }
+    }
+}
+
+private struct TabFrames: PreferenceKey {
+    static let defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue()) { $1 }
+    }
+}
+
+/// Reordering tabs by dragging. Mac: a drag gesture of our own (SwiftUI's
+/// `.draggable` there swallowed clicks on the tabs). iPad: the system's drag and
+/// drop (touch and hold, then drag), so a plain swipe still scrolls the tab bar.
+private struct Reorder: ViewModifier {
+    enum Phase { case changed(CGFloat), ended }
+    let id: String
+    let drag: (String, Phase) -> Void
+    @EnvironmentObject var model: AppModel
+
+    func body(content: Content) -> some View {
+        #if os(macOS)
+        content.gesture(
+            DragGesture(minimumDistance: 6, coordinateSpace: .named("tabs"))
+                .onChanged { drag(id, .changed($0.translation.width)) }
+                .onEnded { _ in drag(id, .ended) }
+        )
+        #else
+        content
+            .draggable(id)
+            .dropDestination(for: String.self) { ids, _ in
+                guard let from = ids.first, model.sessions.contains(where: { $0.id == from }) else { return false }
+                withAnimation(.snappy) { model.moveSession(from, to: id) }
+                return true
+            }
+        #endif
     }
 }
 
@@ -64,18 +126,27 @@ struct SessionTab: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            StatusDot(phase: session.phase)
-            Image(systemName: session.kind == .terminal ? "terminal" : "display")
-                .foregroundStyle(.secondary)
-            Text(title)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .fontWeight(selected ? .semibold : .regular)
-            if detached {
-                Image(systemName: "macwindow").foregroundStyle(.secondary)
-                    .help("In its own window")
+            // A real button, not a tap gesture: on the Mac a tap gesture here missed clicks.
+            Button(action: onSelect) {
+                HStack(spacing: 6) {
+                    StatusDot(phase: session.phase)
+                    Image(systemName: session.kind == .terminal ? "terminal" : "display")
+                        .foregroundStyle(.secondary)
+                    Text(title)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .fontWeight(selected ? .semibold : .regular)
+                    if detached {
+                        Image(systemName: "macwindow").foregroundStyle(.secondary)
+                            .help("In its own window")
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.leading, 10)
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
             }
-            Spacer(minLength: 0)
+            .buttonStyle(.plain)
             Button(action: onClose) {
                 Image(systemName: "xmark")
                     .font(.caption2.weight(.bold))
@@ -87,15 +158,13 @@ struct SessionTab: View {
             .opacity(hovering || selected ? 1 : 0)
         }
         .font(.callout)
-        .padding(.leading, 10)
         .padding(.trailing, 6)
-        .frame(minWidth: 140, maxWidth: 240, minHeight: 28)
+        .frame(minWidth: 140, maxWidth: 240, minHeight: 28, maxHeight: 28)
         .background(
             RoundedRectangle(cornerRadius: 7)
                 .fill(selected ? Color.accentColor.opacity(0.2) : Color.primary.opacity(hovering ? 0.08 : 0.04))
         )
         .contentShape(RoundedRectangle(cornerRadius: 7))
-        .onTapGesture(perform: onSelect)
         .onHover { hovering = $0 }
         .help("\(title): \(session.statusText)\(detached ? ", in its own window" : "")")
         .accessibilityElement(children: .combine)

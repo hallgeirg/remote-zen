@@ -131,6 +131,47 @@ struct ContentView: View {
             try? await Task.sleep(for: .seconds(1))
             selection = h.id
             try? await Task.sleep(for: .seconds(1))
+            #if os(macOS)
+            // RZ_AUTOTEST_KIND=tabs: open two sessions, then click along the tab row.
+            if ProcessInfo.processInfo.environment["RZ_AUTOTEST_KIND"] == "tabs" {
+                let a = model.openSession(h, .terminal), b = model.openSession(h, .terminal)
+                selection = b.id
+                try? await Task.sleep(for: .seconds(3))
+                guard let w = NSApp.windows.first(where: { $0.isVisible && $0.contentView != nil }) else { exit(1) }
+                let y = w.contentLayoutRect.maxY - 19
+                log("window \(w.frame) layout \(w.contentLayoutRect)")
+                for x in stride(from: 300.0, through: 820.0, by: 40.0) {
+                    selection = h.id
+                    for t in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                        let e = NSEvent.mouseEvent(with: t, location: NSPoint(x: x, y: y), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+                        w.sendEvent(e)
+                        try? await Task.sleep(for: .milliseconds(300))
+                    }
+                    try? await Task.sleep(for: .milliseconds(400))
+                    let hit = w.contentView?.hitTest(w.contentView!.superview!.convert(NSPoint(x: x, y: y), from: nil))
+                    log("x=\(Int(x)) -> \(selection == a.id ? "tab 1" : selection == b.id ? "tab 2" : "nothing") hit=\(hit.map { String(describing: type(of: $0)) } ?? "nil")")
+                }
+                exit(0)
+            }
+            // RZ_AUTOTEST_KIND=tabdrag: drag the first tab onto the second.
+            if ProcessInfo.processInfo.environment["RZ_AUTOTEST_KIND"] == "tabdrag" {
+                let a = model.openSession(h, .terminal), b = model.openSession(h, .terminal)
+                selection = b.id
+                try? await Task.sleep(for: .seconds(3))
+                guard let w = NSApp.windows.first(where: { $0.isVisible && $0.contentView != nil }) else { exit(1) }
+                let y = w.contentLayoutRect.maxY - 19
+                func send(_ t: NSEvent.EventType, _ x: CGFloat) async {
+                    w.sendEvent(NSEvent.mouseEvent(with: t, location: NSPoint(x: x, y: y), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
+                    try? await Task.sleep(for: .milliseconds(30))
+                }
+                await send(.leftMouseDown, 340)
+                for x in stride(from: 345.0, through: 600.0, by: 5.0) { await send(.leftMouseDragged, x) }
+                await send(.leftMouseUp, 600)
+                try? await Task.sleep(for: .seconds(1))
+                log("order: " + model.sessions.map { $0.id == a.id ? "1" : $0.id == b.id ? "2" : "?" }.joined(separator: ","))
+                exit(0)
+            }
+            #endif
             // RZ_AUTOTEST_KIND=terminal: only open a Terminal and watch it for a while.
             if ProcessInfo.processInfo.environment["RZ_AUTOTEST_KIND"] == "terminal" {
                 let s = model.openSession(h, .terminal)
