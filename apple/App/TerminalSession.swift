@@ -39,7 +39,12 @@ final class TerminalController: NSObject, TerminalOutput, TerminalViewDelegate, 
     func output(data: Data) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            let bytes = self.kittyFilter.filter([UInt8](data))
+            let (bytes, links) = self.linkFilter.filter(self.kittyFilter.filter([UInt8](data)))
+            for l in links {
+                if let url = URL(string: l), let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme) {
+                    self.onOpenLink?(url)
+                }
+            }
             if let v = self.view {
                 v.feed(byteArray: ArraySlice(bytes))
             } else {
@@ -49,6 +54,9 @@ final class TerminalController: NSObject, TerminalOutput, TerminalViewDelegate, 
     }
     /// Used on the main thread only (output arrives there in order).
     private var kittyFilter = KittyKeyFilter()
+    private var linkFilter = OpenLinkFilter()
+    /// A program on the remote side asked to open a link in a browser (main thread).
+    var onOpenLink: ((URL) -> Void)?
 
     func closed(reason: String?) {
         DispatchQueue.main.async { [weak self] in self?.onClosed?(reason) }

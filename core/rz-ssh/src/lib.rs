@@ -137,8 +137,13 @@ pub fn connect(
     let (handle, channel, trust) = rt.block_on(async {
         let (handle, trust) = login(socket, &o.endpoint, &o.user, &o.auth, o.policy, store).await?;
         let channel = handle.channel_open_session().await?;
+        let browser = install_browser(&handle).await;
         channel.request_pty(false, "xterm-256color", o.cols, o.rows, 0, 0, &[]).await?;
-        channel.request_shell(false).await?;
+        if browser {
+            channel.exec(false, SHELL_WITH_BROWSER).await?;
+        } else {
+            channel.request_shell(false).await?;
+        }
         Ok::<_, SshError>((handle, channel, trust))
     })?;
 
@@ -168,6 +173,56 @@ pub fn connect(
     });
 
     Ok(SshSession { tx, trust })
+}
+
+/// Where the browser helper lives on the remote side, under `$HOME`.
+const BROWSER_PATH: &str = ".cache/remote-zen/browser";
+
+/// The browser helper: programs that "open a browser" (`gh auth login`, `gcloud auth
+/// login`, Python's `webbrowser`) run `$BROWSER <url>`. On a remote machine there is
+/// no browser to open, so this hands the link to Remote Zen in an escape sequence
+/// (OSC 7701), and Remote Zen offers to open it on this device.
+const BROWSER_SCRIPT: &str = r#"#!/bin/sh
+# Remote Zen: opens links in the browser on the device you're connecting from.
+# Remote Zen's terminal sessions set BROWSER to this file.
+( : > /dev/tty ) 2>/dev/null && exec > /dev/tty
+for u in "$@"; do
+  if [ -n "$TMUX" ]; then
+    printf '\033Ptmux;\033\033]7701;%s\007\033\\' "$u"
+  else
+    printf '\033]7701;%s\007' "$u"
+  fi
+done
+"#;
+
+/// Starts the login shell with BROWSER set to the helper. sshd hands this to the
+/// person's own shell (bash, zsh, fish, csh all read it the same way), which hands it to `sh`.
+const SHELL_WITH_BROWSER: &str =
+    r#"exec sh -c 'BROWSER="$HOME/.cache/remote-zen/browser"; export BROWSER; exec "${SHELL:-/bin/sh}" -l'"#;
+
+/// Writes the browser helper on the remote side. False where that can't be done
+/// (no `sh`, e.g. Windows): the session then gets a plain shell.
+async fn install_browser(handle: &client::Handle<Handler>) -> bool {
+    let cmd = format!(
+        r#"sh -c 'f="$HOME/{BROWSER_PATH}"; mkdir -p "$(dirname "$f")" && cat > "$f.tmp" && chmod 755 "$f.tmp" && mv -f "$f.tmp" "$f" && printf rz-ok'"#
+    );
+    let work = async {
+        let mut channel = handle.channel_open_session().await.ok()?;
+        channel.exec(true, cmd.as_str()).await.ok()?;
+        channel.data(BROWSER_SCRIPT.as_bytes()).await.ok()?;
+        channel.eof().await.ok()?;
+        let (mut out, mut status) = (Vec::new(), None);
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                ChannelMsg::Data { data } => out.extend_from_slice(&data),
+                ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+                ChannelMsg::Eof | ChannelMsg::Close if status.is_some() => break,
+                _ => {}
+            }
+        }
+        Some(status == Some(0) && out.ends_with(b"rz-ok"))
+    };
+    matches!(tokio::time::timeout(Duration::from_secs(4), work).await, Ok(Some(true)))
 }
 
 /// Connects, checks the host key against the trust store and logs in.

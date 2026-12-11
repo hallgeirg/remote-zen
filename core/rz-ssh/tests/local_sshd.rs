@@ -76,6 +76,18 @@ fn shell_round_trip_with_host_key_pinning() {
         assert!(std::time::Instant::now() < deadline, "no command output: {text}");
         let _ = rx.recv_timeout(Duration::from_millis(200));
     }
+
+    // The shell has BROWSER set to the helper, which hands links back as OSC 7701.
+    s.write(b"\"$BROWSER\" https://github.com/login/device\n".to_vec());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = String::from_utf8_lossy(&sink.0.lock().unwrap()).to_string();
+        if text.contains("\x1b]7701;https://github.com/login/device\x07") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "no link from $BROWSER: {text}");
+        let _ = rx.recv_timeout(Duration::from_millis(200));
+    }
     s.close();
     let _ = std::fs::remove_file(&pins);
 }

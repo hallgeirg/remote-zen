@@ -28,6 +28,8 @@ final class SessionModel: ObservableObject {
         case failed(String)
     }
     @Published var upload: Upload?
+    /// A link a program in the terminal wants opened in a browser (`gh auth login`).
+    @Published var linkRequest: URL?
     /// A file drag is over the desktop.
     @Published var dropTargeted = false
     /// Dropped files waiting for the SSH login (asked in a sheet).
@@ -192,6 +194,7 @@ final class SessionModel: ObservableObject {
                 case .terminal:
                     let c = TerminalController()
                     c.onClosed = { [weak self] r in self?.phase = .ended(r) }
+                    c.onOpenLink = { [weak self] url in self?.linkRequest = url }
                     let s = try await Task.detached {
                         try core.openTerminal(host: host, password: password, privateKey: nil, cols: 100, rows: 30, view: c)
                     }.value
@@ -523,6 +526,7 @@ private struct SessionBody: View {
                 .padding(4)
                 #endif
                 .background(Color.black)
+                .overlay(alignment: .bottom) { LinkRequestBanner(session: session) }
         case .desktop(let c):
             HStack(spacing: 0) {
                 if showSideKeys { SideKeys(controller: c, session: session) }
@@ -591,6 +595,41 @@ private struct UploadBanner: View {
             }
         }
         .padding(.bottom, 24)
+    }
+}
+
+/// "mainframe wants to open github.com/login/device": a program in the terminal
+/// ran `$BROWSER <url>`. Opened only when asked, so nothing printed in a terminal can
+/// open pages by itself.
+private struct LinkRequestBanner: View {
+    @ObservedObject var session: SessionModel
+    @Environment(\.openURL) private var openURL
+    var body: some View {
+        if let url = session.linkRequest {
+            HStack(spacing: 12) {
+                Image(systemName: "safari").font(.title2).foregroundStyle(.tint)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(session.host.name.isEmpty ? session.host.address : session.host.name) wants to open a link")
+                        .font(.callout.bold())
+                    Text(url.absoluteString).font(.callout).foregroundStyle(.secondary)
+                        .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+                }
+                Spacer(minLength: 0)
+                Button("Open") {
+                    openURL(url)
+                    session.linkRequest = nil
+                }
+                .buttonStyle(.borderedProminent)
+                Button { session.linkRequest = nil } label: { Image(systemName: "xmark") }
+                    .buttonStyle(.borderless)
+                    .help("Dismiss")
+            }
+            .padding(12)
+            .frame(maxWidth: 560)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+            .padding(.bottom, 24)
+            .padding(.horizontal, 12)
+        }
     }
 }
 
