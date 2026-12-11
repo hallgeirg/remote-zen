@@ -18,45 +18,40 @@ struct SessionTabs: View {
     @State private var dragX: CGFloat = 0
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 4) {
-                    ForEach(model.sessions) { s in
-                        let detached = model.detached.contains(s.id)
-                        SessionTab(session: s.model, title: s.title,
-                                   selected: model.selection == s.id, detached: detached,
-                                   onSelect: { model.selection = s.id },
-                                   onClose: { onClose(s) })
-                            .id(s.id)
-                            .background(GeometryReader { g in
-                                Color.clear.preference(key: TabFrames.self, value: [s.id: g.frame(in: .named("tabs"))])
-                            })
-                            .offset(x: dragging == s.id ? dragX - (frames[s.id]?.midX ?? dragStartMid) : 0)
-                            .zIndex(dragging == s.id ? 1 : 0)
-                            .modifier(Reorder(id: s.id, drag: drag))
-                            .contextMenu {
-                                Button("Rename…") { onRename(s) }
-                                if detached {
-                                    Button("Show Window") { onShowWindow(s) }
-                                } else if let onDetach {
-                                    Button("Open in New Window") { onDetach(s) }
-                                }
-                                Divider()
-                                Button("Disconnect") { onClose(s) }
-                            }
+        // No ScrollView: on macOS 15 its AppKit clip view sat on top of the tabs and
+        // took every click. The tabs share the bar's width instead, as in Safari.
+        HStack(spacing: 4) {
+            ForEach(model.sessions) { s in
+                let detached = model.detached.contains(s.id)
+                SessionTab(session: s.model, title: s.title,
+                           selected: model.selection == s.id, detached: detached,
+                           onSelect: { model.selection = s.id },
+                           onClose: { onClose(s) })
+                    // Measured outside the offset, so dragging doesn't feed back into it.
+                    .offset(x: dragging == s.id ? dragX - (frames[s.id]?.midX ?? dragStartMid) : 0)
+                    .background(GeometryReader { g in
+                        Color.clear.preference(key: TabFrames.self, value: [s.id: g.frame(in: .named("tabs"))])
+                    })
+                    .zIndex(dragging == s.id ? 1 : 0)
+                    .modifier(Reorder(id: s.id, drag: drag))
+                    .contextMenu {
+                        Button("Rename…") { onRename(s) }
+                        if detached {
+                            Button("Show Window") { onShowWindow(s) }
+                        } else if let onDetach {
+                            Button("Open in New Window") { onDetach(s) }
+                        }
+                        Divider()
+                        Button("Disconnect") { onClose(s) }
                     }
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .coordinateSpace(name: "tabs")
-                .onPreferenceChange(TabFrames.self) { frames = $0 }
             }
-            .onChange(of: model.selection) { _, id in
-                if let id, model.sessions.contains(where: { $0.id == id }) {
-                    withAnimation { proxy.scrollTo(id) }
-                }
-            }
+            Spacer(minLength: 0)
         }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .coordinateSpace(name: "tabs")
+        .onPreferenceChange(TabFrames.self) { frames = $0 }
+        .frame(maxWidth: .infinity)
         .background(.bar)
     }
 
@@ -70,7 +65,13 @@ struct SessionTabs: View {
                 dragStartMid = frames[id]?.midX ?? 0
             }
             dragX = dragStartMid + dx
-            if let target = frames.first(where: { $0.key != id && $0.value.minX < dragX && dragX < $0.value.maxX })?.key {
+            // Swap once the middle of the dragged tab passes the middle of the next one in
+            // the direction of the drag. (Right after a swap the frames are briefly the old
+            // ones: checking the direction keeps that from swapping straight back.)
+            if let (target, f) = frames.first(where: { $0.key != id && $0.value.minX < dragX && dragX < $0.value.maxX }),
+               let from = model.sessions.firstIndex(where: { $0.id == id }),
+               let to = model.sessions.firstIndex(where: { $0.id == target }),
+               to > from ? dragX > f.midX : dragX < f.midX {
                 withAnimation(.snappy(duration: 0.2)) { model.moveSession(id, to: target) }
             }
         case .ended:
@@ -97,7 +98,8 @@ private struct Reorder: ViewModifier {
 
     func body(content: Content) -> some View {
         #if os(macOS)
-        content.gesture(
+        // Alongside the tab's button (on macOS 15 the button otherwise took the drag).
+        content.simultaneousGesture(
             DragGesture(minimumDistance: 6, coordinateSpace: .named("tabs"))
                 .onChanged { drag(id, .changed($0.translation.width)) }
                 .onEnded { _ in drag(id, .ended) }
@@ -159,7 +161,7 @@ struct SessionTab: View {
         }
         .font(.callout)
         .padding(.trailing, 6)
-        .frame(minWidth: 140, maxWidth: 240, minHeight: 28, maxHeight: 28)
+        .frame(minWidth: 60, maxWidth: 240, minHeight: 28, maxHeight: 28)
         .background(
             RoundedRectangle(cornerRadius: 7)
                 .fill(selected ? Color.accentColor.opacity(0.2) : Color.primary.opacity(hovering ? 0.08 : 0.04))

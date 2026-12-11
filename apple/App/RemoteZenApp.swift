@@ -134,12 +134,36 @@ struct ContentView: View {
             #if os(macOS)
             // RZ_AUTOTEST_KIND=tabs: open two sessions, then click along the tab row.
             if ProcessInfo.processInfo.environment["RZ_AUTOTEST_KIND"] == "tabs" {
-                let a = model.openSession(h, .terminal), b = model.openSession(h, .terminal)
+                // With RZ_AUTOTEST_DESKTOP=1 the first tab is a connected desktop (the built-in test screen).
+                var a = model.openSession(h, .terminal)
+                if ProcessInfo.processInfo.environment["RZ_AUTOTEST_DESKTOP"] != nil {
+                    model.closeSession(a)
+                    model.addTestScreen()
+                    if let t = model.hosts.first(where: { $0.address == "127.0.0.1" }) { a = model.openSession(t, .desktop) }
+                    selection = a.id
+                    try? await Task.sleep(for: .seconds(3))
+                    log("desktop phase: \(a.model.phase)")
+                }
+                let b = model.openSession(h, .terminal)
                 selection = b.id
                 try? await Task.sleep(for: .seconds(3))
                 guard let w = NSApp.windows.first(where: { $0.isVisible && $0.contentView != nil }) else { exit(1) }
                 let y = w.contentLayoutRect.maxY - 19
                 log("window \(w.frame) layout \(w.contentLayoutRect)")
+                if let wait = ProcessInfo.processInfo.environment["RZ_AUTOTEST_WAIT"].flatMap(Double.init) {
+                    // Real clicks from outside: report the selection every half second.
+                    NSApp.activate(ignoringOtherApps: true); w.makeKeyAndOrderFront(nil)
+                    let screenH = NSScreen.screens[0].frame.height
+                    log("tab row at screen y(top-left)=\(Int(screenH - (w.frame.minY + y))) x from \(Int(w.frame.minX))")
+                    let end = Date().addingTimeInterval(wait)
+                    var last = ""
+                    while Date() < end {
+                        let now = selection == a.id ? "tab 1" : selection == b.id ? "tab 2" : "other"
+                        if now != last { log("selection \(now) sessions=\(model.sessions.count)"); last = now }
+                        try? await Task.sleep(for: .milliseconds(200))
+                    }
+                    exit(0)
+                }
                 for x in stride(from: 300.0, through: 820.0, by: 40.0) {
                     selection = h.id
                     for t in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
@@ -149,7 +173,7 @@ struct ContentView: View {
                     }
                     try? await Task.sleep(for: .milliseconds(400))
                     let hit = w.contentView?.hitTest(w.contentView!.superview!.convert(NSPoint(x: x, y: y), from: nil))
-                    log("x=\(Int(x)) -> \(selection == a.id ? "tab 1" : selection == b.id ? "tab 2" : "nothing") hit=\(hit.map { String(describing: type(of: $0)) } ?? "nil")")
+                    log("x=\(Int(x)) -> \(selection == a.id ? "tab 1" : selection == b.id ? "tab 2" : "nothing") sessions=\(model.sessions.count) hit=\(hit.map { String(describing: type(of: $0)) } ?? "nil")")
                 }
                 exit(0)
             }
