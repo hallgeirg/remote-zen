@@ -58,6 +58,7 @@ final class AppModel: ObservableObject {
                 if st.state == "Running" && self.tailnet.state != "Running" { self.backUp() }
                 self.tailnet = st
                 self.peers = ps
+                if st.state == "Running" { self.setUpOwnDevices() }
                 try? await Task.sleep(for: .seconds(st.state == "Running" ? 5 : 1))
             }
         }
@@ -65,8 +66,7 @@ final class AppModel: ObservableObject {
 
     /// Saves a tailnet machine as a host, with Terminal/Desktop set from what answers on it.
     func addFromTailnet(_ p: TailnetPeer) async -> Host {
-        let core = self.core
-        let s = await Task.detached { core.tailnetScan(peer: p) }.value
+        let s = await scan(p)
         let desktop: DesktopKind = s.rdp ? .rdp : (s.vnc ? .vnc : .none)
         let h = Host(
             id: newHostId(), name: p.name, address: p.dnsName, tailnet: true,
@@ -76,27 +76,56 @@ final class AppModel: ObservableObject {
         return h
     }
 
+    private func scan(_ p: TailnetPeer) async -> Services {
+        let core = self.core
+        return await Task.detached { core.tailnetScan(peer: p) }.value
+    }
+
     /// The saved host for a tailnet device, if any.
     func host(for p: TailnetPeer) -> Host? { hosts.first { p.matches($0) } }
 
-    /// Sidebar selection value for one of my own devices that has no saved host yet.
-    static func peerSelection(_ p: TailnetPeer) -> String { "peer:" + p.dnsName }
-    func peer(selection: String) -> TailnetPeer? {
-        guard selection.hasPrefix("peer:") else { return nil }
-        return peers.first { Self.peerSelection($0) == selection }
+    // MARK: my own devices: set up by themselves
+
+    /// Own devices being checked right now (by MagicDNS name).
+    @Published private(set) var checking: Set<String> = []
+    private var lastChecked: [String: Date] = [:]
+
+    /// Every online device on my own Tailscale account becomes a host without any
+    /// "Add": the app checks which of SSH, RDP and VNC answer and saves it. Devices
+    /// where nothing answered yet (e.g. Screen Sharing off) are checked again every
+    /// few minutes. Logins are asked on first connect and remembered.
+    func setUpOwnDevices() {
+        for p in peers where p.mine && p.online {
+            let saved = host(for: p)
+            if let h = saved, h.sshEnabled || h.desktop != .none { continue }
+            if checking.contains(p.dnsName) { continue }
+            if let t = lastChecked[p.dnsName], Date().timeIntervalSince(t) < 300 { continue }
+            checking.insert(p.dnsName)
+            lastChecked[p.dnsName] = Date()
+            Task {
+                let s = await scan(p)
+                let desktop: DesktopKind = s.rdp ? .rdp : (s.vnc ? .vnc : .none)
+                var h = host(for: p) ?? Host(
+                    id: newHostId(), name: p.name, address: p.dnsName, tailnet: true,
+                    sshEnabled: false, sshPort: 22, sshUser: "", desktop: .none, desktopPort: 5900, desktopUser: "")
+                h.sshEnabled = s.ssh
+                h.desktop = desktop
+                h.desktopPort = s.rdp ? 3389 : 5900
+                if saved == nil || s.ssh || desktop != .none { save(h) }
+                checking.remove(p.dnsName)
+            }
+        }
     }
 
-    /// My own devices need no "Add": the first time one is opened it's saved as a
-    /// host from what answers on it. Logins are asked on first connect and remembered.
-    private var preparing: [String: Task<Host, Never>] = [:]
-    func hostForOwnDevice(_ p: TailnetPeer) async -> Host {
-        if let h = host(for: p) { return h }
-        if let t = preparing[p.dnsName] { return await t.value }
-        let t = Task { await addFromTailnet(p) }
-        preparing[p.dnsName] = t
-        let h = await t.value
-        preparing[p.dnsName] = nil
-        return h
+    /// Checks an own device again now (from the host screen).
+    func checkAgain(_ h: Host) {
+        guard let p = peers.first(where: { $0.matches(h) }) else { return }
+        lastChecked[p.dnsName] = nil
+        var cleared = h
+        cleared.sshEnabled = false
+        cleared.desktop = .none
+        save(cleared)
+        setUpOwnDevices()
     }
 
     /// A host pointing at the built-in test VNC server, for trying the desktop view.

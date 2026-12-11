@@ -65,22 +65,9 @@ struct ContentView: View {
         } detail: {
             if let id = selection, let h = model.hosts.first(where: { $0.id == id }) {
                 HostDetail(host: h, onEdit: { editing = h }).id(h.id)
-            } else if let id = selection, let p = model.peer(selection: id) {
-                VStack(spacing: 12) {
-                    ProgressView()
-                    Text("Checking what \(p.name) offers…").foregroundStyle(.secondary)
-                }
             } else {
                 ContentUnavailableView("Pick a host", systemImage: "desktopcomputer",
                                        description: Text("Each host has two ways in: Terminal and Desktop."))
-            }
-        }
-        // One of my own devices, not set up yet: set it up from what answers on it, then open it.
-        .onChange(of: selection) { _, id in
-            guard let id, let p = model.peer(selection: id) else { return }
-            Task {
-                let h = await model.hostForOwnDevice(p)
-                if selection == id { selection = h.id }
             }
         }
         .sheet(item: $editing) { h in
@@ -105,10 +92,18 @@ struct HostRow: View {
     }
 }
 
+struct CheckingLine: View {
+    var body: some View {
+        HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Checking…") }
+            .font(.caption).foregroundStyle(.secondary)
+    }
+}
+
 struct ServicesLine: View {
     let host: Host
     var body: some View {
         HStack(spacing: 6) {
+            if !host.sshEnabled && host.desktop == .none { Text("Nothing to connect to") }
             if host.sshEnabled { Label("Terminal", systemImage: "terminal").labelStyle(.titleAndIcon) }
             switch host.desktop {
             case .vnc: Label("VNC", systemImage: "display")
@@ -139,16 +134,17 @@ struct TailnetSection: View {
                 ForEach(peers.filter { p in p.online || model.host(for: p) != nil }, id: \.dnsName) { p in
                     if let h = model.host(for: p) {
                         NavigationLink(value: h.id) {
-                            DeviceRow(name: h.name.isEmpty ? p.name : h.name, detail: nil, online: p.online) { ServicesLine(host: h) }
+                            DeviceRow(name: h.name.isEmpty ? p.name : h.name, detail: nil, online: p.online) {
+                                if model.checking.contains(p.dnsName) { CheckingLine() } else { ServicesLine(host: h) }
+                            }
                         }
                         .contextMenu {
                             Button("Edit…") { onEdit(h) }
-                            Button("Check Again") { model.delete(h) }
+                            Button("Check Again") { model.checkAgain(h) }
                         }
                     } else {
-                        NavigationLink(value: AppModel.peerSelection(p)) {
-                            DeviceRow(name: p.name, detail: p.os, online: p.online) { EmptyView() }
-                        }
+                        // Being set up right now (it appears as a host in a moment).
+                        DeviceRow(name: p.name, detail: nil, online: p.online) { CheckingLine() }
                     }
                 }
             } header: {
@@ -212,6 +208,7 @@ struct DeviceRow<Extra: View>: View {
 // MARK: - Host detail
 
 struct HostDetail: View {
+    @EnvironmentObject var model: AppModel
     let host: Host
     let onEdit: () -> Void
     @State private var active: SessionKind?
@@ -233,6 +230,11 @@ struct HostDetail: View {
                         if host.desktop != .none {
                             BigButton(title: "Desktop", subtitle: host.desktop == .rdp ? "RDP" : "VNC", icon: "display") { active = .desktop }
                         }
+                    }
+                    if !host.sshEnabled && host.desktop == .none {
+                        Text("Nothing answers on \(host.name.isEmpty ? host.address : host.name) yet. Turn on Remote Login (SSH), Screen Sharing (VNC) or Remote Desktop (RDP) there; Remote Zen checks again every few minutes.")
+                            .multilineTextAlignment(.center).foregroundStyle(.secondary).frame(maxWidth: 420)
+                        if host.tailnet { Button("Check Again") { model.checkAgain(host) } }
                     }
                     Button("Edit Host…", action: onEdit)
                 }
