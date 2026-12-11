@@ -71,7 +71,9 @@ struct ContentView: View {
     /// Devices on the person's own Tailscale account, shown in "My devices".
     private var myPeers: [TailnetPeer] { model.tailnet.state == "Running" ? model.peers.filter(\.mine) : [] }
     /// Saved hosts that aren't one of those devices.
-    private var otherHosts: [Host] { model.hosts.filter { h in !myPeers.contains { $0.matches(h) } } }
+    private var otherHosts: [Host] {
+        model.hosts.filter { h in !myPeers.contains { $0.matches(h) } && !(model.thisDevice?.matches(h) ?? false) }
+    }
 
     var body: some View {
         NavigationSplitView {

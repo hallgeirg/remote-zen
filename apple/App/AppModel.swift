@@ -11,6 +11,8 @@ final class AppModel: ObservableObject {
     @Published var hosts: [Host] = []
     @Published var tailnet = TailnetStatus(state: "Off", authUrl: nil, selfName: nil)
     @Published var peers: [TailnetPeer] = []
+    /// This computer's own Tailscale device (left out of `peers`).
+    @Published var thisDevice: TailnetPeer?
     @Published var errorMessage: String?
     /// Open Terminal and Desktop sessions, across hosts; they keep running while another is shown.
     @Published var sessions: [OpenSession] = []
@@ -89,7 +91,10 @@ final class AppModel: ObservableObject {
                 guard let self else { return }
                 if st.state == "Running" && self.tailnet.state != "Running" { self.backUp() }
                 self.tailnet = st
-                self.peers = ps
+                // The computer this app runs on is no place to log in to: leave it out.
+                let me = ThisDevice.current()
+                self.thisDevice = ps.first(where: me.isThis)
+                self.peers = ps.filter { !me.isThis($0) }
                 if st.state == "Running" { self.setUpOwnDevices() }
                 try? await Task.sleep(for: .seconds(st.state == "Running" ? 5 : 1))
             }
@@ -282,5 +287,48 @@ enum DataBackup {
             // A restored Tailscale login means the tailnet was on: start it again.
             if f.hasPrefix("tailscale/") { UserDefaults.standard.set(true, forKey: "tailnetEnabled") }
         }
+    }
+}
+
+/// Recognizes this computer among the Tailscale devices: by the addresses of its own
+/// network interfaces (the system Tailscale app's address is one of them while it's
+/// connected), or by its host name. The app's own Tailscale node is in-process and
+/// has no interface, and is already left out by the core.
+struct ThisDevice {
+    let addresses: Set<String>
+    let hostLabel: String?
+
+    static func current() -> ThisDevice {
+        var set = Set<String>()
+        var list: UnsafeMutablePointer<ifaddrs>?
+        if getifaddrs(&list) == 0, let first = list {
+            var p: UnsafeMutablePointer<ifaddrs>? = first
+            while let a = p {
+                if let sa = a.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) || sa.pointee.sa_family == UInt8(AF_INET6) {
+                    var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    let len = socklen_t(sa.pointee.sa_family == UInt8(AF_INET) ? MemoryLayout<sockaddr_in>.size : MemoryLayout<sockaddr_in6>.size)
+                    if getnameinfo(sa, len, &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        set.insert(String(cString: host).split(separator: "%").first.map(String.init) ?? "")
+                    }
+                }
+                p = a.pointee.ifa_next
+            }
+            freeifaddrs(first)
+        }
+        #if os(macOS)
+        let label = ProcessInfo.processInfo.hostName.split(separator: ".").first.map { $0.lowercased() }
+        #else
+        let label: String? = nil // iOS reports "localhost"
+        #endif
+        return ThisDevice(addresses: set, hostLabel: label == "localhost" ? nil : label)
+    }
+
+    func isThis(_ p: TailnetPeer) -> Bool {
+        guard p.mine else { return false }
+        if let ip = p.ip, addresses.contains(ip) { return true }
+        if let hostLabel, let peerLabel = p.dnsName.split(separator: ".").first?.lowercased() {
+            return peerLabel == hostLabel
+        }
+        return false
     }
 }
