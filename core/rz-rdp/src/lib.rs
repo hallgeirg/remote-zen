@@ -337,8 +337,13 @@ struct Link {
     tx: mpsc::Sender<Vec<u8>>,
 }
 impl Link {
+    /// Never fails: when the network thread has gone, the reason it went (or the
+    /// server's own, e.g. GNOME refusing a locked screen) is still queued in `rx`
+    /// and comes out next. Failing here hid it behind a bare "connection lost",
+    /// since the clipboard channel answers right as the server hangs up.
     fn send(&self, frame: Vec<u8>) -> Result<(), String> {
-        self.tx.send(frame).map_err(|_| "connection lost".to_string())
+        let _ = self.tx.send(frame);
+        Ok(())
     }
 }
 
