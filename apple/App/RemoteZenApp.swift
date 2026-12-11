@@ -63,7 +63,8 @@ struct ContentView: View {
             .navigationSplitViewColumnWidth(min: 240, ideal: 280)
             #endif
         } detail: {
-            if let id = selection, let h = model.hosts.first(where: { $0.id == id }) {
+            if let id = selection, let h = model.hosts.first(where: { $0.id == id })
+                ?? model.peers.first(where: { $0.dnsName == id }).flatMap(model.host(for:)) {
                 HostDetail(host: h, onEdit: { editing = h }).id(h.id)
             } else {
                 ContentUnavailableView("Pick a host", systemImage: "desktopcomputer",
@@ -131,13 +132,16 @@ struct TailnetSection: View {
         switch model.tailnet.state {
         case "Running":
             Section {
-                ForEach(peers.filter { p in p.online || model.host(for: p) != nil }, id: \.dnsName) { p in
+                // Identified by the saved host's id: a List row's selection value is its
+                // ForEach id, and the detail looks hosts up by id.
+                ForEach(peers.filter { p in p.online || model.host(for: p) != nil }, id: \.self) { p in
                     if let h = model.host(for: p) {
                         NavigationLink(value: h.id) {
                             DeviceRow(name: h.name.isEmpty ? p.name : h.name, detail: nil, online: p.online) {
                                 if model.checking.contains(p.dnsName) { CheckingLine() } else { ServicesLine(host: h) }
                             }
                         }
+                        .tag(h.id)
                         .contextMenu {
                             Button("Edit…") { onEdit(h) }
                             Button("Check Again") { model.checkAgain(h) }
@@ -145,6 +149,7 @@ struct TailnetSection: View {
                     } else {
                         // Being set up right now (it appears as a host in a moment).
                         DeviceRow(name: p.name, detail: nil, online: p.online) { CheckingLine() }
+                            .tag(p.dnsName)
                     }
                 }
             } header: {
