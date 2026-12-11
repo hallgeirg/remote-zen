@@ -202,6 +202,12 @@ enum Keychain {
     }
 
     static func get(_ key: String) -> String? {
+        #if DEBUG
+        // Crash-repro runs (RZ_AUTOTEST) pass passwords in the environment, not the Keychain.
+        if ProcessInfo.processInfo.environment["RZ_AUTOTEST"] != nil {
+            return ProcessInfo.processInfo.environment["RZ_PW_" + key.replacingOccurrences(of: "-", with: "_").replacingOccurrences(of: ".", with: "_")]
+        }
+        #endif
         var q = query(key)
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne

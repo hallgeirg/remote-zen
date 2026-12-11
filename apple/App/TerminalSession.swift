@@ -15,7 +15,7 @@ final class TerminalController: NSObject, TerminalOutput, TerminalViewDelegate, 
         lock.lock(); let early = pending; pending = Data(); lock.unlock()
         if !early.isEmpty { v.feed(byteArray: ArraySlice(early)) }
         let t = v.getTerminal()
-        session?.resize(cols: UInt32(t.cols), rows: UInt32(t.rows))
+        sizeChanged(source: v, newCols: t.cols, newRows: t.rows)
     }
 
     // MARK: TerminalOutput (background thread)
@@ -41,6 +41,9 @@ final class TerminalController: NSObject, TerminalOutput, TerminalViewDelegate, 
         session?.write(data: Data(data))
     }
     func sizeChanged(source: SwiftTerm.TerminalView, newCols: Int, newRows: Int) {
+        // SwiftTerm reports negative sizes while its view is still zero-sized (it is when
+        // SwiftUI first places it beside another open session): ignore those.
+        guard newCols > 0, newRows > 0 else { return }
         session?.resize(cols: UInt32(newCols), rows: UInt32(newRows))
     }
     func setTerminalTitle(source: SwiftTerm.TerminalView, title: String) {}

@@ -95,6 +95,33 @@ struct ContentView: View {
                 }
             }
         }
+        #if DEBUG
+        // RZ_AUTOTEST=<host id>: open its Desktop, then go back to the host and open a Terminal (crash repro).
+        .task {
+            guard let id = ProcessInfo.processInfo.environment["RZ_AUTOTEST"], let h = model.hosts.first(where: { $0.id == id }) else { return }
+            func log(_ m: String) { print("AUTOTEST", m); fflush(stdout) }
+            try? await Task.sleep(for: .seconds(1))
+            selection = h.id
+            try? await Task.sleep(for: .seconds(1))
+            selection = model.openSession(h, .desktop).id; log("desktop opened")
+            try? await Task.sleep(for: .seconds(8))
+            selection = h.id; log("back to host")
+            try? await Task.sleep(for: .seconds(1))
+            selection = model.openSession(h, .terminal).id; log("terminal opened")
+            try? await Task.sleep(for: .seconds(6))
+            selection = model.sessions.first?.id; log("desktop shown again")
+            try? await Task.sleep(for: .seconds(3))
+            log("done: " + model.sessions.map { s in
+                switch s.model.phase {
+                case .terminal: "\(s.title)=connected"
+                case .desktop: "\(s.title)=connected"
+                case .failed(let m), .ended(.some(let m)): "\(s.title)=\(m)"
+                default: "\(s.title)=other"
+                }
+            }.joined(separator: ", "))
+            exit(0)
+        }
+        #endif
         .sheet(item: $editing) { h in
             HostEditor(host: h) { saved in model.save(saved); selection = saved.id; editing = nil } onCancel: { editing = nil }
         }
