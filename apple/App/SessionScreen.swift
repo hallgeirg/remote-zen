@@ -441,7 +441,8 @@ private struct SessionBody: View {
                 } header: {
                     Text(session.kind == .terminal ? "Log in to \(session.host.address) (SSH)" :
                             session.host.desktop == .rdp ? "Log in to \(session.host.address) (RDP)" :
-                            "Log in to \(session.host.address) (your Mac account, or leave User empty for a VNC password)")
+                            session.remoteOS == .mac ? "Log in to \(session.host.address) (your Mac account, or leave User empty for a VNC password)" :
+                            "Log in to \(session.host.address) (your account on it, or leave User empty for a VNC password)")
                 } footer: {
                     if let error { Text(error).foregroundStyle(.red) }
                 }

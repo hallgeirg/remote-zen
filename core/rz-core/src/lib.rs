@@ -425,9 +425,12 @@ impl Core {
             DesktopKind::None => Err(conn("this host has no desktop set up")),
             DesktopKind::Vnc => {
                 let creds = rz_vnc::Credentials { username: host.desktop_user.clone(), password };
-                match rz_vnc::VncSession::connect(socket, &creds, sink) {
+                // Encrypted logins (VeNCrypt, e.g. wayvnc on a Raspberry Pi) pin the server's certificate.
+                let pin = rz_vnc::TlsPin { host: host.address.clone(), port: host.desktop_port, policy, store: self.trust.clone() };
+                match rz_vnc::VncSession::connect_with(socket, &creds, Some(&pin), sink) {
                     Ok(s) => Ok(Arc::new(Desktop { inner: DesktopInner::Vnc(s) })),
                     Err(rz_vnc::VncError::AuthFailed(m)) => Err(CoreError::AuthFailed { message: m }),
+                    Err(rz_vnc::VncError::Trust(t)) => Err(t.into()),
                     Err(e) => Err(conn(e)),
                 }
             }

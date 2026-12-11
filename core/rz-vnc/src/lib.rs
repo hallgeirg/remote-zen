@@ -1,6 +1,8 @@
 //! Desktop control over VNC (RFB 3.8, plus Apple's 3.889 variant).
 //!
-//! Logins: Apple (type 30, macOS account), VNC password (type 2), none (type 1).
+//! Logins: Apple (type 30, macOS account), VNC password (type 2), none (type 1),
+//! VeNCrypt (type 19: TLS with a pinned certificate, then username and password,
+//! as wayvnc on Raspberry Pi OS asks for).
 //! Encodings: ZRLE, CopyRect, Raw, DesktopSize. Pixels are BGRX (Metal's
 //! BGRA8Unorm layout). A reader thread decodes updates into the framebuffer
 //! and reports changed rectangles to a `FrameSink`; input is written from the
@@ -8,11 +10,13 @@
 
 pub mod ard;
 pub mod fake_server;
+mod stream;
 #[doc(hidden)]
 pub mod zrle;
 
 use rz_common::keymap::{char_to_keysym, hid_to_keysym, is_non_printing};
-use rz_common::{FrameSink, Socket};
+use rz_common::{FrameSink, NewKeyPolicy, Socket, TrustError, TrustStore};
+use stream::{Stream, TlsStream};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
@@ -20,6 +24,12 @@ use std::sync::{Arc, Mutex};
 pub const SEC_NONE: u8 = 1;
 pub const SEC_VNC: u8 = 2;
 pub const SEC_ARD: u8 = 30;
+pub const SEC_VENCRYPT: u8 = 19;
+
+// VeNCrypt subtypes Remote Zen can use (the TLS* ones are anonymous TLS, which rustls doesn't do).
+const VENCRYPT_X509_NONE: u32 = 260;
+const VENCRYPT_X509_VNC: u32 = 261;
+const VENCRYPT_X509_PLAIN: u32 = 262;
 
 const ENC_RAW: i32 = 0;
 const ENC_COPYRECT: i32 = 1;
@@ -38,6 +48,8 @@ pub enum VncError {
     UnsupportedSecurity(Vec<u8>),
     #[error("protocol: {0}")]
     Protocol(String),
+    #[error(transparent)]
+    Trust(#[from] TrustError),
 }
 
 type Result<T> = std::result::Result<T, VncError>;
@@ -47,6 +59,15 @@ pub struct Credentials {
     /// Needed for macOS (Apple login). Empty for VNC-password servers.
     pub username: String,
     pub password: String,
+}
+
+/// How to check a VNC server's TLS certificate (VeNCrypt): pinned like RDP's.
+pub struct TlsPin {
+    /// Host name or address, for TLS and the trust-store key (`vnc:host:port`).
+    pub host: String,
+    pub port: u16,
+    pub policy: NewKeyPolicy,
+    pub store: Arc<TrustStore>,
 }
 
 pub struct ServerInfo {
@@ -96,7 +117,9 @@ pub fn vnc_auth_response(challenge: &[u8; 16], password: &str) -> [u8; 16] {
 }
 
 /// The handshake: version, login, ClientInit/ServerInit, pixel format, encodings.
-fn handshake(s: &mut Socket, creds: &Credentials) -> Result<ServerInfo> {
+fn handshake(socket: Socket, creds: &Credentials, pin: Option<&TlsPin>) -> Result<(Stream, ServerInfo)> {
+    let mut stream = Stream::Plain(socket);
+    let s = &mut stream;
     let v = read_vec(s, 12)?;
     let version = String::from_utf8_lossy(&v).trim().to_string();
     if !version.starts_with("RFB 003.") {
@@ -117,14 +140,19 @@ fn handshake(s: &mut Socket, creds: &Credentials) -> Result<ServerInfo> {
         vec![read_u32(s)? as u8]
     };
 
+    let vencrypt = pin.is_some() && security_types.contains(&SEC_VENCRYPT);
     let sec = if !creds.username.is_empty() && security_types.contains(&SEC_ARD) {
         SEC_ARD
+    } else if vencrypt && (!creds.username.is_empty() || !security_types.contains(&SEC_VNC)) {
+        SEC_VENCRYPT
     } else if security_types.contains(&SEC_VNC) {
         SEC_VNC
     } else if security_types.contains(&SEC_NONE) {
         SEC_NONE
     } else if security_types.contains(&SEC_ARD) {
         return Err(VncError::AuthFailed("this Mac needs your macOS username".into()));
+    } else if vencrypt {
+        return Err(VncError::AuthFailed("this computer needs your username and password".into()));
     } else {
         return Err(VncError::UnsupportedSecurity(security_types));
     };
@@ -146,6 +174,10 @@ fn handshake(s: &mut Socket, creds: &Credentials) -> Result<ServerInfo> {
             let mut ch = [0u8; 16];
             s.read_exact(&mut ch)?;
             s.write_all(&vnc_auth_response(&ch, &creds.password))?;
+        }
+        SEC_VENCRYPT => {
+            let tls = vencrypt_tls(s, creds, pin.expect("checked above"))?;
+            *s = tls;
         }
         _ => {}
     }
@@ -184,7 +216,69 @@ fn handshake(s: &mut Socket, creds: &Credentials) -> Result<ServerInfo> {
     }
     s.write_all(&m)?;
 
-    Ok(ServerInfo { version, security_types, name, width, height, security_used: sec })
+    Ok((stream, ServerInfo { version, security_types, name, width, height, security_used: sec }))
+}
+
+/// VeNCrypt: agree on a subtype, switch to TLS (certificate pinned), then log in
+/// inside it. Returns the TLS stream; the SecurityResult follows on it.
+fn vencrypt_tls(s: &mut Stream, creds: &Credentials, pin: &TlsPin) -> Result<Stream> {
+    let (major, minor) = (read_u8(s)?, read_u8(s)?);
+    if (major, minor) < (0, 2) {
+        return Err(VncError::Protocol(format!("VeNCrypt {major}.{minor} is too old")));
+    }
+    s.write_all(&[0, 2])?;
+    if read_u8(s)? != 0 {
+        return Err(VncError::Protocol("the server refused VeNCrypt 0.2".into()));
+    }
+    let n = read_u8(s)? as usize;
+    let subtypes = (0..n).map(|_| read_u32(s)).collect::<std::io::Result<Vec<u32>>>()?;
+    let pick = if !creds.username.is_empty() && subtypes.contains(&VENCRYPT_X509_PLAIN) {
+        VENCRYPT_X509_PLAIN
+    } else if subtypes.contains(&VENCRYPT_X509_VNC) {
+        VENCRYPT_X509_VNC
+    } else if subtypes.contains(&VENCRYPT_X509_NONE) {
+        VENCRYPT_X509_NONE
+    } else if subtypes.contains(&VENCRYPT_X509_PLAIN) {
+        return Err(VncError::AuthFailed("this computer needs your username and password".into()));
+    } else {
+        return Err(VncError::Protocol(format!("this server's encrypted logins aren't supported yet (VeNCrypt {subtypes:?})")));
+    };
+    s.write_all(&pick.to_be_bytes())?;
+    if read_u8(s)? != 1 {
+        return Err(VncError::Protocol("the server refused the VeNCrypt login type".into()));
+    }
+
+    let Stream::Plain(socket) = s else { return Err(VncError::Protocol("already encrypted".into())) };
+    let (cfg, slot) = rz_common::tls::pinned_tls_config(format!("vnc:{}:{}", pin.host, pin.port), pin.policy, pin.store.clone());
+    let name = rz_common::tls::rustls::pki_types::ServerName::try_from(pin.host.clone())
+        .map_err(|e| VncError::Protocol(format!("TLS name {}: {e}", pin.host)))?;
+    let conn = rz_common::tls::rustls::ClientConnection::new(Arc::new(cfg), name).map_err(|e| VncError::Protocol(format!("TLS: {e}")))?;
+    let handshake = TlsStream::handshake(conn, socket.try_clone()?);
+    match slot.lock().unwrap().take() {
+        Some(Err(e)) => return Err(e.into()),
+        Some(Ok(_)) => {}
+        None => return Err(VncError::Protocol(format!("TLS: {}", handshake.as_ref().err().map(|e| e.to_string()).unwrap_or_default()))),
+    }
+    let mut tls = Stream::Tls(handshake?);
+
+    match pick {
+        VENCRYPT_X509_PLAIN => {
+            let (u, p) = (creds.username.as_bytes(), creds.password.as_bytes());
+            let mut m = Vec::with_capacity(8 + u.len() + p.len());
+            m.extend_from_slice(&(u.len() as u32).to_be_bytes());
+            m.extend_from_slice(&(p.len() as u32).to_be_bytes());
+            m.extend_from_slice(u);
+            m.extend_from_slice(p);
+            tls.write_all(&m)?;
+        }
+        VENCRYPT_X509_VNC => {
+            let mut ch = [0u8; 16];
+            tls.read_exact(&mut ch)?;
+            tls.write_all(&vnc_auth_response(&ch, &creds.password))?;
+        }
+        _ => {}
+    }
+    Ok(tls)
 }
 
 struct Framebuffer {
@@ -218,7 +312,7 @@ impl Framebuffer {
 }
 
 struct Writer {
-    s: Socket,
+    s: Stream,
     /// HID usage → keysym sent on key down, so the key up matches it.
     down_keys: HashMap<u16, u32>,
 }
@@ -232,11 +326,16 @@ pub struct VncSession {
 
 impl VncSession {
     /// Logs in and starts the reader thread. `sink.on_resize` is called before the first frame.
-    pub fn connect(mut socket: Socket, creds: &Credentials, sink: Arc<dyn FrameSink>) -> Result<VncSession> {
-        let info = handshake(&mut socket, creds)?;
-        let mut reader = socket.try_clone()?;
-        let closer = socket.try_clone()?;
-        let mut writer = Writer { s: socket, down_keys: HashMap::new() };
+    /// Without a `TlsPin`, servers that only offer encrypted logins (VeNCrypt) are refused.
+    pub fn connect(socket: Socket, creds: &Credentials, sink: Arc<dyn FrameSink>) -> Result<VncSession> {
+        Self::connect_with(socket, creds, None, sink)
+    }
+
+    pub fn connect_with(socket: Socket, creds: &Credentials, pin: Option<&TlsPin>, sink: Arc<dyn FrameSink>) -> Result<VncSession> {
+        let (stream, info) = handshake(socket, creds, pin)?;
+        let mut reader = stream.try_clone()?;
+        let closer = stream.socket()?;
+        let mut writer = Writer { s: stream, down_keys: HashMap::new() };
         sink.on_resize(info.width as u32, info.height as u32);
         request_update(&mut writer.s, false, info.width, info.height)?;
         let req = writer.s.try_clone()?;
@@ -314,14 +413,14 @@ impl Drop for VncSession {
     }
 }
 
-fn send_keysym(s: &mut Socket, keysym: u32, down: bool) -> Result<()> {
+fn send_keysym(s: &mut Stream, keysym: u32, down: bool) -> Result<()> {
     let mut m = vec![4u8, down as u8, 0, 0];
     m.extend_from_slice(&keysym.to_be_bytes());
     s.write_all(&m)?;
     Ok(())
 }
 
-fn request_update(s: &mut Socket, incremental: bool, w: u16, h: u16) -> Result<()> {
+fn request_update(s: &mut Stream, incremental: bool, w: u16, h: u16) -> Result<()> {
     let mut m = vec![3u8, incremental as u8, 0, 0, 0, 0];
     m.extend_from_slice(&w.to_be_bytes());
     m.extend_from_slice(&h.to_be_bytes());
@@ -329,7 +428,7 @@ fn request_update(s: &mut Socket, incremental: bool, w: u16, h: u16) -> Result<(
     Ok(())
 }
 
-fn read_loop(s: &mut Socket, mut req: Socket, w: usize, h: usize, sink: &dyn FrameSink) -> Result<()> {
+fn read_loop(s: &mut Stream, mut req: Stream, w: usize, h: usize, sink: &dyn FrameSink) -> Result<()> {
     let mut fb = Framebuffer::new(w, h);
     let mut zrle = zrle::Decoder::new();
     let mut buf = Vec::new();

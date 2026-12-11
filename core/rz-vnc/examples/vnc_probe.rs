@@ -66,7 +66,11 @@ fn main() -> anyhow::Result<()> {
     let t0 = Instant::now();
     let sink = Arc::new(Sink(Mutex::new(Stats::default()), t0));
     let sock = Socket::connect_tcp(&addr, Duration::from_secs(10))?;
-    let s = VncSession::connect(sock, &Credentials { username, password }, sink.clone())?;
+    // VeNCrypt certificates: pinned silently into a scratch file (RZ_PINS, default ./rz-pins.txt).
+    let store = Arc::new(rz_common::TrustStore::open(std::env::var("RZ_PINS").unwrap_or_else(|_| "rz-pins.txt".into()).into()));
+    let (host, port) = addr.rsplit_once(':').map(|(h, p)| (h.to_string(), p.parse().unwrap_or(5900))).unwrap_or((addr.clone(), 5900));
+    let pin = rz_vnc::TlsPin { host, port, policy: rz_common::NewKeyPolicy::PinSilently, store };
+    let s = VncSession::connect_with(sock, &Credentials { username, password }, Some(&pin), sink.clone())?;
     println!(
         "{}: \"{}\" {}x{}, login type {} (offered {:?}), connected in {:?}",
         s.info.version, s.info.name, s.info.width, s.info.height, s.info.security_used, s.info.security_types, t0.elapsed()

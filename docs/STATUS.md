@@ -8,7 +8,7 @@ M1 (terminal), M2 (VNC) and M3 (RDP) are built in the Rust core and wired into o
 |---|---|---|
 | Shared types, trust store, keymaps | `core/rz-common` | Unit-tested |
 | SSH terminal (russh, ed25519/ECDSA keys, password → keyboard‑interactive) | `core/rz-ssh` | **Tested end to end** against a local sshd (`tests/local_sshd.rs`) |
-| VNC: RFB 3.8 and Apple's 3.889, Apple login (type 30), VNC password, ZRLE/CopyRect/Raw, input, clipboard | `core/rz-vnc` | **Tested** against the built-in fake server (`tests/fake_server.rs`), all ZRLE tile types |
+| VNC: RFB 3.8 and Apple's 3.889, Apple login (type 30), VeNCrypt X509Plain/X509Vnc/X509None (type 19, TLS with the certificate pinned as `vnc:host:port`; tested live against wayvnc on Raspberry Pi OS), VNC password, ZRLE/CopyRect/Raw, input, clipboard | `core/rz-vnc` | **Tested** against the built-in fake server (`tests/fake_server.rs`), all ZRLE tile types |
 | RDP: IronRDP with NLA, EGFX/graphics pipeline, fast-path input, resize | `core/rz-rdp` | Builds; certificate pinning is tested; **a live session is not yet tested** |
 | Tailscale (embedded libtailscale), dial, peer list, service scan | `core/rz-net` | From S3; used by `rz-core` |
 | UniFFI surface for the apps | `core/rz-core` | **Tested from Swift** (`scripts/smoke-ffi.sh`): VNC frames + input + clipboard, SSH trust prompt → trust → shell → resize → exit |
