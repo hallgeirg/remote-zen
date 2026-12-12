@@ -584,6 +584,15 @@ impl Terminal {
     pub fn close(&self) {
         self.s.close()
     }
+
+    /// Copies files and folders (local paths) into the folder the shell is in, over
+    /// this session's connection, keeping names unique there. Returns that folder.
+    /// Blocking: call from a background task.
+    pub fn upload_files(&self, paths: Vec<String>, progress: Arc<dyn UploadProgress>) -> Result<String, CoreError> {
+        let items = paths.iter().map(|p| upload_item(std::path::Path::new(p))).collect::<Result<Vec<_>, _>>().map_err(conn)?;
+        let (folder, _) = self.s.upload(items, &|sent, total| progress.progress(sent, total)).map_err(conn)?;
+        Ok(folder)
+    }
 }
 
 enum DesktopInner {

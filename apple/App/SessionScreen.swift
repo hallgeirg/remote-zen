@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Connects a host's Terminal or Desktop and shows it. Handles the password
 /// prompt (saved to the Keychain on success) and first-connection / changed
@@ -21,7 +22,8 @@ final class SessionModel: ObservableObject {
     /// A name given in the sidebar (Rename…), instead of "host — Terminal 2".
     @Published var customName: String?
 
-    /// Files dropped on the desktop, copied to ~/Downloads on the host over SSH.
+    /// Files dropped on the desktop (copied to ~/Downloads on the host over SSH) or
+    /// on the terminal (copied to the folder the shell is in).
     enum Upload: Equatable {
         case sending(fraction: Double, what: String)
         case done(String)
@@ -195,6 +197,8 @@ final class SessionModel: ObservableObject {
                     let c = TerminalController()
                     c.onClosed = { [weak self] r in self?.phase = .ended(r) }
                     c.onOpenLink = { [weak self] url in self?.linkRequest = url }
+                    c.onDropTargeted = { [weak self] t in self?.dropTargeted = t }
+                    c.onDropFiles = { [weak self] urls, temporary in self?.upload(urls, temporary: temporary) }
                     let s = try await Task.detached {
                         try core.openTerminal(host: host, password: password, privateKey: nil, cols: 100, rows: 30, view: c)
                     }.value
@@ -280,8 +284,27 @@ final class SessionModel: ObservableObject {
 
     // MARK: uploads
 
+    /// Connected, and files can go there: the terminal itself, or the desktop's host over SSH.
+    var canUpload: Bool {
+        switch phase {
+        case .terminal: true
+        case .desktop: host.sshEnabled
+        default: false
+        }
+    }
+
     func upload(_ urls: [URL], temporary: Bool) {
-        if case .sending = upload { return } // one batch at a time
+        if case .sending = upload { // one batch at a time
+            if temporary { discard(urls) }
+            return
+        }
+        if case .terminal(let c) = phase {
+            guard let t = c.session else { return }
+            send(urls, temporary: temporary) { progress in
+                try t.uploadFiles(paths: urls.map(\.path), progress: progress)
+            }
+            return
+        }
         guard host.sshEnabled else {
             upload = .failed("Uploading files uses SSH. Turn on Terminal (SSH) for this host with Edit Host…, and Remote Login on the machine.")
             if temporary { discard(urls) }
@@ -309,6 +332,17 @@ final class SessionModel: ObservableObject {
     }
 
     private func send(_ urls: [URL], temporary: Bool, to host: Host, password: String, remember: Bool) {
+        let core = self.core
+        send(urls, temporary: temporary) { progress in
+            _ = try core.uploadFiles(host: host, sshPassword: password, paths: urls.map(\.path), progress: progress)
+            if remember { Keychain.set(password, for: host.id + ".ssh") }
+            return "Downloads"
+        }
+    }
+
+    /// Runs `work` (in the background; it returns the folder the files went to) with
+    /// a progress bar, then says where they landed.
+    private func send(_ urls: [URL], temporary: Bool, work: @escaping @Sendable (UploadReporter) throws -> String) {
         let what = urls.count == 1 ? urls[0].lastPathComponent : "\(urls.count) items"
         upload = .sending(fraction: 0, what: what)
         let reporter = UploadReporter { [weak self] sent, total in
@@ -317,7 +351,6 @@ final class SessionModel: ObservableObject {
                 self.upload = .sending(fraction: total > 0 ? Double(sent) / Double(total) : 0, what: what)
             }
         }
-        let core = self.core
         let scoped = urls.map { $0.startAccessingSecurityScopedResource() }
         Task {
             var retrying = false
@@ -326,11 +359,8 @@ final class SessionModel: ObservableObject {
                 if temporary && !retrying { discard(urls) }
             }
             do {
-                _ = try await Task.detached {
-                    try core.uploadFiles(host: host, sshPassword: password, paths: urls.map(\.path), progress: reporter)
-                }.value
-                if remember { Keychain.set(password, for: host.id + ".ssh") }
-                upload = .done("\(what) copied to Downloads on \(host.name.isEmpty ? host.address : host.name)")
+                let folder = try await Task.detached { try work(reporter) }.value
+                upload = .done("\(what) copied to \(folder) on \(host.name.isEmpty ? host.address : host.name)")
                 try? await Task.sleep(for: .seconds(5))
                 if case .done = upload { upload = nil }
             } catch CoreError.AuthFailed(let m) {
@@ -382,18 +412,28 @@ private struct SessionBody: View {
     @State private var user = ""
     @State private var password = ""
     @State private var remember = true
+    @State private var importing = false
     #if os(iOS)
     @State private var keyboardShown = false
     #endif
 
     var body: some View {
         content
+            .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+                if case .success(let urls) = result, !urls.isEmpty { session.upload(urls, temporary: false) }
+            }
             .toolbar {
                 if active {
                     if case .desktop = session.phase {
                         ToolbarItem {
                             Button { showSideKeys.toggle() } label: { Label(showSideKeys ? "Hide Special Keys" : "Show Special Keys", systemImage: "sidebar.left") }
                                 .help(showSideKeys ? "Hide the special keys bar" : "Show the special keys bar")
+                        }
+                    }
+                    if session.canUpload {
+                        ToolbarItem {
+                            Button { importing = true } label: { Label("Upload Files", systemImage: "square.and.arrow.up") }
+                                .help(session.kind == .terminal ? "Copy files to the terminal's current folder" : "Copy files to Downloads on the remote machine")
                         }
                     }
                     if let onDetach {
@@ -526,14 +566,20 @@ private struct SessionBody: View {
                 .padding(4)
                 #endif
                 .background(Color.black)
-                .overlay(alignment: .bottom) { LinkRequestBanner(session: session) }
+                .overlay { if session.dropTargeted { DropHint(session: session) } }
+                .overlay(alignment: .bottom) {
+                    VStack(spacing: 8) {
+                        UploadBanner(session: session)
+                        LinkRequestBanner(session: session)
+                    }
+                }
         case .desktop(let c):
             HStack(spacing: 0) {
                 if showSideKeys { SideKeys(controller: c, session: session) }
                 DesktopHostView(controller: c, active: active)
             }
                 .ignoresSafeArea(edges: .bottom)
-                .overlay { if session.dropTargeted { DropHint(host: session.host) } }
+                .overlay { if session.dropTargeted { DropHint(session: session) } }
                 .overlay(alignment: .bottom) { UploadBanner(session: session) }
                 .sheet(item: $session.uploadNeedsLogin) { pending in
                     UploadLoginSheet(session: session, pending: pending)
@@ -550,13 +596,16 @@ final class UploadReporter: UploadProgress, @unchecked Sendable {
 }
 
 private struct DropHint: View {
-    let host: Host
+    @ObservedObject var session: SessionModel
     var body: some View {
+        let host = session.host
+        let name = host.name.isEmpty ? host.address : host.name
         ZStack {
             RoundedRectangle(cornerRadius: 12)
                 .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 4, dash: [10, 6]))
                 .background(Color.accentColor.opacity(0.12))
-            Label("Drop to copy to Downloads on \(host.name.isEmpty ? host.address : host.name)", systemImage: "square.and.arrow.down")
+            Label(session.kind == .terminal ? "Drop to copy to the terminal's current folder on \(name)" : "Drop to copy to Downloads on \(name)",
+                  systemImage: "square.and.arrow.down")
                 .font(.title3.bold())
                 .padding(14)
                 .background(.regularMaterial, in: Capsule())
@@ -594,7 +643,7 @@ private struct UploadBanner: View {
                 EmptyView()
             }
         }
-        .padding(.bottom, 24)
+        .padding(.bottom, session.upload == nil ? 0 : 24)
     }
 }
 

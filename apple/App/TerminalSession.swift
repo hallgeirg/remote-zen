@@ -1,10 +1,15 @@
 import SwiftTerm
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Connects a SwiftTerm view to an SSH session in the core.
 final class TerminalController: NSObject, TerminalOutput, TerminalViewDelegate, @unchecked Sendable {
     var session: Terminal?
     var onClosed: ((String?) -> Void)?
+    /// Files dropped on the terminal (main thread). `temporary`: our own copies, delete after use.
+    var onDropFiles: ((_ urls: [URL], _ temporary: Bool) -> Void)?
+    /// A file drag entered (true) or left (false) the terminal.
+    var onDropTargeted: ((Bool) -> Void)?
     /// The terminal's view, made once and kept: moving the session to another window
     /// moves this same view, so the screen and scrollback come along.
     private var view: SwiftTerm.TerminalView?
@@ -21,6 +26,7 @@ final class TerminalController: NSObject, TerminalOutput, TerminalViewDelegate, 
         let v = RZTerminalView(frame: CGRect(x: 0, y: 0, width: 400, height: 600))
         v.font = UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
         #endif
+        v.controller = self
         attach(v)
         return v
     }
@@ -142,9 +148,26 @@ final class RZTerminalView: SwiftTerm.TerminalView {
         t.view = self
         tracker = t
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.activeInKeyWindow, .mouseMoved, .mouseEnteredAndExited, .cursorUpdate, .inVisibleRect], owner: t, userInfo: nil))
+        registerForDraggedTypes([.fileURL])
     }
     required init?(coder: NSCoder) { fatalError("not used") }
     private var tracker: CursorTracker?
+    weak var controller: TerminalController?
+
+    // Files dragged in from Finder are uploaded to the folder the shell is in.
+    override func draggingEntered(_ s: NSDraggingInfo) -> NSDragOperation {
+        controller?.onDropTargeted?(true)
+        return .copy
+    }
+    override func draggingUpdated(_ s: NSDraggingInfo) -> NSDragOperation { .copy }
+    override func draggingExited(_ s: NSDraggingInfo?) { controller?.onDropTargeted?(false) }
+    override func performDragOperation(_ s: NSDraggingInfo) -> Bool {
+        controller?.onDropTargeted?(false)
+        let urls = s.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        guard !urls.isEmpty else { return false }
+        controller?.onDropFiles?(urls, false)
+        return true
+    }
 
     /// The web link at a point in this view, if any.
     func link(at p: NSPoint) -> URL? {
@@ -250,10 +273,16 @@ final class RZTerminalView: SwiftTerm.TerminalView {
         addGestureRecognizer(tap)
         pointer.view = self
         addInteraction(UIPointerInteraction(delegate: pointer))
+        // Files dropped from Files or another app are uploaded to the folder the shell is in.
+        drop.targeted = { [weak self] t in self?.controller?.onDropTargeted?(t) }
+        drop.dropped = { [weak self] urls in self?.controller?.onDropFiles?(urls, true) }
+        addInteraction(UIDropInteraction(delegate: drop))
     }
     required init?(coder: NSCoder) { fatalError("not used") }
     private let linkTapDelegate = SimultaneousTaps()
     private let pointer = LinkPointer()
+    private let drop = FileDrop()
+    weak var controller: TerminalController?
 
     /// The web link at a point (content coordinates: row 0 is the top of the
     /// scrollback), and the cells it covers on that row.
@@ -312,6 +341,45 @@ final class RZTerminalView: SwiftTerm.TerminalView {
     /// Cmd+C with nothing selected does nothing (Ctrl+C is the shell's interrupt).
     @objc private func copySelection() {
         if getSelection() != nil { copy(self) }
+    }
+}
+
+/// Takes files dropped from Files or another app. The system's copies vanish when the
+/// drop handler returns, so each is copied into a temporary folder of our own first;
+/// `dropped` gets those copies (delete them after use).
+final class FileDrop: NSObject, UIDropInteractionDelegate {
+    var targeted: ((Bool) -> Void)?
+    var dropped: (([URL]) -> Void)?
+
+    func dropInteraction(_ i: UIDropInteraction, canHandle session: UIDropSession) -> Bool {
+        session.hasItemsConforming(toTypeIdentifiers: [UTType.item.identifier])
+    }
+    func dropInteraction(_ i: UIDropInteraction, sessionDidEnter session: UIDropSession) { targeted?(true) }
+    func dropInteraction(_ i: UIDropInteraction, sessionDidExit session: UIDropSession) { targeted?(false) }
+    func dropInteraction(_ i: UIDropInteraction, sessionDidUpdate session: UIDropSession) -> UIDropProposal {
+        UIDropProposal(operation: .copy)
+    }
+    func dropInteraction(_ i: UIDropInteraction, performDrop session: UIDropSession) {
+        targeted?(false)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("uploads/\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var urls: [URL] = []
+        for item in session.items {
+            group.enter()
+            _ = item.itemProvider.loadFileRepresentation(for: .item, openInPlace: false) { url, _, _ in
+                defer { group.leave() }
+                guard let url else { return }
+                let dest = dir.appendingPathComponent(url.lastPathComponent)
+                if (try? FileManager.default.copyItem(at: url, to: dest)) != nil {
+                    lock.lock(); urls.append(dest); lock.unlock()
+                }
+            }
+        }
+        group.notify(queue: .main) { [weak self] in
+            if urls.isEmpty { try? FileManager.default.removeItem(at: dir) } else { self?.dropped?(urls) }
+        }
     }
 }
 

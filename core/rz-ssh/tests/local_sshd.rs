@@ -88,6 +88,29 @@ fn shell_round_trip_with_host_key_pinning() {
         assert!(std::time::Instant::now() < deadline, "no link from $BROWSER: {text}");
         let _ = rx.recv_timeout(Duration::from_millis(200));
     }
+
+    // An upload lands in the folder the shell is in.
+    let here = std::env::temp_dir().canonicalize().unwrap().join(format!("rz-cwd-{}", std::process::id()));
+    std::fs::create_dir_all(&here).unwrap();
+    let local = std::env::temp_dir().join(format!("rz-cwd-src-{}.txt", std::process::id()));
+    std::fs::write(&local, b"hello").unwrap();
+    s.write(format!("cd '{}' && echo rz-in-$((1+1))\n", here.display()).into_bytes());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !String::from_utf8_lossy(&sink.0.lock().unwrap()).contains("rz-in-2") {
+        assert!(std::time::Instant::now() < deadline, "cd didn't finish");
+        let _ = rx.recv_timeout(Duration::from_millis(200));
+    }
+    let item = rz_ssh::UploadItem {
+        name: "note.txt".into(),
+        is_dir: false,
+        files: vec![rz_ssh::UploadFile { local: local.clone(), remote: String::new(), size: 5 }],
+    };
+    let (folder, placed) = s.upload(vec![item], &|_, _| {}).unwrap();
+    assert_eq!(folder, here.display().to_string());
+    assert_eq!(placed, vec![here.join("note.txt").display().to_string()]);
+    assert_eq!(std::fs::read(here.join("note.txt")).unwrap(), b"hello");
+    let _ = std::fs::remove_dir_all(&here);
+    let _ = std::fs::remove_file(&local);
     s.close();
     let _ = std::fs::remove_file(&pins);
 }

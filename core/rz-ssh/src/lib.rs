@@ -60,6 +60,10 @@ enum Cmd {
 pub struct SshSession {
     tx: mpsc::UnboundedSender<Cmd>,
     pub trust: TrustOutcome,
+    handle: Arc<client::Handle<Handler>>,
+    rt: tokio::runtime::Handle,
+    /// Names the file where the shell left its process id (None: plain shell, no helper).
+    token: Option<String>,
 }
 
 impl SshSession {
@@ -71,6 +75,33 @@ impl SshSession {
     }
     pub fn close(&self) {
         let _ = self.tx.send(Cmd::Close);
+    }
+
+    /// Uploads files and folders into the folder the shell is in right now (the
+    /// current tmux pane's folder when tmux runs in it), over this session's own
+    /// connection. Falls back to the home folder where that can't be found.
+    /// Returns the folder and each item's remote path.
+    pub fn upload(&self, items: Vec<UploadItem>, progress: &(dyn Fn(u64, u64) + Sync)) -> Result<(String, Vec<String>), SshError> {
+        let dir = match &self.token {
+            Some(t) => format!(
+                r#"p=$(cat "$HOME/{CACHE_DIR}/pid-{t}" 2>/dev/null); d=
+if [ -n "$p" ]; then
+  t=$(ps -o tty= -p "$p" 2>/dev/null | tr -d ' ')
+  case "$t" in ''|'?'|'??') ;; *) d=$(tmux display-message -p -c "/dev/$t" '#{{pane_current_path}}' 2>/dev/null) ;; esac
+  [ -n "$d" ] || d=$(readlink "/proc/$p/cwd" 2>/dev/null)
+  [ -n "$d" ] || d=$(lsof -a -p "$p" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1)
+fi
+[ -d "$d" ] || d="$HOME"
+"#
+            ),
+            None => r#"d="$HOME"; "#.to_string(),
+        };
+        self.rt.block_on(async {
+            let (status, out) = run(&self.handle, &format!("{dir}printf %s \"$d\""), None, &mut 0, 0, progress).await?;
+            let folder = if status == 0 && !out.is_empty() { out } else { "~".into() };
+            let placed = send_items(&self.handle, &format!("d={}; ", sh(&folder)), &items, progress).await?;
+            Ok((folder, placed))
+        })
     }
 }
 
@@ -134,18 +165,26 @@ pub fn connect(
     store: Arc<TrustStore>,
     sink: Arc<dyn TerminalSink>,
 ) -> Result<SshSession, SshError> {
-    let (handle, channel, trust) = rt.block_on(async {
+    let token = format!(
+        "{:x}{:x}",
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0),
+        std::process::id()
+    );
+    let (handle, channel, trust, token) = rt.block_on(async {
         let (handle, trust) = login(socket, &o.endpoint, &o.user, &o.auth, o.policy, store).await?;
         let channel = handle.channel_open_session().await?;
         let browser = install_browser(&handle).await;
         channel.request_pty(false, "xterm-256color", o.cols, o.rows, 0, 0, &[]).await?;
-        if browser {
-            channel.exec(false, SHELL_WITH_BROWSER).await?;
+        let token = if browser {
+            channel.exec(false, shell_with_browser(&token)).await?;
+            Some(token)
         } else {
             channel.request_shell(false).await?;
-        }
-        Ok::<_, SshError>((handle, channel, trust))
+            None
+        };
+        Ok::<_, SshError>((Arc::new(handle), channel, trust, token))
     })?;
+    let keep = handle.clone();
 
     let (tx, mut rx) = mpsc::unbounded_channel::<Cmd>();
     rt.spawn(async move {
@@ -172,9 +211,11 @@ pub fn connect(
         sink.on_closed(reason);
     });
 
-    Ok(SshSession { tx, trust })
+    Ok(SshSession { tx, trust, handle: keep, rt: rt.handle().clone(), token })
 }
 
+/// Remote Zen's folder on the remote side, under `$HOME`.
+const CACHE_DIR: &str = ".cache/remote-zen";
 /// Where the browser helper lives on the remote side, under `$HOME`.
 const BROWSER_PATH: &str = ".cache/remote-zen/browser";
 
@@ -197,8 +238,13 @@ done
 
 /// Starts the login shell with BROWSER set to the helper. sshd hands this to the
 /// person's own shell (bash, zsh, fish, csh all read it the same way), which hands it to `sh`.
-const SHELL_WITH_BROWSER: &str =
-    r#"exec sh -c 'BROWSER="$HOME/.cache/remote-zen/browser"; export BROWSER; exec "${SHELL:-/bin/sh}" -l'"#;
+/// It also leaves the shell's process id in `pid-<token>` (`exec` keeps it), so an upload
+/// can find the folder the shell is in; files left by shells that are gone are removed.
+fn shell_with_browser(token: &str) -> String {
+    format!(
+        r#"exec sh -c 'c="$HOME/{CACHE_DIR}"; for f in "$c"/pid-*; do [ -f "$f" ] && {{ kill -0 "$(cat "$f")" 2>/dev/null || rm -f "$f"; }}; done; echo $$ > "$c/pid-{token}"; BROWSER="$c/browser"; export BROWSER; exec "${{SHELL:-/bin/sh}}" -l'"#
+    )
+}
 
 /// Writes the browser helper on the remote side. False where that can't be done
 /// (no `sh`, e.g. Windows): the session then gets a plain shell.
@@ -386,42 +432,53 @@ pub fn upload(
     items: Vec<UploadItem>,
     progress: &(dyn Fn(u64, u64) + Sync),
 ) -> Result<Vec<String>, SshError> {
-    let total: u64 = items.iter().flat_map(|i| &i.files).map(|f| f.size).sum();
     rt.block_on(async {
         let (handle, _) = login(socket, endpoint, user, auth, policy, store).await?;
-        let mut sent = 0u64;
-        let mut placed = Vec::new();
-        progress(0, total);
-        for item in &items {
-            let d = format!(r#"d="$HOME"/{}; mkdir -p "$d" || exit 1; "#, sh(folder));
-            let pick = free_name(&item.name, item.is_dir);
-            if item.is_dir {
-                let (status, out) = run(&handle, &format!(r#"{d}{pick}; mkdir "$f" && printf %s "$f""#), None, &mut sent, total, progress).await?;
-                if status != 0 {
-                    return Err(SshError::Other(format!("couldn't make the folder {}: {}", item.name, out.trim())));
-                }
-                for file in &item.files {
-                    let target = format!("{}/{}", out, file.remote);
-                    let cmd = format!(r#"t={}; mkdir -p "$(dirname "$t")" && cat > "$t""#, sh(&target));
-                    let (status, err) = run(&handle, &cmd, Some(&file.local), &mut sent, total, progress).await?;
-                    if status != 0 {
-                        return Err(SshError::Other(format!("couldn't write {}: {}", target, err.trim())));
-                    }
-                }
-                placed.push(out);
-            } else {
-                let Some(file) = item.files.first() else { continue };
-                let cmd = format!(r#"{d}{pick}; cat > "$f" && printf %s "$f""#);
-                let (status, out) = run(&handle, &cmd, Some(&file.local), &mut sent, total, progress).await?;
-                if status != 0 {
-                    return Err(SshError::Other(format!("couldn't write {}: {}", item.name, out.trim())));
-                }
-                placed.push(out);
-            }
-        }
+        let d = format!(r#"d="$HOME"/{}; mkdir -p "$d" || exit 1; "#, sh(folder));
+        let placed = send_items(&handle, &d, &items, progress).await?;
         let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
         Ok(placed)
     })
+}
+
+/// Sends `items` into the folder `$d` that the shell snippet `d` sets.
+async fn send_items(
+    handle: &client::Handle<Handler>,
+    d: &str,
+    items: &[UploadItem],
+    progress: &(dyn Fn(u64, u64) + Sync),
+) -> Result<Vec<String>, SshError> {
+    let total: u64 = items.iter().flat_map(|i| &i.files).map(|f| f.size).sum();
+    let mut sent = 0u64;
+    let mut placed = Vec::new();
+    progress(0, total);
+    for item in items {
+        let pick = free_name(&item.name, item.is_dir);
+        if item.is_dir {
+            let (status, out) = run(handle, &format!(r#"{d}{pick}; mkdir "$f" && printf %s "$f""#), None, &mut sent, total, progress).await?;
+            if status != 0 {
+                return Err(SshError::Other(format!("couldn't make the folder {}: {}", item.name, out.trim())));
+            }
+            for file in &item.files {
+                let target = format!("{}/{}", out, file.remote);
+                let cmd = format!(r#"t={}; mkdir -p "$(dirname "$t")" && cat > "$t""#, sh(&target));
+                let (status, err) = run(handle, &cmd, Some(&file.local), &mut sent, total, progress).await?;
+                if status != 0 {
+                    return Err(SshError::Other(format!("couldn't write {}: {}", target, err.trim())));
+                }
+            }
+            placed.push(out);
+        } else {
+            let Some(file) = item.files.first() else { continue };
+            let cmd = format!(r#"{d}{pick}; cat > "$f" && printf %s "$f""#);
+            let (status, out) = run(handle, &cmd, Some(&file.local), &mut sent, total, progress).await?;
+            if status != 0 {
+                return Err(SshError::Other(format!("couldn't write {}: {}", item.name, out.trim())));
+            }
+            placed.push(out);
+        }
+    }
+    Ok(placed)
 }
 
 /// Runs `command` with the file at `input` (if any) as its standard input.

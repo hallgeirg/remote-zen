@@ -447,7 +447,8 @@ struct DesktopHostView: NSViewRepresentable {
 // MARK: - iOS / iPadOS input
 
 #else
-final class DesktopMTKView: MTKView, UIKeyInput, UIDropInteractionDelegate {
+final class DesktopMTKView: MTKView, UIKeyInput {
+    private let drop = FileDrop()
     weak var controller: DesktopController?
     private var lastTouch = CGPoint.zero
 
@@ -463,40 +464,10 @@ final class DesktopMTKView: MTKView, UIKeyInput, UIDropInteractionDelegate {
         twoFingerPan.allowedScrollTypesMask = .all
         addGestureRecognizer(twoFingerPan)
         addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(hover(_:))))
-        addInteraction(UIDropInteraction(delegate: self))
-    }
-
-    // Files dropped from Files or another app (iPad) are uploaded to the remote machine.
-    func dropInteraction(_ i: UIDropInteraction, canHandle session: UIDropSession) -> Bool {
-        session.hasItemsConforming(toTypeIdentifiers: [UTType.item.identifier])
-    }
-    func dropInteraction(_ i: UIDropInteraction, sessionDidEnter session: UIDropSession) { controller?.onDropTargeted?(true) }
-    func dropInteraction(_ i: UIDropInteraction, sessionDidExit session: UIDropSession) { controller?.onDropTargeted?(false) }
-    func dropInteraction(_ i: UIDropInteraction, sessionDidUpdate session: UIDropSession) -> UIDropProposal {
-        UIDropProposal(operation: .copy)
-    }
-    func dropInteraction(_ i: UIDropInteraction, performDrop session: UIDropSession) {
-        controller?.onDropTargeted?(false)
-        // The system's copies vanish when the handler returns: copy each into our own temporary folder.
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("uploads/\(UUID().uuidString)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let group = DispatchGroup()
-        let lock = NSLock()
-        var urls: [URL] = []
-        for item in session.items {
-            group.enter()
-            _ = item.itemProvider.loadFileRepresentation(for: .item, openInPlace: false) { url, _, _ in
-                defer { group.leave() }
-                guard let url else { return }
-                let dest = dir.appendingPathComponent(url.lastPathComponent)
-                if (try? FileManager.default.copyItem(at: url, to: dest)) != nil {
-                    lock.lock(); urls.append(dest); lock.unlock()
-                }
-            }
-        }
-        group.notify(queue: .main) { [weak self] in
-            if urls.isEmpty { try? FileManager.default.removeItem(at: dir) } else { self?.controller?.onDropFiles?(urls, true) }
-        }
+        // Files dropped from Files or another app are uploaded to the remote machine.
+        drop.targeted = { [weak self] t in self?.controller?.onDropTargeted?(t) }
+        drop.dropped = { [weak self] urls in self?.controller?.onDropFiles?(urls, true) }
+        addInteraction(UIDropInteraction(delegate: drop))
     }
 
     // One finger (or a trackpad/mouse click): left button at that spot.
