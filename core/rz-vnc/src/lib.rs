@@ -42,7 +42,6 @@ const ENC_DESKTOP_SIZE: i32 = -223;
 // Apple (macOS Screen Sharing, RFB 003.889).
 const ENC_MVS: i32 = 1011;
 const ENC_DISPLAY_INFO2: i32 = 1105;
-const MSG_AUTO_UPDATE: u8 = 0x09;
 const MSG_SET_DISPLAY: u8 = 0x0d;
 /// The display id a Mac reports while it sends all displays side by side.
 const ALL_DISPLAYS: u32 = 0xFFFF_FFFF;
@@ -76,18 +75,6 @@ fn set_encodings_msg(encs: &[i32]) -> Vec<u8> {
     for e in encs {
         m.extend_from_slice(&e.to_be_bytes());
     }
-    m
-}
-
-/// Apple's AutoFBUpdate: the server pushes changes without waiting for a request.
-/// It forgets this after a few seconds without a word from the client, so it is
-/// sent again after each update and when the server asks ("tickle").
-fn auto_update_msg(w: u16, h: u16) -> [u8; 16] {
-    let mut m = [0u8; 16];
-    m[0] = MSG_AUTO_UPDATE;
-    m[3] = 1;
-    m[12..14].copy_from_slice(&w.to_be_bytes());
-    m[14..16].copy_from_slice(&h.to_be_bytes());
     m
 }
 
@@ -475,9 +462,6 @@ impl VncSession {
         let mut writer = Writer { s: stream, down_keys: HashMap::new() };
         sink.on_resize(info.width as u32, info.height as u32);
         request_update(&mut writer.s, false, info.width, info.height)?;
-        if info.apple {
-            writer.s.write_all(&auto_update_msg(info.width, info.height))?;
-        }
         let req = writer.s.try_clone()?;
         let size = Arc::new(AtomicU32::new((info.width as u32) << 16 | info.height as u32));
         let (w, h, apple, shared) = (info.width as usize, info.height as usize, info.apple, size.clone());
@@ -637,7 +621,7 @@ fn read_loop(s: &mut Stream, mut req: Stream, w: usize, h: usize, apple: bool, s
     let mut mvs = mvs::Decoder::new();
     let mut displays: (Vec<rz_common::RemoteDisplay>, Option<u32>) = (Vec::new(), None);
     // A DisplayInfo2 changed the size or the display: ask for the whole picture. Macs
-    // also skip the first full request with pushed updates on, so ask once more.
+    // also skip the first full request (they answer it with a DisplayInfo2 only), so ask once more.
     let mut want_full = apple;
     let mut buf = Vec::new();
     loop {
@@ -728,10 +712,12 @@ fn read_loop(s: &mut Stream, mut req: Stream, w: usize, h: usize, apple: bool, s
                     }
                     fb.show(sink, x, y, rw, rh);
                 }
+                // The next picture is asked for only now, after this one is drawn: a
+                // slow link or device then gets fewer pictures, never a growing queue.
+                // (Apple's pushed updates, AutoFBUpdate 0x09, have no such brake: the
+                // screen fell seconds behind and keys seemed lost; measured with
+                // examples/vnc_lag.rs. Don't turn them back on.)
                 request_update(&mut req, !std::mem::take(&mut want_full), fb.w as u16, fb.h as u16)?;
-                if apple {
-                    req.write_all(&auto_update_msg(fb.w as u16, fb.h as u16))?;
-                }
                 stats.updates += 1;
                 stats.tick();
             }
@@ -755,10 +741,8 @@ fn read_loop(s: &mut Stream, mut req: Stream, w: usize, h: usize, apple: bool, s
                 read_u8(s)?;
                 let n = read_u16(s)? as usize;
                 let body = read_vec(s, n)?;
-                let status = if n >= 4 { u16::from_be_bytes([body[2], body[3]]) } else { 0 };
-                if status == 4 {
-                    // "Tickle": the server stopped pushing updates and wants to hear from us.
-                    req.write_all(&auto_update_msg(fb.w as u16, fb.h as u16))?;
+                if std::env::var_os("RZ_VNC_TRACE").is_some() {
+                    eprintln!("rz-vnc: StateChange {body:?}");
                 }
             }
             0x1f if apple => {
@@ -776,7 +760,6 @@ fn read_loop(s: &mut Stream, mut req: Stream, w: usize, h: usize, apple: bool, s
                 let data = read_vec(s, n)?;
                 if apply_display_info(parse_display_info(&data), 0, 0, &mut fb, size, &mut displays, sink) {
                     request_update(&mut req, false, fb.w as u16, fb.h as u16)?;
-                    req.write_all(&auto_update_msg(fb.w as u16, fb.h as u16))?;
                 }
             }
             other => return Err(VncError::Protocol(format!("unknown server message {other}"))),
