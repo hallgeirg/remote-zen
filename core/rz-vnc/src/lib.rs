@@ -3,13 +3,16 @@
 //! Logins: Apple (type 30, macOS account), VNC password (type 2), none (type 1),
 //! VeNCrypt (type 19: TLS with a pinned certificate, then username and password,
 //! as wayvnc on Raspberry Pi OS asks for).
-//! Encodings: ZRLE, CopyRect, Raw, DesktopSize. Pixels are BGRX (Metal's
+//! Encodings: ZRLE, CopyRect, Raw, DesktopSize, and for Macs Apple's MVS (an
+//! adaptive-quality DCT picture, see `mvs`), pushed updates and the display
+//! list (choose which display is sent). Pixels are BGRX (Metal's
 //! BGRA8Unorm layout). A reader thread decodes updates into the framebuffer
 //! and reports changed rectangles to a `FrameSink`; input is written from the
 //! caller's thread.
 
 pub mod ard;
 pub mod fake_server;
+pub mod mvs;
 mod stream;
 #[doc(hidden)]
 pub mod zrle;
@@ -19,6 +22,7 @@ use rz_common::{FrameSink, NewKeyPolicy, Socket, TrustError, TrustStore};
 use stream::{Stream, TlsStream};
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const SEC_NONE: u8 = 1;
@@ -35,6 +39,102 @@ const ENC_RAW: i32 = 0;
 const ENC_COPYRECT: i32 = 1;
 const ENC_ZRLE: i32 = 16;
 const ENC_DESKTOP_SIZE: i32 = -223;
+// Apple (macOS Screen Sharing, RFB 003.889).
+const ENC_MVS: i32 = 1011;
+const ENC_DISPLAY_INFO2: i32 = 1105;
+const MSG_AUTO_UPDATE: u8 = 0x09;
+const MSG_SET_DISPLAY: u8 = 0x0d;
+/// The display id a Mac reports while it sends all displays side by side.
+const ALL_DISPLAYS: u32 = 0xFFFF_FFFF;
+
+/// Picture quality for Macs. Other servers always get ZRLE.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Quality {
+    /// Apple's adaptive-quality picture (MVS): lossy, a small fraction of the
+    /// data. What Screen Sharing calls Standard. For connections over the internet.
+    #[default]
+    Adaptive,
+    /// Every pixel exactly (ZRLE). Best on the local network.
+    Full,
+}
+
+fn encodings(apple: bool, quality: Quality) -> Vec<i32> {
+    let mut e = Vec::new();
+    if apple && quality == Quality::Adaptive {
+        e.push(ENC_MVS);
+    }
+    e.extend([ENC_ZRLE, ENC_COPYRECT, ENC_RAW, ENC_DESKTOP_SIZE]);
+    if apple {
+        e.push(ENC_DISPLAY_INFO2);
+    }
+    e
+}
+
+fn set_encodings_msg(encs: &[i32]) -> Vec<u8> {
+    let mut m = vec![2u8, 0];
+    m.extend_from_slice(&(encs.len() as u16).to_be_bytes());
+    for e in encs {
+        m.extend_from_slice(&e.to_be_bytes());
+    }
+    m
+}
+
+/// Apple's AutoFBUpdate: the server pushes changes without waiting for a request.
+/// It forgets this after a few seconds without a word from the client, so it is
+/// sent again after each update and when the server asks ("tickle").
+fn auto_update_msg(w: u16, h: u16) -> [u8; 16] {
+    let mut m = [0u8; 16];
+    m[0] = MSG_AUTO_UPDATE;
+    m[3] = 1;
+    m[12..14].copy_from_slice(&w.to_be_bytes());
+    m[14..16].copy_from_slice(&h.to_be_bytes());
+    m
+}
+
+/// Apple's SetDisplay: send one display (by id), or all of them side by side.
+fn set_display_msg(display: Option<u32>) -> [u8; 8] {
+    let mut m = [0u8; 8];
+    m[0] = MSG_SET_DISPLAY;
+    match display {
+        None => m[1] = 1,
+        Some(id) => m[4..8].copy_from_slice(&id.to_be_bytes()),
+    }
+    m
+}
+
+/// DisplayInfo2 (pseudo-encoding 1105 and server message 0x51), without its size
+/// prefix: the size being sent, the display being sent, and the displays.
+struct DisplayInfo {
+    width: u16,
+    height: u16,
+    shown: u32,
+    displays: Vec<rz_common::RemoteDisplay>,
+}
+
+fn parse_display_info(d: &[u8]) -> Option<DisplayInfo> {
+    if d.len() < 20 {
+        return None;
+    }
+    let u16_at = |i: usize| u16::from_be_bytes([d[i], d[i + 1]]);
+    let i16_at = |i: usize| i16::from_be_bytes([d[i], d[i + 1]]);
+    let u32_at = |i: usize| u32::from_be_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
+    let count = (u16_at(18) as usize).min((d.len() - 20) / 56);
+    let displays = (0..count)
+        .map(|i| {
+            let a = 20 + i * 56;
+            let (fb_top, fb_left, fb_bottom, fb_right) = (i16_at(a + 28), i16_at(a + 30), i16_at(a + 32), i16_at(a + 34));
+            rz_common::RemoteDisplay {
+                id: u32_at(a + 16),
+                main: u32_at(a + 36) & 1 != 0,
+                x: i16_at(a + 22) as i32,
+                y: i16_at(a + 20) as i32,
+                width: (fb_right - fb_left).max(0) as u32,
+                height: (fb_bottom - fb_top).max(0) as u32,
+            }
+        })
+        .collect();
+    Some(DisplayInfo { width: u16_at(6), height: u16_at(8), shown: u32_at(10), displays })
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum VncError {
@@ -77,6 +177,8 @@ pub struct ServerInfo {
     pub width: u16,
     pub height: u16,
     pub security_used: u8,
+    /// macOS Screen Sharing (RFB 003.889): Apple's extensions are used.
+    pub apple: bool,
 }
 
 pub(crate) fn read_u8(r: &mut impl Read) -> std::io::Result<u8> {
@@ -117,7 +219,7 @@ pub fn vnc_auth_response(challenge: &[u8; 16], password: &str) -> [u8; 16] {
 }
 
 /// The handshake: version, login, ClientInit/ServerInit, pixel format, encodings.
-fn handshake(socket: Socket, creds: &Credentials, pin: Option<&TlsPin>) -> Result<(Stream, ServerInfo)> {
+fn handshake(socket: Socket, creds: &Credentials, pin: Option<&TlsPin>, quality: Quality) -> Result<(Stream, ServerInfo)> {
     let mut stream = Stream::Plain(socket);
     let s = &mut stream;
     let v = read_vec(s, 12)?;
@@ -193,12 +295,17 @@ fn handshake(socket: Socket, creds: &Credentials, pin: Option<&TlsPin>) -> Resul
         }
     }
 
-    s.write_all(&[1])?; // ClientInit: shared
+    // ClientInit: shared. A Mac also gets "enhanced" (0x80), which turns on Apple's
+    // extras (the display list) and makes the server name start with flags.
+    s.write_all(&[if minor == 889 { 0x81 } else { 1 }])?;
     let width = read_u16(s)?;
     let height = read_u16(s)?;
     let _pf = read_vec(s, 16)?;
     let nlen = read_u32(s)? as usize;
-    let name = String::from_utf8_lossy(&read_vec(s, nlen)?).to_string();
+    let raw = read_vec(s, nlen)?;
+    // Extended form: [0, 0][u32 flags][16-byte capabilities]...[0]name
+    let name_bytes = if raw.len() >= 22 && raw[0] == 0 { &raw[raw.iter().rposition(|&b| b == 0).map_or(0, |i| i + 1)..] } else { &raw[..] };
+    let name = String::from_utf8_lossy(name_bytes).to_string();
 
     // SetPixelFormat: 32bpp, depth 24, little-endian, true colour, R<<16 G<<8 B → memory B,G,R,X.
     let mut m = vec![0u8, 0, 0, 0, 32, 24, 0, 1];
@@ -208,15 +315,36 @@ fn handshake(socket: Socket, creds: &Credentials, pin: Option<&TlsPin>) -> Resul
     m.extend_from_slice(&[16, 8, 0, 0, 0, 0]);
     s.write_all(&m)?;
 
-    let encs = [ENC_ZRLE, ENC_COPYRECT, ENC_RAW, ENC_DESKTOP_SIZE];
-    let mut m = vec![2u8, 0];
-    m.extend_from_slice(&(encs.len() as u16).to_be_bytes());
-    for e in encs {
-        m.extend_from_slice(&e.to_be_bytes());
+    let apple = minor == 889;
+    if apple {
+        // ViewerInfo: says which Apple features this viewer knows (as noVNC-ARD sends
+        // it; Screen Sharing's own). Without it a Mac doesn't send its display list.
+        let mut m = vec![0x21u8, 0];
+        m.extend_from_slice(&62u16.to_be_bytes());
+        m.extend_from_slice(&1u16.to_be_bytes()); // app class: viewer
+        m.extend_from_slice(&2u32.to_be_bytes()); // app id: Screen Sharing
+        for v in [6u32, 1, 0, 15, 0, 0] {
+            m.extend_from_slice(&v.to_be_bytes()); // app version, OS version
+        }
+        let mut bitmap = [0u8; 32];
+        bitmap[0] = 0xb0;
+        bitmap[2] = 0x0c;
+        bitmap[3] = 0x03;
+        bitmap[4] = 0x90;
+        bitmap[10] = 0x40;
+        m.extend_from_slice(&bitmap);
+        s.write_all(&m)?;
+        s.write_all(&[0x0a, 0, 0, 1])?; // SetMode: control
+        s.write_all(&set_display_msg(None))?;
     }
-    s.write_all(&m)?;
+    // RZ_VNC_ENCS=7,16,...: offer these encodings instead (for probing what a server supports).
+    let encs: Vec<i32> = match std::env::var("RZ_VNC_ENCS") {
+        Ok(v) => v.split(',').filter_map(|e| e.trim().parse().ok()).collect(),
+        Err(_) => encodings(apple, quality),
+    };
+    s.write_all(&set_encodings_msg(&encs))?;
 
-    Ok((stream, ServerInfo { version, security_types, name, width, height, security_used: sec }))
+    Ok((stream, ServerInfo { version, security_types, name, width, height, security_used: sec, apple }))
 }
 
 /// VeNCrypt: agree on a subtype, switch to TLS (certificate pinned), then log in
@@ -305,6 +433,13 @@ impl Framebuffer {
             self.px[o..o + w * 4].copy_from_slice(&src[r * w * 4..(r + 1) * w * 4]);
         }
     }
+    /// Hands a rectangle to the sink, read in place.
+    fn show(&self, sink: &dyn FrameSink, x: usize, y: usize, w: usize, h: usize) {
+        if w == 0 || h == 0 || x + w > self.w || y + h > self.h {
+            return;
+        }
+        sink.on_frame_in_place(x as u32, y as u32, w as u32, h as u32, &self.px[(y * self.w + x) * 4..], self.w * 4);
+    }
     fn copy(&mut self, sx: usize, sy: usize, dx: usize, dy: usize, w: usize, h: usize) {
         let tmp = self.rect(sx, sy, w, h);
         self.put(dx, dy, w, h, &tmp);
@@ -322,31 +457,64 @@ pub struct VncSession {
     writer: Mutex<Writer>,
     pub info: ServerInfo,
     closer: Socket,
+    /// The framebuffer size now (width << 16 | height), for update requests.
+    size: Arc<AtomicU32>,
 }
 
 impl VncSession {
     /// Logs in and starts the reader thread. `sink.on_resize` is called before the first frame.
     /// Without a `TlsPin`, servers that only offer encrypted logins (VeNCrypt) are refused.
     pub fn connect(socket: Socket, creds: &Credentials, sink: Arc<dyn FrameSink>) -> Result<VncSession> {
-        Self::connect_with(socket, creds, None, sink)
+        Self::connect_with(socket, creds, None, Quality::default(), sink)
     }
 
-    pub fn connect_with(socket: Socket, creds: &Credentials, pin: Option<&TlsPin>, sink: Arc<dyn FrameSink>) -> Result<VncSession> {
-        let (stream, info) = handshake(socket, creds, pin)?;
+    pub fn connect_with(socket: Socket, creds: &Credentials, pin: Option<&TlsPin>, quality: Quality, sink: Arc<dyn FrameSink>) -> Result<VncSession> {
+        let (stream, info) = handshake(socket, creds, pin, quality)?;
         let mut reader = stream.try_clone()?;
         let closer = stream.socket()?;
         let mut writer = Writer { s: stream, down_keys: HashMap::new() };
         sink.on_resize(info.width as u32, info.height as u32);
         request_update(&mut writer.s, false, info.width, info.height)?;
+        if info.apple {
+            writer.s.write_all(&auto_update_msg(info.width, info.height))?;
+        }
         let req = writer.s.try_clone()?;
-        let (w, h) = (info.width as usize, info.height as usize);
+        let size = Arc::new(AtomicU32::new((info.width as u32) << 16 | info.height as u32));
+        let (w, h, apple, shared) = (info.width as usize, info.height as usize, info.apple, size.clone());
         std::thread::Builder::new()
             .name("rz-vnc-reader".into())
             .spawn(move || {
-                let reason = read_loop(&mut reader, req, w, h, sink.as_ref()).err().map(|e| e.to_string());
+                let reason = read_loop(&mut reader, req, w, h, apple, &shared, sink.as_ref()).err().map(|e| e.to_string());
                 sink.on_closed(reason);
             })?;
-        Ok(VncSession { writer: Mutex::new(writer), info, closer })
+        Ok(VncSession { writer: Mutex::new(writer), info, closer, size })
+    }
+
+    fn size(&self) -> (u16, u16) {
+        let v = self.size.load(Ordering::Relaxed);
+        ((v >> 16) as u16, v as u16)
+    }
+
+    /// Switches the picture quality (Macs; others always get every pixel).
+    pub fn set_quality(&self, quality: Quality) -> Result<()> {
+        if !self.info.apple {
+            return Ok(());
+        }
+        let (w, h) = self.size();
+        let mut wr = self.writer.lock().unwrap();
+        wr.s.write_all(&set_encodings_msg(&encodings(true, quality)))?;
+        request_update(&mut wr.s, false, w, h)?;
+        Ok(())
+    }
+
+    /// Sends one of a Mac's displays (an id from `FrameSink::on_displays`), or all of
+    /// them side by side (None). The new size and picture follow.
+    pub fn set_display(&self, display: Option<u32>) -> Result<()> {
+        if !self.info.apple {
+            return Ok(());
+        }
+        self.writer.lock().unwrap().s.write_all(&set_display_msg(display))?;
+        Ok(())
     }
 
     /// Pointer position in remote pixels and the buttons held (see `rz_common::buttons`).
@@ -428,9 +596,49 @@ fn request_update(s: &mut Stream, incremental: bool, w: u16, h: u16) -> Result<(
     Ok(())
 }
 
-fn read_loop(s: &mut Stream, mut req: Stream, w: usize, h: usize, sink: &dyn FrameSink) -> Result<()> {
+/// Per-second numbers on stderr when RZ_VNC_STATS is set (for tuning).
+struct Stats {
+    on: bool,
+    since: std::time::Instant,
+    updates: u32,
+    rects: u32,
+    bytes: u64,
+    pixels: u64,
+    busy: std::time::Duration,
+    encs: HashMap<i32, u32>,
+}
+impl Stats {
+    fn new() -> Self {
+        Stats { on: std::env::var_os("RZ_VNC_STATS").is_some(), since: std::time::Instant::now(), updates: 0, rects: 0, bytes: 0, pixels: 0, busy: Default::default(), encs: HashMap::new() }
+    }
+    fn tick(&mut self) {
+        if !self.on || self.since.elapsed() < std::time::Duration::from_secs(1) {
+            return;
+        }
+        eprintln!(
+            "rz-vnc: {} updates/s, {} rects, {:.2} MB wire, {:.1} Mpx, decode {:?}, encodings {:?}",
+            self.updates, self.rects, self.bytes as f64 / 1e6, self.pixels as f64 / 1e6, self.busy, self.encs
+        );
+        *self = Stats { on: true, since: std::time::Instant::now(), updates: 0, rects: 0, bytes: 0, pixels: 0, busy: Default::default(), encs: HashMap::new() };
+    }
+}
+
+/// Reads and throws away `n` bytes.
+fn skip(s: &mut Stream, n: usize) -> Result<()> {
+    std::io::copy(&mut s.take(n as u64), &mut std::io::sink())?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_loop(s: &mut Stream, mut req: Stream, w: usize, h: usize, apple: bool, size: &AtomicU32, sink: &dyn FrameSink) -> Result<()> {
+    let mut stats = Stats::new();
     let mut fb = Framebuffer::new(w, h);
     let mut zrle = zrle::Decoder::new();
+    let mut mvs = mvs::Decoder::new();
+    let mut displays: (Vec<rz_common::RemoteDisplay>, Option<u32>) = (Vec::new(), None);
+    // A DisplayInfo2 changed the size or the display: ask for the whole picture. Macs
+    // also skip the first full request with pushed updates on, so ask once more.
+    let mut want_full = apple;
     let mut buf = Vec::new();
     loop {
         let t = match read_u8(s) {
@@ -448,13 +656,19 @@ fn read_loop(s: &mut Stream, mut req: Stream, w: usize, h: usize, sink: &dyn Fra
                     let rw = read_u16(s)? as usize;
                     let rh = read_u16(s)? as usize;
                     let enc = read_u32(s)? as i32;
-                    if enc != ENC_DESKTOP_SIZE && (x + rw > fb.w || y + rh > fb.h) {
+                    if stats.on {
+                        stats.rects += 1;
+                        stats.pixels += (rw * rh) as u64;
+                        *stats.encs.entry(enc).or_default() += 1;
+                    }
+                    if enc != ENC_DESKTOP_SIZE && enc != ENC_DISPLAY_INFO2 && (x + rw > fb.w || y + rh > fb.h) {
                         return Err(VncError::Protocol(format!("rectangle {rw}x{rh}+{x}+{y} outside the screen")));
                     }
                     match enc {
                         ENC_RAW => {
                             buf.resize(rw * rh * 4, 0);
                             s.read_exact(&mut buf)?;
+                            stats.bytes += buf.len() as u64;
                             fb.put(x, y, rw, rh, &buf);
                         }
                         ENC_COPYRECT => {
@@ -465,21 +679,61 @@ fn read_loop(s: &mut Stream, mut req: Stream, w: usize, h: usize, sink: &dyn Fra
                         ENC_ZRLE => {
                             let len = read_u32(s)? as usize;
                             let data = read_vec(s, len)?;
+                            stats.bytes += len as u64;
+                            let t0 = std::time::Instant::now();
                             zrle.decode(&data, rw, rh, &mut buf).map_err(VncError::Protocol)?;
                             fb.put(x, y, rw, rh, &buf);
+                            stats.busy += t0.elapsed();
                         }
                         ENC_DESKTOP_SIZE => {
-                            fb = Framebuffer::new(rw, rh);
-                            sink.on_resize(rw as u32, rh as u32);
+                            // Macs also send this when nothing changed: keep the picture then.
+                            if (rw, rh) != (fb.w, fb.h) {
+                                fb = Framebuffer::new(rw, rh);
+                                size.store((rw as u32) << 16 | rh as u32, Ordering::Relaxed);
+                                sink.on_resize(rw as u32, rh as u32);
+                                want_full = true;
+                            }
+                            continue;
+                        }
+                        ENC_MVS => {
+                            let len = read_u32(s)? as usize;
+                            let data = read_vec(s, len)?;
+                            stats.bytes += len as u64;
+                            let t0 = std::time::Instant::now();
+                            let (fw, fh) = (fb.w, fb.h);
+                            let dirty = match mvs.decode(&data, x, y, rw, rh, &mut fb.px, fw, fh) {
+                                Ok(d) => d,
+                                Err(e) => {
+                                    // One bad rectangle: keep going (each one is self-contained).
+                                    eprintln!("rz-vnc: MVS {rw}x{rh}+{x}+{y}: {e}");
+                                    Some((x, y, rw, rh))
+                                }
+                            };
+                            stats.busy += t0.elapsed();
+                            if stats.on && std::env::var_os("RZ_VNC_TRACE").is_some() {
+                                eprintln!("rz-vnc: MVS kind {:?} {rw}x{rh}+{x}+{y} {len} bytes -> {dirty:?}", data.first());
+                            }
+                            if let Some((dx, dy, dw, dh)) = dirty {
+                                fb.show(sink, dx, dy, dw, dh);
+                            }
+                            continue;
+                        }
+                        ENC_DISPLAY_INFO2 => {
+                            let n = read_u16(s)? as usize;
+                            let data = read_vec(s, n)?;
+                            want_full |= apply_display_info(parse_display_info(&data), rw, rh, &mut fb, size, &mut displays, sink);
                             continue;
                         }
                         other => return Err(VncError::Protocol(format!("unexpected encoding {other}"))),
                     }
-                    if rw > 0 && rh > 0 {
-                        sink.on_frame(x as u32, y as u32, rw as u32, rh as u32, fb.rect(x, y, rw, rh));
-                    }
+                    fb.show(sink, x, y, rw, rh);
                 }
-                request_update(&mut req, true, fb.w as u16, fb.h as u16)?;
+                request_update(&mut req, !std::mem::take(&mut want_full), fb.w as u16, fb.h as u16)?;
+                if apple {
+                    req.write_all(&auto_update_msg(fb.w as u16, fb.h as u16))?;
+                }
+                stats.updates += 1;
+                stats.tick();
             }
             1 => {
                 read_u8(s)?;
@@ -494,7 +748,73 @@ fn read_loop(s: &mut Stream, mut req: Stream, w: usize, h: usize, sink: &dyn Fra
                 let text: String = read_vec(s, len)?.into_iter().map(|b| b as char).collect();
                 sink.on_clipboard(text);
             }
+            // Apple's messages (macOS Screen Sharing).
+            0x04 | 0x07 if apple => {} // acknowledgement, no-op
+            0x14 if apple => {
+                // StateChange: [pad][u16 size][u16 flags][u16 status]...
+                read_u8(s)?;
+                let n = read_u16(s)? as usize;
+                let body = read_vec(s, n)?;
+                let status = if n >= 4 { u16::from_be_bytes([body[2], body[3]]) } else { 0 };
+                if status == 4 {
+                    // "Tickle": the server stopped pushing updates and wants to hear from us.
+                    req.write_all(&auto_update_msg(fb.w as u16, fb.h as u16))?;
+                }
+            }
+            0x1f if apple => {
+                // Apple's clipboard: [format][2 pad][u32 session][u32 size][u32 compressed size][zlib]
+                let head = read_vec(s, 15)?;
+                skip(s, u32::from_be_bytes([head[11], head[12], head[13], head[14]]) as usize)?;
+            }
+            0x20 if apple => {
+                // Drag and drop: [u32 session][u32 extra size][extra]
+                let head = read_vec(s, 8)?;
+                skip(s, u32::from_be_bytes([head[4], head[5], head[6], head[7]]) as usize)?;
+            }
+            0x51 if apple => {
+                let n = read_u16(s)? as usize;
+                let data = read_vec(s, n)?;
+                if apply_display_info(parse_display_info(&data), 0, 0, &mut fb, size, &mut displays, sink) {
+                    request_update(&mut req, false, fb.w as u16, fb.h as u16)?;
+                    req.write_all(&auto_update_msg(fb.w as u16, fb.h as u16))?;
+                }
+            }
             other => return Err(VncError::Protocol(format!("unknown server message {other}"))),
         }
     }
+}
+
+/// Takes in a DisplayInfo2: a new size (the rectangle's, else the payload's) and the
+/// display list. True if the whole picture should be asked for again.
+fn apply_display_info(
+    info: Option<DisplayInfo>,
+    rw: usize,
+    rh: usize,
+    fb: &mut Framebuffer,
+    size: &AtomicU32,
+    displays: &mut (Vec<rz_common::RemoteDisplay>, Option<u32>),
+    sink: &dyn FrameSink,
+) -> bool {
+    let (mut w, mut h) = (rw, rh);
+    if (w == 0 || h == 0) && let Some(i) = &info {
+        (w, h) = (i.width as usize, i.height as usize);
+    }
+    let mut again = false;
+    if w > 0 && h > 0 && (w != fb.w || h != fb.h) {
+        *fb = Framebuffer::new(w, h);
+        size.store((w as u32) << 16 | h as u32, Ordering::Relaxed);
+        sink.on_resize(w as u32, h as u32);
+        again = true;
+    }
+    let Some(info) = info else { return again };
+    let shown = (info.shown != ALL_DISPLAYS).then_some(info.shown);
+    if shown != displays.1 {
+        again = true;
+    }
+    let list = if info.displays.is_empty() { displays.0.clone() } else { info.displays };
+    if list != displays.0 || shown != displays.1 {
+        *displays = (list, shown);
+        sink.on_displays(displays.0.clone(), shown);
+    }
+    again
 }

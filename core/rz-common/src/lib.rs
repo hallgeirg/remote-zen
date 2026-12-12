@@ -216,6 +216,23 @@ pub trait FrameSink: Send + Sync {
     /// Text the remote side put on its clipboard.
     fn on_clipboard(&self, text: String);
     fn on_closed(&self, reason: Option<String>);
+    /// The remote machine's displays (Macs with several), and the one being sent
+    /// (None: all of them side by side). Called when the list or the choice changes.
+    fn on_displays(&self, displays: Vec<RemoteDisplay>, shown: Option<u32>) {
+        let _ = (displays, shown);
+    }
+}
+
+/// One of the remote machine's displays.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RemoteDisplay {
+    pub id: u32,
+    pub main: bool,
+    /// Where it sits on the remote desktop (points), for ordering.
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// Mouse buttons, RFB bit order: left, middle, right, wheel up, wheel down,

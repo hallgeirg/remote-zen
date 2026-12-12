@@ -44,6 +44,75 @@ final class SessionModel: ObservableObject {
         let error: String?
     }
 
+    // MARK: picture quality and displays (Macs)
+
+    /// The desktop is macOS Screen Sharing: quality and display choice apply.
+    @Published var isMac = false
+    /// The remote Mac's displays (empty unless it has several) and the one shown (nil: all).
+    @Published var displays: [RemoteDisplay] = []
+    @Published var shownDisplay: UInt32?
+
+    /// Remembered per host. Standard (Apple's adaptive picture) unless chosen otherwise.
+    var quality: PictureQuality {
+        get { UserDefaults.standard.string(forKey: "quality." + host.id) == "full" ? .full : .adaptive }
+        set {
+            objectWillChange.send()
+            UserDefaults.standard.set(newValue == .full ? "full" : "adaptive", forKey: "quality." + host.id)
+            if case .desktop(let c) = phase { c.session?.setQuality(quality: newValue) }
+        }
+    }
+
+    /// Displays left to right, as offered in the menu.
+    var orderedDisplays: [RemoteDisplay] {
+        displays.sorted { ($0.x, $0.y) < ($1.x, $1.y) }
+    }
+
+    func displayTitle(_ d: RemoteDisplay) -> String {
+        let n = (orderedDisplays.firstIndex { $0.id == d.id } ?? 0) + 1
+        return "Display \(n)" + (d.main ? " (Main)" : "") + " · \(d.width) × \(d.height)"
+    }
+
+    /// Shows one display (nil: all side by side) and remembers the choice for this host.
+    func showDisplay(_ id: UInt32?) {
+        guard case .desktop(let c) = phase else { return }
+        c.session?.setDisplay(id: id)
+        let key = "display." + host.id
+        if let id, let i = orderedDisplays.firstIndex(where: { $0.id == id }) {
+            // Ids change when the display setup does; the place in the row doesn't.
+            UserDefaults.standard.set(orderedDisplays[i].main ? "main" : "index:\(i)", forKey: key)
+        } else {
+            UserDefaults.standard.set("all", forKey: key)
+        }
+    }
+
+    /// The previous / next display, "All Displays" included.
+    func switchDisplay(_ step: Int) {
+        let choices: [UInt32?] = [nil] + orderedDisplays.map(\.id)
+        guard choices.count > 2 else { return }
+        let i = choices.firstIndex(of: shownDisplay) ?? 0
+        showDisplay(choices[(i + step + choices.count) % choices.count])
+    }
+
+    private var displayRestored = false
+
+    private func displaysChanged(_ list: [RemoteDisplay], _ shown: UInt32?) {
+        displays = list.count > 1 ? list : []
+        shownDisplay = shown
+        // The first time a Mac with several displays shows up: the display chosen last time.
+        guard !displayRestored, displays.count > 1 else { return }
+        displayRestored = true
+        let saved = UserDefaults.standard.string(forKey: "display." + host.id)
+        let want: UInt32?
+        switch saved {
+        case nil, "all": want = nil
+        case "main": want = orderedDisplays.first(where: \.main)?.id
+        case let s?:
+            let i = Int(s.dropFirst("index:".count)) ?? -1
+            want = orderedDisplays.indices.contains(i) ? orderedDisplays[i].id : nil
+        }
+        if want != shown, saved != nil { showDisplay(want) }
+    }
+
     // MARK: special keys
 
     enum RemoteOS { case mac, linux }
@@ -218,10 +287,14 @@ final class SessionModel: ObservableObject {
                     // The SSH login (if saved) lets the core unlock a locked Linux
                     // desktop before RDP; GNOME won't share a locked screen.
                     let sshPassword = host.sshEnabled ? Keychain.get(host.id + ".ssh") : nil
+                    let quality = self.quality
+                    c.onDisplays = { [weak self] list, shown in self?.displaysChanged(list, shown) }
+                    c.onSwitchDisplay = { [weak self] step in self?.switchDisplay(step) }
                     let s = try await Task.detached {
-                        try core.openDesktop(host: host, password: password, sshPassword: sshPassword, width: 1920, height: 1080, view: c)
+                        try core.openDesktop(host: host, password: password, sshPassword: sshPassword, width: 1920, height: 1080, quality: quality, view: c)
                     }.value
                     c.session = s
+                    isMac = s.isMac()
                     c.commandIsControl = remoteOS == .linux
                     if remoteOS == .mac && host.desktop == .vnc {
                         desktopPassword = password
@@ -428,6 +501,29 @@ private struct SessionBody: View {
                         ToolbarItem {
                             Button { showSideKeys.toggle() } label: { Label(showSideKeys ? "Hide Special Keys" : "Show Special Keys", systemImage: "sidebar.left") }
                                 .help(showSideKeys ? "Hide the special keys bar" : "Show the special keys bar")
+                        }
+                    }
+                    if case .desktop = session.phase, session.isMac {
+                        ToolbarItem {
+                            Menu {
+                                Picker("Picture", selection: Binding(get: { session.quality }, set: { session.quality = $0 })) {
+                                    Text("Standard (fast, adapts to the connection)").tag(PictureQuality.adaptive)
+                                    Text("Full Quality (every pixel, much more data)").tag(PictureQuality.full)
+                                }
+                                .pickerStyle(.inline)
+                                if !session.displays.isEmpty {
+                                    Picker("Display", selection: Binding(get: { session.shownDisplay }, set: { session.showDisplay($0) })) {
+                                        Text("All Displays").tag(UInt32?.none)
+                                        ForEach(session.orderedDisplays, id: \.id) { d in
+                                            Text(session.displayTitle(d)).tag(Optional(d.id))
+                                        }
+                                    }
+                                    .pickerStyle(.inline)
+                                }
+                            } label: {
+                                Label("Picture and Display", systemImage: session.displays.isEmpty ? "photo" : "display.2")
+                            }
+                            .help(session.displays.isEmpty ? "Picture quality" : "Picture quality, and which display to show (Command-Option-Left/Right Arrow switches)")
                         }
                     }
                     if session.canUpload {
@@ -733,6 +829,10 @@ private struct SideKeys: View {
                 Divider().frame(width: 28)
                 key("Previous Space", "arrow.left") { controller.chord([Hid.ctrl, Hid.left]) }
                 key("Next Space", "arrow.right") { controller.chord([Hid.ctrl, Hid.right]) }
+                if !session.displays.isEmpty {
+                    Divider().frame(width: 28)
+                    key("Next Display (Command-Option-Right Arrow)", "display.2") { session.switchDisplay(1) }
+                }
             case .linux:
                 key("Activities", "square.on.square") { controller.chord([Hid.superKey]) }
                 // GNOME's "shift overview up" (Super+Alt+Up), twice: desktop, overview, app

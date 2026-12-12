@@ -127,6 +127,39 @@ pub trait DesktopOutput: Send + Sync {
     fn frame_in_place(&self, x: u32, y: u32, w: u32, h: u32, address: u64, stride: u32);
     fn clipboard(&self, text: String);
     fn closed(&self, reason: Option<String>);
+    /// A Mac's displays, and the one being sent (None: all side by side). Called
+    /// when the list or the choice changes; never for a Mac with one display.
+    fn displays(&self, displays: Vec<RemoteDisplay>, shown: Option<u32>);
+}
+
+/// One of a remote Mac's displays.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct RemoteDisplay {
+    pub id: u32,
+    pub main: bool,
+    /// Its place on the remote desktop, for ordering left to right.
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Picture quality for a Mac's desktop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PictureQuality {
+    /// Apple's adaptive picture: a small fraction of the data, many more pictures a second.
+    Adaptive,
+    /// Every pixel exactly. Much more data.
+    Full,
+}
+
+impl From<PictureQuality> for rz_vnc::Quality {
+    fn from(q: PictureQuality) -> Self {
+        match q {
+            PictureQuality::Adaptive => rz_vnc::Quality::Adaptive,
+            PictureQuality::Full => rz_vnc::Quality::Full,
+        }
+    }
 }
 
 /// How far an upload has got. Called from a background thread.
@@ -161,6 +194,10 @@ impl rz_common::FrameSink for DeskAdapter {
     }
     fn on_closed(&self, r: Option<String>) {
         self.0.closed(r)
+    }
+    fn on_displays(&self, d: Vec<rz_common::RemoteDisplay>, shown: Option<u32>) {
+        let list = d.into_iter().map(|d| RemoteDisplay { id: d.id, main: d.main, x: d.x, y: d.y, width: d.width, height: d.height }).collect();
+        self.0.displays(list, shown)
     }
 }
 
@@ -409,6 +446,7 @@ impl Core {
         ssh_password: Option<String>,
         width: u32,
         height: u32,
+        quality: PictureQuality,
         view: Arc<dyn DesktopOutput>,
     ) -> Result<Arc<Desktop>, CoreError> {
         if host.desktop == DesktopKind::Rdp && host.ssh_enabled {
@@ -427,7 +465,7 @@ impl Core {
                 let creds = rz_vnc::Credentials { username: host.desktop_user.clone(), password };
                 // Encrypted logins (VeNCrypt, e.g. wayvnc on a Raspberry Pi) pin the server's certificate.
                 let pin = rz_vnc::TlsPin { host: host.address.clone(), port: host.desktop_port, policy, store: self.trust.clone() };
-                match rz_vnc::VncSession::connect_with(socket, &creds, Some(&pin), sink) {
+                match rz_vnc::VncSession::connect_with(socket, &creds, Some(&pin), quality.into(), sink) {
                     Ok(s) => Ok(Arc::new(Desktop { inner: DesktopInner::Vnc(s) })),
                     Err(rz_vnc::VncError::AuthFailed(m)) => Err(CoreError::AuthFailed { message: m }),
                     Err(rz_vnc::VncError::Trust(t)) => Err(t.into()),
@@ -645,6 +683,22 @@ impl Desktop {
     pub fn resize(&self, width: u32, height: u32) {
         if let DesktopInner::Rdp(s) = &self.inner {
             s.resize(width, height)
+        }
+    }
+    /// macOS Screen Sharing: picture quality and display choice apply.
+    pub fn is_mac(&self) -> bool {
+        matches!(&self.inner, DesktopInner::Vnc(s) if s.info.apple)
+    }
+    /// Picture quality on a Mac (others: nothing changes).
+    pub fn set_quality(&self, quality: PictureQuality) {
+        if let DesktopInner::Vnc(s) = &self.inner {
+            let _ = s.set_quality(quality.into());
+        }
+    }
+    /// Shows one of a Mac's displays (an id from `DesktopOutput::displays`), or all (None).
+    pub fn set_display(&self, id: Option<u32>) {
+        if let DesktopInner::Vnc(s) = &self.inner {
+            let _ = s.set_display(id);
         }
     }
     pub fn close(&self) {

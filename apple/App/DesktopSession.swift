@@ -11,6 +11,10 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
     var onDropFiles: ((_ urls: [URL], _ temporary: Bool) -> Void)?
     /// A drag with files is over the picture (true) or has left it (false).
     var onDropTargeted: ((Bool) -> Void)?
+    /// A Mac's displays and the one shown (nil: all), on the main thread.
+    var onDisplays: (([RemoteDisplay], UInt32?) -> Void)?
+    /// Cmd+Option+← / → over the picture: show the previous / next display.
+    var onSwitchDisplay: ((Int) -> Void)?
     weak var view: MTKView?
 
     private let device = MTLCreateSystemDefaultDevice()!
@@ -79,6 +83,10 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
             self?.stopClipboardSync()
             self?.onClosed?(reason)
         }
+    }
+
+    func displays(displays: [RemoteDisplay], shown: UInt32?) {
+        DispatchQueue.main.async { [weak self] in self?.onDisplays?(displays, shown) }
     }
 
     // MARK: clipboard, this device → remote (main thread)
@@ -416,6 +424,11 @@ final class DesktopMTKView: MTKView {
     override func performKeyEquivalent(with e: NSEvent) -> Bool {
         guard window?.firstResponder === self, e.type == .keyDown, e.modifierFlags.contains(.command) else { return false }
         if ["q", "w", "`"].contains(e.charactersIgnoringModifiers ?? "") { return false } // keep quit/close/window cycling local
+        // Cmd+Option+← / →: switch between a Mac's displays.
+        if e.modifierFlags.contains(.option), e.keyCode == 123 || e.keyCode == 124, let f = controller?.onSwitchDisplay {
+            f(e.keyCode == 123 ? -1 : 1)
+            return true
+        }
         keyDown(with: e)
         // AppKit sends no keyUp for Command shortcuts: let go here, or the remote side
         // would think the key is still held (and repeat it).
@@ -519,6 +532,13 @@ final class DesktopMTKView: MTKView, UIKeyInput {
         var handled = false
         for p in presses {
             guard let k = p.key else { continue }
+            // Cmd+Option+← / →: switch between a Mac's displays.
+            if k.modifierFlags.contains([.command, .alternate]), k.keyCode == .keyboardLeftArrow || k.keyCode == .keyboardRightArrow,
+               let f = controller?.onSwitchDisplay {
+                f(k.keyCode == .keyboardLeftArrow ? -1 : 1)
+                handled = true
+                continue
+            }
             let typed = k.modifierFlags.intersection([.command, .control]).isEmpty ? k.characters : nil
             controller?.key(UInt16(k.keyCode.rawValue), text: typed, down: true)
             handled = true

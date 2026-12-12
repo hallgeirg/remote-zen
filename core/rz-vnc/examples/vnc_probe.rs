@@ -46,6 +46,9 @@ impl FrameSink for Sink {
     fn on_closed(&self, r: Option<String>) {
         self.0.lock().unwrap().closed = Some(r);
     }
+    fn on_displays(&self, d: Vec<rz_common::RemoteDisplay>, shown: Option<u32>) {
+        println!("displays: {d:?}, showing {shown:?}");
+    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -70,7 +73,9 @@ fn main() -> anyhow::Result<()> {
     let store = Arc::new(rz_common::TrustStore::open(std::env::var("RZ_PINS").unwrap_or_else(|_| "rz-pins.txt".into()).into()));
     let (host, port) = addr.rsplit_once(':').map(|(h, p)| (h.to_string(), p.parse().unwrap_or(5900))).unwrap_or((addr.clone(), 5900));
     let pin = rz_vnc::TlsPin { host, port, policy: rz_common::NewKeyPolicy::PinSilently, store };
-    let s = VncSession::connect_with(sock, &Credentials { username, password }, Some(&pin), sink.clone())?;
+    // --full: every pixel (ZRLE) instead of Apple's adaptive picture on a Mac.
+    let quality = if args.iter().any(|a| a == "--full") { rz_vnc::Quality::Full } else { rz_vnc::Quality::Adaptive };
+    let s = VncSession::connect_with(sock, &Credentials { username, password }, Some(&pin), quality, sink.clone())?;
     println!(
         "{}: \"{}\" {}x{}, login type {} (offered {:?}), connected in {:?}",
         s.info.version, s.info.name, s.info.width, s.info.height, s.info.security_used, s.info.security_types, t0.elapsed()
