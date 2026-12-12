@@ -122,6 +122,9 @@ struct ContentView: View {
                 }
                 detail
             }
+            // Tabs at the top, always: a session view that wants more room than the
+            // window has (a desktop picture) mustn't push the stack off-centre.
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
         #if DEBUG
         // RZ_AUTOTEST=<host id>: open its Desktop, then go back to the host and open a Terminal (crash repro).
@@ -255,6 +258,8 @@ extension ContentView {
             ForEach(model.sessions.filter { !model.detached.contains($0.id) }) { s in
                 SessionScreen(session: s.model, active: selection == s.id,
                               onDetach: multipleWindows ? { detach(s) } : nil) { close(s) }
+                    .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+                    .clipped()
                     .opacity(selection == s.id ? 1 : 0)
                     .allowsHitTesting(selection == s.id)
             }
@@ -280,6 +285,8 @@ extension ContentView {
                                        description: Text("Each host has two ways in: Terminal and Desktop."))
             }
         }
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+        .clipped()
     }
 
     fileprivate func detach(_ s: OpenSession) {
