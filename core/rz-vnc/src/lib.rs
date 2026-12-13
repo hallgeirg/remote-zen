@@ -42,6 +42,9 @@ const ENC_DESKTOP_SIZE: i32 = -223;
 // Apple (macOS Screen Sharing, RFB 003.889).
 const ENC_MVS: i32 = 1011;
 const ENC_DISPLAY_INFO2: i32 = 1105;
+/// Apple's older display list. Never used, but a Mac sends DisplayInfo2 only to a
+/// viewer that also offers this one (measured on macOS 15).
+const ENC_DISPLAY_INFO: i32 = 1101;
 const MSG_SET_DISPLAY: u8 = 0x0d;
 /// The display id a Mac reports while it sends all displays side by side.
 const ALL_DISPLAYS: u32 = 0xFFFF_FFFF;
@@ -64,7 +67,7 @@ fn encodings(apple: bool, quality: Quality) -> Vec<i32> {
     }
     e.extend([ENC_ZRLE, ENC_COPYRECT, ENC_RAW, ENC_DESKTOP_SIZE]);
     if apple {
-        e.push(ENC_DISPLAY_INFO2);
+        e.extend([ENC_DISPLAY_INFO, ENC_DISPLAY_INFO2]);
     }
     e
 }
@@ -645,7 +648,7 @@ fn read_loop(s: &mut Stream, mut req: Stream, w: usize, h: usize, apple: bool, s
                         stats.pixels += (rw * rh) as u64;
                         *stats.encs.entry(enc).or_default() += 1;
                     }
-                    if enc != ENC_DESKTOP_SIZE && enc != ENC_DISPLAY_INFO2 && (x + rw > fb.w || y + rh > fb.h) {
+                    if !matches!(enc, ENC_DESKTOP_SIZE | ENC_DISPLAY_INFO | ENC_DISPLAY_INFO2) && (x + rw > fb.w || y + rh > fb.h) {
                         return Err(VncError::Protocol(format!("rectangle {rw}x{rh}+{x}+{y} outside the screen")));
                     }
                     match enc {
@@ -700,6 +703,12 @@ fn read_loop(s: &mut Stream, mut req: Stream, w: usize, h: usize, apple: bool, s
                             if let Some((dx, dy, dw, dh)) = dirty {
                                 fb.show(sink, dx, dy, dw, dh);
                             }
+                            continue;
+                        }
+                        ENC_DISPLAY_INFO => {
+                            // [u16 w][u16 h][u16 count][u16 flags], 28 bytes a display.
+                            let head = read_vec(s, 8)?;
+                            skip(s, u16::from_be_bytes([head[4], head[5]]) as usize * 28)?;
                             continue;
                         }
                         ENC_DISPLAY_INFO2 => {
