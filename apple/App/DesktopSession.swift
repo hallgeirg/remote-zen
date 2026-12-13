@@ -576,6 +576,65 @@ final class DisplayWindows: NSObject, NSWindowDelegate {
 // MARK: - iOS / iPadOS input
 
 #else
+/// Two-finger scrolling as on a trackpad. VNC and RDP only have wheel clicks, and a
+/// Mac moves its content just a little for each one, so: many clicks per point of
+/// finger travel, more per point the faster the fingers go, and after a flick the
+/// content keeps gliding and slows down as an iOS scroll view does.
+@MainActor final class WheelScroller {
+    /// Finger travel (points) per wheel click, at slow speeds.
+    static let step: CGFloat = 3
+    private let send: (UInt8) -> Void
+    private var acc = CGPoint.zero
+    private var glide = CGPoint.zero
+    private var link: CADisplayLink?
+    private var last: CFTimeInterval = 0
+
+    init(send: @escaping (UInt8) -> Void) { self.send = send }
+
+    func begin() { stop(); acc = .zero }
+
+    func move(by d: CGPoint, velocity v: CGPoint) { feed(d, speed: hypot(v.x, v.y)) }
+
+    func end(velocity v: CGPoint) {
+        guard hypot(v.x, v.y) > 250 else { return }
+        glide = v
+        last = CACurrentMediaTime()
+        let l = CADisplayLink(target: self, selector: #selector(tick(_:)))
+        l.add(to: .main, forMode: .common)
+        link = l
+    }
+
+    func stop() { link?.invalidate(); link = nil; glide = .zero }
+
+    @objc private func tick(_ l: CADisplayLink) {
+        let now = CACurrentMediaTime(), dt = min(now - last, 0.05)
+        last = now
+        // UIScrollView's normal deceleration: 0.998 a millisecond.
+        let k = pow(0.998, dt * 1000)
+        glide.x *= k; glide.y *= k
+        let speed = hypot(glide.x, glide.y)
+        if speed < 60 { stop(); return }
+        feed(CGPoint(x: glide.x * dt, y: glide.y * dt), speed: speed)
+    }
+
+    private func feed(_ d: CGPoint, speed: CGFloat) {
+        let gain = 1 + min(speed / 800, 3)
+        acc.x += d.x * gain; acc.y += d.y * gain
+        // Mostly one direction at a time, as a trackpad's scrolling locks to an axis.
+        if abs(acc.y) > abs(acc.x) * 2 { acc.x = 0 } else if abs(acc.x) > abs(acc.y) * 2 { acc.y = 0 }
+        var sent = 0
+        while abs(acc.y) >= Self.step, sent < 60 {
+            send(acc.y > 0 ? Buttons.wheelUp : Buttons.wheelDown)
+            acc.y -= acc.y > 0 ? Self.step : -Self.step; sent += 1
+        }
+        while abs(acc.x) >= Self.step, sent < 60 {
+            send(acc.x > 0 ? Buttons.wheelLeft : Buttons.wheelRight)
+            acc.x -= acc.x > 0 ? Self.step : -Self.step; sent += 1
+        }
+        if sent == 60 { acc = .zero }
+    }
+}
+
 final class DesktopMTKView: MTKView, UIKeyInput {
     private let drop = FileDrop()
     weak var controller: DesktopController?
@@ -611,6 +670,7 @@ final class DesktopMTKView: MTKView, UIKeyInput {
 
     // One finger (or a trackpad/mouse click): left button at that spot.
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        scroller.stop()
         guard event?.allTouches?.count == 1, let t = touches.first, let c = controller else { return }
         if trackpad && t.type != .indirectPointer { return }
         lastTouch = t.location(in: self)
@@ -642,33 +702,31 @@ final class DesktopMTKView: MTKView, UIKeyInput {
         c.buttons = Buttons.right; c.pointer(at: p, in: bounds.size)
         c.buttons = 0; c.pointer(at: p, in: bounds.size)
     }
-    private var scrollAcc = CGPoint.zero
+    private lazy var scroller = WheelScroller { [weak self] bit in self?.wheel(bit) }
+    /// Where a scroll goes when there's no pointer of ours (direct touch): the fingers.
+    private var scrollSpot = CGPoint.zero
     @objc private func scroll(_ g: UIPanGestureRecognizer) {
-        let d = g.translation(in: self); g.setTranslation(.zero, in: self)
-        scrollAcc.x += d.x; scrollAcc.y += d.y
-        let p = g.location(in: self)
-        if trackpad, let c = controller, let at = currentCursor() {
-            // Two fingers scroll where the pointer is, in the direction they move (as on a Mac trackpad).
-            while abs(scrollAcc.y) >= 12 {
-                c.pointer(remote: at, bit: scrollAcc.y > 0 ? Buttons.wheelUp : Buttons.wheelDown)
-                c.pointer(remote: at)
-                scrollAcc.y -= scrollAcc.y > 0 ? 12 : -12
-            }
-            while abs(scrollAcc.x) >= 12 {
-                c.pointer(remote: at, bit: scrollAcc.x > 0 ? Buttons.wheelLeft : Buttons.wheelRight)
-                c.pointer(remote: at)
-                scrollAcc.x -= scrollAcc.x > 0 ? 12 : -12
-            }
-            if g.state == .ended || g.state == .cancelled { scrollAcc = .zero }
-            return
+        switch g.state {
+        case .began:
+            scrollSpot = g.location(in: self)
+            scroller.begin()
+        case .changed:
+            let d = g.translation(in: self); g.setTranslation(.zero, in: self)
+            scroller.move(by: d, velocity: g.velocity(in: self))
+        case .ended:
+            scroller.end(velocity: g.velocity(in: self))
+        default:
+            scroller.stop()
         }
-        while abs(scrollAcc.y) >= 20 {
-            controller?.scroll(at: p, in: bounds.size, bit: scrollAcc.y > 0 ? Buttons.wheelUp : Buttons.wheelDown, times: 1)
-            scrollAcc.y -= scrollAcc.y > 0 ? 20 : -20
-        }
-        while abs(scrollAcc.x) >= 20 {
-            controller?.scroll(at: p, in: bounds.size, bit: scrollAcc.x > 0 ? Buttons.wheelLeft : Buttons.wheelRight, times: 1)
-            scrollAcc.x -= scrollAcc.x > 0 ? 20 : -20
+    }
+    /// One wheel click, where the pointer is (trackpad mode) or under the fingers.
+    private func wheel(_ bit: UInt8) {
+        guard let c = controller else { return }
+        if trackpad, let at = currentCursor() {
+            c.pointer(remote: at, bit: bit)
+            c.pointer(remote: at)
+        } else {
+            c.scroll(at: scrollSpot, in: bounds.size, bit: bit, times: 1)
         }
     }
     @objc private func hover(_ g: UIHoverGestureRecognizer) {
