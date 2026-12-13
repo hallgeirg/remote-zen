@@ -766,13 +766,13 @@ private struct SessionBody: View {
             .padding(28)
             .frame(maxWidth: 560)
         case .failed(let m):
-            ContentUnavailableView {
+            EmptyState {
                 Label("Couldn't connect", systemImage: "bolt.horizontal.circle")
             } description: { Text(m) } actions: {
                 Button("Try Again") { session.start() }
             }
         case .ended(let reason):
-            ContentUnavailableView {
+            EmptyState {
                 Label("Disconnected", systemImage: "powerplug")
             } description: { Text(reason ?? "The session ended.") } actions: {
                 Button("Reconnect") { session.start() }

@@ -12,7 +12,8 @@ struct RemoteZenApp: App {
         }
         .commands { SessionCommands(model: model) }
         // Certificates pinned during sessions are kept too (see DataBackup).
-        .onChange(of: phase) { _, p in if p != .active { model.backUp() } }
+        // The older form of onChange: macOS 13 has no other for scenes.
+        .onChange(of: phase) { p in if p != .active { model.backUp() } }
         #if os(macOS)
         .defaultSize(width: 1100, height: 720)
         #endif
@@ -142,7 +143,10 @@ struct ContentView: View {
         #if DEBUG
         // RZ_AUTOTEST=<host id>: open its Desktop, then go back to the host and open a Terminal (crash repro).
         .task {
-            guard let id = ProcessInfo.processInfo.environment["RZ_AUTOTEST"], let h = model.hosts.first(where: { $0.id == id }) else { return }
+            // RZ_AUTOTEST=testscreen: the built-in test screen (no saved hosts needed).
+            guard let id = ProcessInfo.processInfo.environment["RZ_AUTOTEST"] else { return }
+            if id == "testscreen" { model.addTestScreen() }
+            guard let h = model.hosts.first(where: { id == "testscreen" ? $0.address == "127.0.0.1" : $0.id == id }) else { return }
             func log(_ m: String) { print("AUTOTEST", m); fflush(stdout) }
             try? await Task.sleep(for: .seconds(1))
             selection = h.id
@@ -212,6 +216,14 @@ struct ContentView: View {
                 exit(0)
             }
             #endif
+            // RZ_AUTOTEST_KIND=desktop: only open the Desktop and leave it up for 40 s (to look at).
+            if ProcessInfo.processInfo.environment["RZ_AUTOTEST_KIND"] == "desktop" {
+                let s = model.openSession(h, .desktop)
+                selection = s.id; log("desktop opened")
+                try? await Task.sleep(for: .seconds(40))
+                log("done: desktop=\(s.model.phase)")
+                exit(0)
+            }
             // RZ_AUTOTEST_KIND=terminal: only open a Terminal and watch it for a while.
             if ProcessInfo.processInfo.environment["RZ_AUTOTEST_KIND"] == "terminal" {
                 let s = model.openSession(h, .terminal)
@@ -240,7 +252,7 @@ struct ContentView: View {
         }
         #endif
         // Picking a detached session in the sidebar brings its window to the front.
-        .onChange(of: selection) { _, id in
+        .onChangeOf(selection) { id in
             if let id, model.detached.contains(id) { openWindow(id: "session", value: id) }
         }
         .alert("Rename Session", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
@@ -278,7 +290,7 @@ extension ContentView {
             }
             if let s = model.sessions.first(where: { $0.id == selection }) {
                 if model.detached.contains(s.id) {
-                    ContentUnavailableView {
+                    EmptyState {
                         Label("\(s.title) is in its own window", systemImage: "macwindow")
                     } actions: {
                         Button("Show Window") { openWindow(id: "session", value: s.id) }
@@ -294,7 +306,7 @@ extension ContentView {
                 })
                 .id(h.id)
             } else {
-                ContentUnavailableView("Pick a host", systemImage: "desktopcomputer",
+                EmptyState("Pick a host", systemImage: "desktopcomputer",
                                        description: Text("Each host has two ways in: Terminal and Desktop."))
             }
         }
@@ -512,7 +524,7 @@ struct BigButton: View {
     let title: String, subtitle: String, icon: String
     let action: () -> Void
     var body: some View {
-        Button(action: action) {
+        let button = Button(action: action) {
             VStack(spacing: 8) {
                 Image(systemName: icon).font(.system(size: 34))
                 Text(title).font(.headline)
@@ -520,7 +532,21 @@ struct BigButton: View {
             }
             .frame(width: 150, height: 130)
         }
-        .buttonStyle(.bordered)
+        if #available(macOS 14, *) {
+            button.buttonStyle(.bordered)
+        } else {
+            // macOS 13's bordered button keeps its usual height and cuts the content off.
+            button.buttonStyle(TileButtonStyle())
+        }
+    }
+}
+
+/// A tall button: the content on a rounded grey tile, darker while pressed.
+private struct TileButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(configuration.isPressed ? 0.16 : 0.07)))
+            .contentShape(RoundedRectangle(cornerRadius: 8))
     }
 }
 
@@ -559,7 +585,7 @@ struct HostEditor: View {
                         Text("VNC (Mac, Linux)").tag(DesktopKind.vnc)
                         Text("RDP (Linux/Fedora)").tag(DesktopKind.rdp)
                     }
-                    .onChange(of: host.desktop) { _, new in host.desktopPort = new == .rdp ? 3389 : 5900 }
+                    .onChangeOf(host.desktop) { new in host.desktopPort = new == .rdp ? 3389 : 5900 }
                     if host.desktop != .none {
                         TextField(host.desktop == .vnc ? "User (your Mac account; empty for VNC password)" : "User", text: $host.desktopUser)
                             .autocorrectionDisabled()

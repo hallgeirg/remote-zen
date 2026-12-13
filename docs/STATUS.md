@@ -12,7 +12,7 @@ M1 (terminal), M2 (VNC) and M3 (RDP) are built in the Rust core and wired into o
 | RDP: IronRDP with NLA, EGFX/graphics pipeline, fast-path input, resize | `core/rz-rdp` | Builds; certificate pinning is tested; **a live session is not yet tested** |
 | Tailscale (embedded libtailscale), dial, peer list, service scan | `core/rz-net` | From S3; used by `rz-core` |
 | UniFFI surface for the apps | `core/rz-core` | **Tested from Swift** (`scripts/smoke-ffi.sh`): VNC frames + input + clipboard, SSH trust prompt → trust → shell → resize → exit |
-| Apple app (SwiftUI, one target for macOS 14+ / iOS 17+) | `apple/` | **Builds for macOS and the iOS Simulator**; starts on the Mac. Not yet clicked through. |
+| Apple app (SwiftUI, one target for macOS 13+ / iOS 17+) | `apple/` | **Builds for macOS and the iOS Simulator**; starts on the Mac. Not yet clicked through. |
 
 ### The app
 
@@ -70,7 +70,7 @@ Builds the core, archives, signs, uploads with the App Store Connect API key and
 
 - Bundle ID `no.erlingowe.remotezen`, team 8PSP3GXSQA.
 - iOS is archived unsigned and signed at export with "Apple Distribution: Erling Owe" and the "Remote Zen App Store" profile.
-- The Mac is archived signed (so the sandbox entitlements are in it) with the "Remote Zen Mac App Store" profile, and exported as a .pkg signed with the Mac Installer certificate. Mac builds are Apple silicon only, like the core.
+- The Mac is archived signed (so the sandbox entitlements are in it) with the "Remote Zen Mac App Store" profile, and exported as a .pkg signed with the Mac Installer certificate. Mac builds are universal (Apple silicon and Intel) for macOS 13+: `scripts/build-core.sh` builds the core and Tailscale for both processors at MACOS_MIN and lipos them; `Compat.swift` stands in for the few macOS 14 SwiftUI pieces. Checked on macOS 13.7 in the `ventura` tart VM (admin/admin; `RZ_AUTOTEST=testscreen RZ_AUTOTEST_KIND=desktop` opens the built-in test screen; screenshots over the VM's Screen Sharing with `vnc_probe`, since screencapture over SSH sees no windows). The Intel half is built but not run here (no Rosetta on this Mac, none in a macOS VM).
 - Certificates and profiles expire 2027-12-03.
 - Everyday builds still sign ad-hoc.
 - Encryption: standard algorithms only, not for France, which App Store Connect records as exempt; `ITSAppUsesNonExemptEncryption` is NO, so builds don't ask.

@@ -5,7 +5,7 @@ options:
   bundleIdPrefix: no.erlingowe
   deploymentTarget:
     iOS: "17.0"
-    macOS: "14.0"
+    macOS: "13.0"
 packages:
   SwiftTerm:
     url: https://github.com/migueldeicaza/SwiftTerm
@@ -58,9 +58,8 @@ targets:
         CODE_SIGN_STYLE: Manual
         CODE_SIGN_IDENTITY: "-"
         DEVELOPMENT_TEAM: ""
-        # The Rust core ships arm64 slices only (scripts/build-core.sh), so the
-        # Simulator and the Mac app are Apple silicon only.
+        # The Rust core's Simulator slice is arm64 only (scripts/build-core.sh). The Mac
+        # app is universal: Apple silicon and Intel.
         "ARCHS[sdk=iphonesimulator*]": arm64
-        "ARCHS[sdk=macosx*]": arm64
         ENABLE_HARDENED_RUNTIME: YES
         "OTHER_LDFLAGS[sdk=macosx*]": [-lresolv, -lz, -framework, IOKit]
