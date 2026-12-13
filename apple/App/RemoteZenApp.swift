@@ -272,7 +272,7 @@ extension ContentView {
                 SessionScreen(session: s.model, active: selection == s.id,
                               onDetach: multipleWindows ? { detach(s) } : nil) { close(s) }
                     .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
-                    .clipped()
+                    .modifier(ClipKeepingEdges())
                     .opacity(selection == s.id ? 1 : 0)
                     .allowsHitTesting(selection == s.id)
             }
@@ -299,7 +299,7 @@ extension ContentView {
             }
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
-        .clipped()
+        .modifier(ClipKeepingEdges())
     }
 
     fileprivate func detach(_ s: OpenSession) {
@@ -581,6 +581,18 @@ struct HostEditor: View {
         }
         #if os(macOS)
         .frame(minWidth: 460, minHeight: 520)
+        #endif
+    }
+}
+
+/// Clips to the view, but not at the screen's edges: a desktop that reaches under the
+/// home indicator or the camera housing (iOS) mustn't be cut off there.
+private struct ClipKeepingEdges: ViewModifier {
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        content.mask { Rectangle().ignoresSafeArea() }
+        #else
+        content.clipped()
         #endif
     }
 }

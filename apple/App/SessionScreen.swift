@@ -794,9 +794,10 @@ private struct SessionBody: View {
             HStack(spacing: 0) {
                 if showSideKeys || immersive { SideKeys(controller: c, session: session, immersive: immersive, onShowControls: showControls) }
                 DesktopHostView(controller: c, active: active)
-                    .ignoresSafeArea(edges: immersive ? .all : [])
+                    .ignoresSafeArea(edges: immersive ? .all : [.bottom, .trailing])
             }
                 .ignoresSafeArea(edges: .bottom)
+                .background { Color.black.ignoresSafeArea() }
                 .preference(key: HidesAppChrome.self, value: active && immersive)
                 .overlay { if session.dropTargeted { DropHint(session: session) } }
                 .overlay(alignment: .bottom) { UploadBanner(session: session) }
