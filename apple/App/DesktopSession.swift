@@ -43,6 +43,14 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
         let t = device.makeTexture(descriptor: d)
         lock.lock(); texture = t; remoteSize = CGSize(width: Int(width), height: Int(height)); lock.unlock()
         redraw()
+        // The iPhone's pointer is placed from the picture's size.
+        DispatchQueue.main.async { [weak self] in
+            for v in self?.views.allObjects ?? [] {
+                #if os(iOS)
+                v.setNeedsLayout()
+                #endif
+            }
+        }
     }
 
     func frame(x: UInt32, y: UInt32, w: UInt32, h: UInt32, bgra: Data) {
@@ -273,6 +281,33 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
         let x = (c.minX + (p.x - r.minX) / r.width * c.width).rounded(.down)
         let y = (c.minY + (p.y - r.minY) / r.height * c.height).rounded(.down)
         return (UInt16(max(c.minX, min(x, c.maxX - 1))), UInt16(max(c.minY, min(y, c.maxY - 1))))
+    }
+
+    /// Remote pixel → view point (origin top-left).
+    func viewPoint(_ p: CGPoint, in size: CGSize, from v: AnyObject? = nil) -> CGPoint {
+        let c = crop(for: v)
+        let r = fitRect(in: size, crop: c)
+        guard c.width > 0, c.height > 0 else { return .zero }
+        return CGPoint(x: r.minX + (p.x - c.minX) / c.width * r.width, y: r.minY + (p.y - c.minY) / c.height * r.height)
+    }
+
+    /// Remote pixels for one view point, as the picture is shown.
+    func pixelsPerPoint(in size: CGSize, from v: AnyObject? = nil) -> CGFloat {
+        let c = crop(for: v)
+        let r = fitRect(in: size, crop: c)
+        return r.width > 0 ? c.width / r.width : 1
+    }
+
+    /// Keeps a remote pixel inside the picture (or the part a view shows).
+    func clamp(_ p: CGPoint, from v: AnyObject? = nil) -> CGPoint {
+        let c = crop(for: v)
+        guard c.width > 0 else { return p }
+        return CGPoint(x: max(c.minX, min(p.x, c.maxX - 1)), y: max(c.minY, min(p.y, c.maxY - 1)))
+    }
+
+    /// The pointer to a remote pixel (trackpad mode), with the buttons held.
+    func pointer(remote p: CGPoint, bit: UInt8 = 0) {
+        session?.pointer(x: UInt16(max(0, p.x.rounded(.down))), y: UInt16(max(0, p.y.rounded(.down))), buttons: buttons | bit)
     }
 
     func pointer(at p: CGPoint, in size: CGSize, from v: AnyObject? = nil) {
@@ -548,8 +583,18 @@ final class DesktopMTKView: MTKView, UIKeyInput {
 
     override var canBecomeFirstResponder: Bool { true }
 
+    /// iPhone: the screen works as a trackpad (move the pointer, tap to click) instead
+    /// of touching the remote picture where the finger is; the picture is too small
+    /// there to hit things with a finger.
+    private var trackpad: Bool { UIDevice.current.userInterfaceIdiom == .phone }
+    /// Trackpad mode: where the pointer is (remote pixels), drawn by us (a Mac doesn't
+    /// draw its pointer into the picture it sends).
+    private var cursor: CGPoint?
+    private let cursorView = UIImageView(image: DesktopMTKView.arrow)
+
     func setUp() {
         isMultipleTouchEnabled = true
+        if trackpad { setUpTrackpad() }
         let twoFingerTap = UITapGestureRecognizer(target: self, action: #selector(rightClick(_:)))
         twoFingerTap.numberOfTouchesRequired = 2
         addGestureRecognizer(twoFingerTap)
@@ -567,6 +612,7 @@ final class DesktopMTKView: MTKView, UIKeyInput {
     // One finger (or a trackpad/mouse click): left button at that spot.
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard event?.allTouches?.count == 1, let t = touches.first, let c = controller else { return }
+        if trackpad && t.type != .indirectPointer { return }
         lastTouch = t.location(in: self)
         let right = event?.buttonMask.contains(.secondary) ?? false
         c.buttons |= right ? Buttons.right : Buttons.left
@@ -574,6 +620,7 @@ final class DesktopMTKView: MTKView, UIKeyInput {
     }
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard event?.allTouches?.count == 1, let t = touches.first else { return }
+        if trackpad && t.type != .indirectPointer { return }
         lastTouch = t.location(in: self)
         controller?.pointer(at: lastTouch, in: bounds.size)
     }
@@ -586,6 +633,11 @@ final class DesktopMTKView: MTKView, UIKeyInput {
 
     @objc private func rightClick(_ g: UITapGestureRecognizer) {
         guard let c = controller else { return }
+        if trackpad, let at = currentCursor() {
+            c.pointer(remote: at, bit: Buttons.right)
+            c.pointer(remote: at)
+            return
+        }
         let p = g.location(in: self)
         c.buttons = Buttons.right; c.pointer(at: p, in: bounds.size)
         c.buttons = 0; c.pointer(at: p, in: bounds.size)
@@ -595,6 +647,21 @@ final class DesktopMTKView: MTKView, UIKeyInput {
         let d = g.translation(in: self); g.setTranslation(.zero, in: self)
         scrollAcc.x += d.x; scrollAcc.y += d.y
         let p = g.location(in: self)
+        if trackpad, let c = controller, let at = currentCursor() {
+            // Two fingers scroll where the pointer is, in the direction they move (as on a Mac trackpad).
+            while abs(scrollAcc.y) >= 12 {
+                c.pointer(remote: at, bit: scrollAcc.y > 0 ? Buttons.wheelUp : Buttons.wheelDown)
+                c.pointer(remote: at)
+                scrollAcc.y -= scrollAcc.y > 0 ? 12 : -12
+            }
+            while abs(scrollAcc.x) >= 12 {
+                c.pointer(remote: at, bit: scrollAcc.x > 0 ? Buttons.wheelLeft : Buttons.wheelRight)
+                c.pointer(remote: at)
+                scrollAcc.x -= scrollAcc.x > 0 ? 12 : -12
+            }
+            if g.state == .ended || g.state == .cancelled { scrollAcc = .zero }
+            return
+        }
         while abs(scrollAcc.y) >= 20 {
             controller?.scroll(at: p, in: bounds.size, bit: scrollAcc.y > 0 ? Buttons.wheelUp : Buttons.wheelDown, times: 1)
             scrollAcc.y -= scrollAcc.y > 0 ? 20 : -20
@@ -607,6 +674,107 @@ final class DesktopMTKView: MTKView, UIKeyInput {
     @objc private func hover(_ g: UIHoverGestureRecognizer) {
         controller?.pointer(at: g.location(in: self), in: bounds.size)
     }
+
+    // MARK: trackpad mode (iPhone)
+
+    private func setUpTrackpad() {
+        let move = UIPanGestureRecognizer(target: self, action: #selector(movePointer(_:)))
+        move.maximumNumberOfTouches = 1
+        addGestureRecognizer(move)
+        let tap = UITapGestureRecognizer(target: self, action: #selector(tapClick(_:)))
+        addGestureRecognizer(tap)
+        let hold = UILongPressGestureRecognizer(target: self, action: #selector(holdDrag(_:)))
+        hold.minimumPressDuration = 0.35
+        addGestureRecognizer(hold)
+        cursorView.isUserInteractionEnabled = false
+        cursorView.isHidden = true
+        addSubview(cursorView)
+    }
+
+    /// The pointer, put in the middle of the picture the first time.
+    private func currentCursor() -> CGPoint? {
+        guard let c = controller, c.remoteSize.width > 0 else { return nil }
+        if cursor == nil {
+            let r = c.crop(for: self)
+            cursor = CGPoint(x: r.midX, y: r.midY)
+        }
+        cursor = c.clamp(cursor!, from: self)
+        return cursor
+    }
+
+    /// Moves the pointer by a finger movement (view points), faster for fast swipes.
+    private func move(by d: CGPoint, speed: CGFloat) {
+        guard let c = controller, var p = currentCursor() else { return }
+        let gain = c.pixelsPerPoint(in: bounds.size, from: self) * (1 + min(speed / 800, 2))
+        p.x += d.x * gain
+        p.y += d.y * gain
+        cursor = c.clamp(p, from: self)
+        c.pointer(remote: cursor!)
+        placeCursor()
+    }
+
+    @objc private func movePointer(_ g: UIPanGestureRecognizer) {
+        let d = g.translation(in: self); g.setTranslation(.zero, in: self)
+        let v = g.velocity(in: self)
+        move(by: d, speed: (v.x * v.x + v.y * v.y).squareRoot())
+    }
+
+    @objc private func tapClick(_ g: UITapGestureRecognizer) {
+        guard let c = controller, let at = currentCursor() else { return }
+        c.pointer(remote: at, bit: Buttons.left)
+        c.pointer(remote: at)
+        placeCursor()
+    }
+
+    /// Touch and hold, then move: drag with the button held; lifting lets go.
+    private var holdAt = CGPoint.zero
+    @objc private func holdDrag(_ g: UILongPressGestureRecognizer) {
+        guard let c = controller, let at = currentCursor() else { return }
+        let p = g.location(in: self)
+        switch g.state {
+        case .began:
+            holdAt = p
+            c.buttons |= Buttons.left
+            c.pointer(remote: at)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        case .changed:
+            move(by: CGPoint(x: p.x - holdAt.x, y: p.y - holdAt.y), speed: 0)
+            holdAt = p
+        default:
+            c.buttons &= ~Buttons.left
+            c.pointer(remote: currentCursor() ?? at)
+        }
+    }
+
+    private func placeCursor() {
+        guard trackpad, let c = controller, let p = currentCursor() else { cursorView.isHidden = true; return }
+        let v = c.viewPoint(p, in: bounds.size, from: self)
+        cursorView.isHidden = false
+        cursorView.frame.origin = CGPoint(x: v.x - 1, y: v.y - 1)
+        bringSubviewToFront(cursorView)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if trackpad { placeCursor() }
+    }
+
+    /// The Mac's arrow pointer: black with a white edge, tip at the top left.
+    static let arrow: UIImage = {
+        let pts: [CGPoint] = [(0, 0), (0, 16), (4, 12.5), (6.8, 18.6), (9.2, 17.6), (6.5, 11.6), (11.5, 11.6)].map { CGPoint(x: $0.0 + 1.5, y: $0.1 + 1.5) }
+        return UIGraphicsImageRenderer(size: CGSize(width: 15, height: 22)).image { ctx in
+            let path = UIBezierPath()
+            path.move(to: pts[0])
+            for p in pts.dropFirst() { path.addLine(to: p) }
+            path.close()
+            path.lineJoinStyle = .round
+            path.lineWidth = 1.5
+            UIColor.white.setStroke()
+            UIColor.black.setFill()
+            path.stroke()
+            path.fill()
+        }
+    }()
 
     // Hardware keyboards: UIKey gives HID usages directly.
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
