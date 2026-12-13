@@ -231,8 +231,14 @@ pub struct RemoteDisplay {
     /// Where it sits on the remote desktop (points), for ordering.
     pub x: i32,
     pub y: i32,
+    /// Size in pixels.
     pub width: u32,
     pub height: u32,
+    /// Where it sits in the picture of all displays side by side (pixels).
+    pub fb_x: i32,
+    pub fb_y: i32,
+    /// Pixels per point (2 on Retina displays).
+    pub scale: f64,
 }
 
 /// Mouse buttons, RFB bit order: left, middle, right, wheel up, wheel down,

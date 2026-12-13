@@ -120,6 +120,12 @@ fn parse_display_info(d: &[u8]) -> Option<DisplayInfo> {
                 y: i16_at(a + 20) as i32,
                 width: (fb_right - fb_left).max(0) as u32,
                 height: (fb_bottom - fb_top).max(0) as u32,
+                fb_x: fb_left as i32,
+                fb_y: fb_top as i32,
+                scale: {
+                    let v = f64::from_be_bytes(d[a..a + 8].try_into().unwrap());
+                    if v.is_finite() && v >= 1.0 { v } else { 1.0 }
+                },
             }
         })
         .collect();

@@ -15,7 +15,12 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
     var onDisplays: (([RemoteDisplay], UInt32?) -> Void)?
     /// Cmd+Option+← / → over the picture: show the previous / next display.
     var onSwitchDisplay: ((Int) -> Void)?
+    /// The session's own view (keyboard focus on iPad); Separate Windows adds more.
     weak var view: MTKView?
+    private let views = NSHashTable<MTKView>.weakObjects()
+    /// Separate Windows: the part of the remote picture (pixels) the session's own view
+    /// shows; nil: all of it. Views in the other windows carry their own.
+    var primaryCrop: CGRect? { didSet { redraw() } }
 
     private let device = MTLCreateSystemDefaultDevice()!
     private lazy var queue = device.makeCommandQueue()!
@@ -161,11 +166,13 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.lock.lock(); self.redrawQueued = false; self.lock.unlock()
-            #if os(macOS)
-            self.view?.needsDisplay = true
-            #else
-            self.view?.setNeedsDisplay()
-            #endif
+            for v in self.views.allObjects {
+                #if os(macOS)
+                v.needsDisplay = true
+                #else
+                v.setNeedsDisplay()
+                #endif
+            }
         }
     }
 
@@ -237,30 +244,44 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
 
     // MARK: geometry
 
-    /// Where the remote picture sits inside a view of `size` (points), aspect-fit.
-    func fitRect(in size: CGSize) -> CGRect {
-        guard remoteSize.width > 0, remoteSize.height > 0, size.width > 0, size.height > 0 else { return .zero }
-        let s = min(size.width / remoteSize.width, size.height / remoteSize.height)
-        let w = remoteSize.width * s, h = remoteSize.height * s
+    /// The part of the remote picture (pixels) a view shows: its own (a Separate
+    /// Windows window), else `primaryCrop`, else all of it.
+    func crop(for v: AnyObject?) -> CGRect {
+        let full = CGRect(origin: .zero, size: remoteSize)
+        var c = primaryCrop
+        #if os(macOS)
+        if let m = v as? DesktopMTKView, m.ownCrop != nil { c = m.ownCrop }
+        #endif
+        guard let c else { return full }
+        let r = c.intersection(full)
+        return r.isNull || r.isEmpty ? full : r
+    }
+
+    /// Where the remote picture (or the `crop` of it) sits inside a view of `size`, aspect-fit.
+    func fitRect(in size: CGSize, crop: CGRect) -> CGRect {
+        guard crop.width > 0, crop.height > 0, size.width > 0, size.height > 0 else { return .zero }
+        let s = min(size.width / crop.width, size.height / crop.height)
+        let w = crop.width * s, h = crop.height * s
         return CGRect(x: (size.width - w) / 2, y: (size.height - h) / 2, width: w, height: h)
     }
 
     /// View point (origin top-left) → remote pixel.
-    func remotePoint(_ p: CGPoint, in size: CGSize) -> (UInt16, UInt16) {
-        let r = fitRect(in: size)
+    func remotePoint(_ p: CGPoint, in size: CGSize, from v: AnyObject?) -> (UInt16, UInt16) {
+        let c = crop(for: v)
+        let r = fitRect(in: size, crop: c)
         guard r.width > 0 else { return (0, 0) }
-        let x = ((p.x - r.minX) / r.width * remoteSize.width).rounded(.down)
-        let y = ((p.y - r.minY) / r.height * remoteSize.height).rounded(.down)
-        return (UInt16(max(0, min(x, remoteSize.width - 1))), UInt16(max(0, min(y, remoteSize.height - 1))))
+        let x = (c.minX + (p.x - r.minX) / r.width * c.width).rounded(.down)
+        let y = (c.minY + (p.y - r.minY) / r.height * c.height).rounded(.down)
+        return (UInt16(max(c.minX, min(x, c.maxX - 1))), UInt16(max(c.minY, min(y, c.maxY - 1))))
     }
 
-    func pointer(at p: CGPoint, in size: CGSize) {
-        let (x, y) = remotePoint(p, in: size)
+    func pointer(at p: CGPoint, in size: CGSize, from v: AnyObject? = nil) {
+        let (x, y) = remotePoint(p, in: size, from: v)
         session?.pointer(x: x, y: y, buttons: buttons)
     }
 
-    func scroll(at p: CGPoint, in size: CGSize, bit: UInt8, times: Int) {
-        let (x, y) = remotePoint(p, in: size)
+    func scroll(at p: CGPoint, in size: CGSize, bit: UInt8, times: Int, from v: AnyObject? = nil) {
+        let (x, y) = remotePoint(p, in: size, from: v)
         for _ in 0..<max(1, min(times, 10)) {
             session?.pointer(x: x, y: y, buttons: buttons | bit)
             session?.pointer(x: x, y: y, buttons: buttons)
@@ -274,9 +295,10 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
         #include <metal_stdlib>
         using namespace metal;
         struct V { float4 pos [[position]]; float2 uv; };
-        vertex V vmain(uint vid [[vertex_id]], constant float4 &r [[buffer(0)]]) {
+        vertex V vmain(uint vid [[vertex_id]], constant float4 &r [[buffer(0)]], constant float4 &u [[buffer(1)]]) {
             float2 q = float2(vid & 1, vid >> 1);
-            V o; o.pos = float4(r.x + q.x * r.z, r.y + q.y * r.w, 0, 1); o.uv = float2(q.x, 1 - q.y); return o;
+            V o; o.pos = float4(r.x + q.x * r.z, r.y + q.y * r.w, 0, 1);
+            o.uv = float2(u.x + q.x * u.z, u.y + (1 - q.y) * u.w); return o;
         }
         fragment float4 fmain(V in [[stage_in]], texture2d<float> t [[texture(0)]]) {
             constexpr sampler s(filter::linear);
@@ -291,14 +313,16 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
         return try! device.makeRenderPipelineState(descriptor: d)
     }
 
-    func configure(_ v: MTKView) {
+    /// `primary`: the session's own view (not a Separate Windows window).
+    func configure(_ v: MTKView, primary: Bool = true) {
         v.device = device
         v.colorPixelFormat = .bgra8Unorm
         v.clearColor = MTLClearColor(red: 0.08, green: 0.08, blue: 0.09, alpha: 1)
         v.isPaused = true
         v.enableSetNeedsDisplay = true
         v.delegate = self
-        view = v
+        views.add(v)
+        if primary { view = v }
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
@@ -309,12 +333,16 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
         lock.lock(); let tex = texture; lock.unlock()
         if let tex {
             let ds = view.drawableSize
-            let fit = fitRect(in: ds)
+            let c = crop(for: view)
+            let fit = fitRect(in: ds, crop: c)
+            let (tw, th) = (CGFloat(tex.width), CGFloat(tex.height))
+            var u = SIMD4<Float>(Float(c.minX / tw), Float(c.minY / th), Float(c.width / tw), Float(c.height / th))
             // NDC rect: x0, y0 (bottom), width, height.
             var r = SIMD4<Float>(Float(fit.minX / ds.width * 2 - 1), Float(1 - fit.maxY / ds.height * 2),
                                  Float(fit.width / ds.width * 2), Float(fit.height / ds.height * 2))
             enc.setRenderPipelineState(pipeline)
             enc.setVertexBytes(&r, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
+            enc.setVertexBytes(&u, length: MemoryLayout<SIMD4<Float>>.size, index: 1)
             enc.setFragmentTexture(tex, index: 0)
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         }
@@ -332,6 +360,8 @@ final class ActiveState { var wasActive = true }
 #if os(macOS)
 final class DesktopMTKView: MTKView {
     weak var controller: DesktopController?
+    /// A Separate Windows window: the part of the remote picture (pixels) it shows.
+    var ownCrop: CGRect?
     private var tracking: NSTrackingArea?
 
     override var acceptsFirstResponder: Bool { true }
@@ -360,7 +390,7 @@ final class DesktopMTKView: MTKView {
     }
 
     private func send(_ e: NSEvent) {
-        controller?.pointer(at: convert(e.locationInWindow, from: nil), in: bounds.size)
+        controller?.pointer(at: convert(e.locationInWindow, from: nil), in: bounds.size, from: self)
     }
     private func press(_ bit: UInt8, _ down: Bool, _ e: NSEvent) {
         guard let c = controller else { return }
@@ -385,11 +415,11 @@ final class DesktopMTKView: MTKView {
         let step: CGFloat = e.hasPreciseScrollingDeltas ? 30 : 1
         scrollY += e.scrollingDeltaY; scrollX += e.scrollingDeltaX
         while abs(scrollY) >= step {
-            controller?.scroll(at: p, in: bounds.size, bit: scrollY > 0 ? Buttons.wheelUp : Buttons.wheelDown, times: 1)
+            controller?.scroll(at: p, in: bounds.size, bit: scrollY > 0 ? Buttons.wheelUp : Buttons.wheelDown, times: 1, from: self)
             scrollY -= scrollY > 0 ? step : -step
         }
         while abs(scrollX) >= step {
-            controller?.scroll(at: p, in: bounds.size, bit: scrollX > 0 ? Buttons.wheelLeft : Buttons.wheelRight, times: 1)
+            controller?.scroll(at: p, in: bounds.size, bit: scrollX > 0 ? Buttons.wheelLeft : Buttons.wheelRight, times: 1, from: self)
             scrollX -= scrollX > 0 ? step : -step
         }
     }
@@ -454,6 +484,57 @@ struct DesktopHostView: NSViewRepresentable {
         v.isHidden = !active
         if active && !context.coordinator.wasActive { DispatchQueue.main.async { v.window?.makeFirstResponder(v) } }
         context.coordinator.wasActive = active
+    }
+}
+
+/// Separate Windows: a window for each of a Mac's other displays, cut from the one
+/// picture of all displays side by side (same connection, same keyboard and mouse).
+final class DisplayWindows: NSObject, NSWindowDelegate {
+    struct Item { let title: String; let crop: CGRect; let points: CGSize }
+    private var windows: [NSWindow] = []
+    private var closingAll = false
+    /// The user closed one of the windows.
+    var onUserClosed: (() -> Void)?
+
+    var isOpen: Bool { !windows.isEmpty }
+
+    func open(_ items: [Item], controller: DesktopController) {
+        closeAll()
+        let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        for (i, it) in items.enumerated() {
+            let v = DesktopMTKView(frame: .zero)
+            v.controller = controller
+            v.ownCrop = it.crop
+            v.registerForDraggedTypes([.fileURL])
+            controller.configure(v, primary: false)
+            let s = min(1, visible.width * 0.8 / it.points.width, visible.height * 0.8 / it.points.height)
+            let size = NSSize(width: it.points.width * s, height: it.points.height * s)
+            let w = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                             styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+            w.title = it.title
+            w.contentView = v
+            w.contentAspectRatio = it.points
+            w.isReleasedWhenClosed = false
+            w.tabbingMode = .disallowed
+            w.delegate = self
+            w.setFrameOrigin(NSPoint(x: visible.midX - size.width / 2 + CGFloat(i * 30), y: visible.midY - size.height / 2 - CGFloat(i * 30)))
+            w.makeKeyAndOrderFront(nil)
+            w.makeFirstResponder(v)
+            windows.append(w)
+        }
+    }
+
+    func closeAll() {
+        closingAll = true
+        for w in windows { w.close() }
+        windows = []
+        closingAll = false
+    }
+
+    func windowWillClose(_ n: Notification) {
+        guard !closingAll, let w = n.object as? NSWindow else { return }
+        windows.removeAll { $0 === w }
+        DispatchQueue.main.async { [weak self] in self?.onUserClosed?() }
     }
 }
 

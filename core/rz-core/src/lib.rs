@@ -140,8 +140,14 @@ pub struct RemoteDisplay {
     /// Its place on the remote desktop, for ordering left to right.
     pub x: i32,
     pub y: i32,
+    /// Size in pixels.
     pub width: u32,
     pub height: u32,
+    /// Its place in the picture of all displays side by side (pixels).
+    pub fb_x: i32,
+    pub fb_y: i32,
+    /// Pixels per point (2 on Retina displays).
+    pub scale: f64,
 }
 
 /// Picture quality for a Mac's desktop.
@@ -196,7 +202,7 @@ impl rz_common::FrameSink for DeskAdapter {
         self.0.closed(r)
     }
     fn on_displays(&self, d: Vec<rz_common::RemoteDisplay>, shown: Option<u32>) {
-        let list = d.into_iter().map(|d| RemoteDisplay { id: d.id, main: d.main, x: d.x, y: d.y, width: d.width, height: d.height }).collect();
+        let list = d.into_iter().map(|d| RemoteDisplay { id: d.id, main: d.main, x: d.x, y: d.y, width: d.width, height: d.height, fb_x: d.fb_x, fb_y: d.fb_y, scale: d.scale }).collect();
         self.0.displays(list, shown)
     }
 }

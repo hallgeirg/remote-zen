@@ -67,14 +67,79 @@ final class SessionModel: ObservableObject {
         displays.sorted { ($0.x, $0.y) < ($1.x, $1.y) }
     }
 
+    /// "Display 1: 2560 x 1440", in points (as the Mac's own settings show it).
     func displayTitle(_ d: RemoteDisplay) -> String {
         let n = (orderedDisplays.firstIndex { $0.id == d.id } ?? 0) + 1
-        return "Display \(n)" + (d.main ? " (Main)" : "") + " · \(d.width) × \(d.height)"
+        let p = points(d)
+        return "Display \(n): \(Int(p.width.rounded())) x \(Int(p.height.rounded()))"
+    }
+    var allDisplaysTitle: String { displays.count == 2 ? "Both Displays" : "All Displays" }
+
+    func points(_ d: RemoteDisplay) -> CGSize {
+        let s = d.scale >= 1 ? d.scale : 1
+        return CGSize(width: Double(d.width) / s, height: Double(d.height) / s)
+    }
+
+    /// What the Displays menu shows as chosen.
+    enum DisplayChoice: Hashable { case all, one(UInt32), separate }
+    /// Separate Windows (Mac): each display in a window of its own.
+    @Published var separate = false
+    var displayChoice: DisplayChoice { separate ? .separate : shownDisplay.map { .one($0) } ?? .all }
+    func choose(_ choice: DisplayChoice) {
+        switch choice {
+        case .all: showDisplay(nil)
+        case .one(let id): showDisplay(id)
+        case .separate: showSeparate()
+        }
+    }
+
+    #if os(macOS)
+    let displayWindows = DisplayWindows()
+    private var separateCrops: [CGRect] = []
+    #endif
+
+    /// Separate Windows: all displays come as one picture; this window shows the main
+    /// display and each other display gets a window of its own.
+    func showSeparate() {
+        #if os(macOS)
+        guard case .desktop(let c) = phase, displays.count > 1 else { return }
+        if shownDisplay != nil { c.session?.setDisplay(id: nil) }
+        separate = true
+        UserDefaults.standard.set("separate", forKey: "display." + host.id)
+        layoutSeparate(force: true)
+        #endif
+    }
+
+    #if os(macOS)
+    private func layoutSeparate(force: Bool = false) {
+        guard separate, case .desktop(let c) = phase, let main = displays.first(where: \.main) ?? orderedDisplays.first else { return }
+        func rect(_ d: RemoteDisplay) -> CGRect { CGRect(x: Int(d.fbX), y: Int(d.fbY), width: Int(d.width), height: Int(d.height)) }
+        let others = orderedDisplays.filter { $0.id != main.id }
+        let crops = [rect(main)] + others.map(rect)
+        c.primaryCrop = rect(main)
+        if !force && crops == separateCrops && displayWindows.isOpen { return }
+        separateCrops = crops
+        let name = host.name.isEmpty ? host.address : host.name
+        let mainId = main.id
+        displayWindows.onUserClosed = { [weak self] in self?.showDisplay(mainId) }
+        displayWindows.open(others.map { .init(title: "\(name) — \(displayTitle($0))", crop: rect($0), points: points($0)) }, controller: c)
+    }
+    #endif
+
+    private func endSeparate() {
+        guard separate else { return }
+        separate = false
+        #if os(macOS)
+        separateCrops = []
+        displayWindows.closeAll()
+        if case .desktop(let c) = phase { c.primaryCrop = nil }
+        #endif
     }
 
     /// Shows one display (nil: all side by side) and remembers the choice for this host.
     func showDisplay(_ id: UInt32?) {
         guard case .desktop(let c) = phase else { return }
+        endSeparate()
         c.session?.setDisplay(id: id)
         let key = "display." + host.id
         if let id, let i = orderedDisplays.firstIndex(where: { $0.id == id }) {
@@ -98,12 +163,20 @@ final class SessionModel: ObservableObject {
     private func displaysChanged(_ list: [RemoteDisplay], _ shown: UInt32?) {
         displays = list.count > 1 ? list : []
         shownDisplay = shown
+        if separate && displays.isEmpty { endSeparate() }
+        #if os(macOS)
+        if separate { layoutSeparate() }
+        #endif
         // The first time a Mac with several displays shows up: the display chosen last time.
         guard !displayRestored, displays.count > 1 else { return }
         displayRestored = true
         let saved = UserDefaults.standard.string(forKey: "display." + host.id)
+        #if os(macOS)
+        if saved == "separate" { showSeparate(); return }
+        #endif
         let want: UInt32?
         switch saved {
+        case "separate": want = nil
         case nil, "all": want = nil
         case "main": want = orderedDisplays.first(where: \.main)?.id
         case let s?:
@@ -277,6 +350,7 @@ final class SessionModel: ObservableObject {
                     let c = DesktopController()
                     c.onClosed = { [weak self] r in
                         guard let self else { return }
+                        self.endSeparate()
                         // GNOME won't share a locked screen; unlocking needs the SSH login.
                         if let r, r.contains("refused to share its screen"), self.host.sshEnabled {
                             self.phase = .needsUnlock(nil)
@@ -454,7 +528,7 @@ final class SessionModel: ObservableObject {
     func close() {
         switch phase {
         case .terminal(let c): c.session?.close()
-        case .desktop(let c): c.stopClipboardSync(); c.session?.close()
+        case .desktop(let c): c.stopClipboardSync(); endSeparate(); c.session?.close()
         default: break
         }
     }
@@ -511,19 +585,15 @@ private struct SessionBody: View {
                                     Text("Full Quality (every pixel, much more data)").tag(PictureQuality.full)
                                 }
                                 .pickerStyle(.inline)
-                                if !session.displays.isEmpty {
-                                    Picker("Display", selection: Binding(get: { session.shownDisplay }, set: { session.showDisplay($0) })) {
-                                        Text("All Displays").tag(UInt32?.none)
-                                        ForEach(session.orderedDisplays, id: \.id) { d in
-                                            Text(session.displayTitle(d)).tag(Optional(d.id))
-                                        }
-                                    }
-                                    .pickerStyle(.inline)
-                                }
                             } label: {
-                                Label("Picture and Display", systemImage: session.displays.isEmpty ? "photo" : "display.2")
+                                Label("Picture", systemImage: "photo")
                             }
-                            .help(session.displays.isEmpty ? "Picture quality" : "Picture quality, and which display to show (Command-Option-Left/Right Arrow switches)")
+                            .help("Picture quality")
+                        }
+                    }
+                    if case .desktop = session.phase, !session.displays.isEmpty {
+                        ToolbarItem {
+                            displaysMenu
                         }
                     }
                     if session.canUpload {
@@ -559,6 +629,38 @@ private struct SessionBody: View {
                     #endif
                 }
             }
+    }
+
+    /// A Mac's displays, as Screens shows them: all together, one of them, or each in
+    /// a window of its own (Mac), each with a small picture of the layout.
+    private var displaysMenu: some View {
+        let list = session.orderedDisplays
+        let choice = Binding(get: { session.displayChoice }, set: { session.choose($0) })
+        return Menu {
+            Picker("Displays", selection: choice) {
+                Label { Text(session.allDisplaysTitle) } icon: { displayLayoutIcon(list) { _ in true } }
+                    .tag(SessionModel.DisplayChoice.all)
+            }
+            .pickerStyle(.inline)
+            Picker("Display", selection: choice) {
+                ForEach(list, id: \.id) { d in
+                    Label { Text(session.displayTitle(d)) } icon: { displayLayoutIcon(list) { $0.id == d.id } }
+                        .tag(SessionModel.DisplayChoice.one(d.id))
+                }
+            }
+            .pickerStyle(.inline)
+            #if os(macOS)
+            Picker("Windows", selection: choice) {
+                Label { Text("Separate Windows") } icon: { displayLayoutIcon(list, spread: true) { _ in true } }
+                    .tag(SessionModel.DisplayChoice.separate)
+            }
+            .pickerStyle(.inline)
+            #endif
+        } label: {
+            Label("Displays", systemImage: "display")
+        }
+        .labelStyle(.titleAndIcon)
+        .help("Which of the Mac's displays to show (Command-Option-Left/Right Arrow switches)")
     }
 
     @ViewBuilder private var content: some View {
@@ -884,4 +986,43 @@ enum Hid {
     static let rightAlt: UInt16 = 0xE6
     static let space: UInt16 = 0x2C
     static let enter: UInt16 = 0x28
+}
+
+/// A small picture of a Mac's display layout for the Displays menu: the displays
+/// that `lit` picks in the accent colour, the others grey. `spread`: drawn apart
+/// (Separate Windows).
+func displayLayoutIcon(_ displays: [RemoteDisplay], spread: Bool = false, lit: (RemoteDisplay) -> Bool) -> Image {
+    let size = CGSize(width: 30, height: 14)
+    let rects: [(CGRect, Bool)] = displays.map { d in
+        let s = d.scale >= 1 ? d.scale : 1
+        return (CGRect(x: Double(d.x), y: Double(d.y), width: Double(d.width) / s, height: Double(d.height) / s), lit(d))
+    }
+    let box = rects.reduce(CGRect.null) { $0.union($1.0) }
+    let k = box.isNull ? 1 : min(size.width / box.width, size.height / box.height)
+    let offset = CGPoint(x: (size.width - box.width * k) / 2, y: (size.height - box.height * k) / 2)
+    func place(_ r: CGRect) -> CGRect {
+        var p = CGRect(x: offset.x + (r.minX - box.minX) * k, y: offset.y + (r.minY - box.minY) * k, width: r.width * k, height: r.height * k)
+        p = p.insetBy(dx: 0.75, dy: 0.75)
+        if spread { p = p.insetBy(dx: p.width * 0.12, dy: p.height * 0.12) }
+        return p
+    }
+    #if os(macOS)
+    let image = NSImage(size: size, flipped: true) { _ in
+        for (r, on) in rects {
+            (on ? NSColor.controlAccentColor : NSColor.systemGray).setFill()
+            NSBezierPath(roundedRect: place(r), xRadius: 1.5, yRadius: 1.5).fill()
+        }
+        return true
+    }
+    image.isTemplate = false
+    return Image(nsImage: image)
+    #else
+    let image = UIGraphicsImageRenderer(size: size).image { _ in
+        for (r, on) in rects {
+            (on ? UIColor.tintColor : UIColor.systemGray).setFill()
+            UIBezierPath(roundedRect: place(r), cornerRadius: 1.5).fill()
+        }
+    }
+    return Image(uiImage: image).renderingMode(.original)
+    #endif
 }
