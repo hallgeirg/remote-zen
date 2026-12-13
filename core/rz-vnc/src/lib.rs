@@ -81,6 +81,17 @@ fn set_encodings_msg(encs: &[i32]) -> Vec<u8> {
     m
 }
 
+/// Apple's AutoFBUpdate (0x09): the Mac pushes changes without waiting for each
+/// request, and sends its whole picture when this arrives.
+fn auto_update_msg(w: u16, h: u16) -> [u8; 16] {
+    let mut m = [0u8; 16];
+    m[0] = 0x09;
+    m[3] = 1;
+    m[12..14].copy_from_slice(&w.to_be_bytes());
+    m[14..16].copy_from_slice(&h.to_be_bytes());
+    m
+}
+
 /// Apple's SetDisplay: send one display (by id), or all of them side by side.
 fn set_display_msg(display: Option<u32>) -> [u8; 8] {
     let mut m = [0u8; 8];
@@ -632,6 +643,14 @@ fn read_loop(s: &mut Stream, mut req: Stream, w: usize, h: usize, apple: bool, s
     // A DisplayInfo2 changed the size or the display: ask for the whole picture. Macs
     // also skip the first full request (they answer it with a DisplayInfo2 only), so ask once more.
     let mut want_full = apple;
+    // Macs don't always answer a full request: an idle screen then stayed black (builds
+    // 35-38, about two connections in three to a MacBook). They do send the whole
+    // picture when AutoFBUpdate arrives, so it's sent at the start, after a size change
+    // and when the Mac "tickles" -- only then. Sent again after every update (build 34)
+    // the screen fell seconds behind a slow viewer; sent only then, the lag stays
+    // 0.1-0.6 s with the viewer slowed 15-80 ms a rectangle (examples/vnc_lag.rs).
+    let kick_env = std::env::var_os("RZ_VNC_NOKICK").is_none();
+    let trace = std::env::var_os("RZ_VNC_TRACE").is_some();
     let mut buf = Vec::new();
     loop {
         let t = match read_u8(s) {
@@ -732,7 +751,14 @@ fn read_loop(s: &mut Stream, mut req: Stream, w: usize, h: usize, apple: bool, s
                 // (Apple's pushed updates, AutoFBUpdate 0x09, have no such brake: the
                 // screen fell seconds behind and keys seemed lost; measured with
                 // examples/vnc_lag.rs. Don't turn them back on.)
-                request_update(&mut req, !std::mem::take(&mut want_full), fb.w as u16, fb.h as u16)?;
+                let full = std::mem::take(&mut want_full);
+                if apple && kick_env && full {
+                    req.write_all(&auto_update_msg(fb.w as u16, fb.h as u16))?;
+                    if trace {
+                        eprintln!("rz-vnc: AutoFBUpdate (whole picture)");
+                    }
+                }
+                request_update(&mut req, !full, fb.w as u16, fb.h as u16)?;
                 stats.updates += 1;
                 stats.tick();
             }
@@ -758,6 +784,17 @@ fn read_loop(s: &mut Stream, mut req: Stream, w: usize, h: usize, apple: bool, s
                 let body = read_vec(s, n)?;
                 if std::env::var_os("RZ_VNC_TRACE").is_some() {
                     eprintln!("rz-vnc: StateChange {body:?}");
+                }
+                let status = if n >= 4 { u16::from_be_bytes([body[2], body[3]]) } else { 0 };
+                if status == 4 {
+                    // "Tickle": after ~3 s without a word from the viewer the Mac stops
+                    // sending pictures until it hears from it again. An ordinary
+                    // request answers it (requests in flight merge into one picture).
+                    // Unanswered, the picture froze for good (build 35-38).
+                    request_update(&mut req, true, fb.w as u16, fb.h as u16)?;
+                    if kick_env {
+                        req.write_all(&auto_update_msg(fb.w as u16, fb.h as u16))?;
+                    }
                 }
             }
             0x1f if apple => {

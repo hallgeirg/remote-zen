@@ -90,11 +90,16 @@ fn main() -> anyhow::Result<()> {
     }
     // --display ID: after 3 s show only that display (a Mac's), then all again.
     if let Some(id) = args.iter().position(|a| a == "--display").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()) {
-        std::thread::sleep(Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(std::env::var("PROBE_SWITCH_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(3000)));
         println!("[{:?}] showing display {id}", t0.elapsed());
         s.set_display(Some(id))?;
         std::thread::sleep(Duration::from_secs(seconds));
         let (w, h, upd) = { let st = sink.0.lock().unwrap(); (st.size.0, st.size.1, st.updates) };
+        if std::env::var_os("PROBE_SAVE_ONE").is_some() {
+            let st = sink.0.lock().unwrap();
+            let lit = st.fb.chunks(4).filter(|p| p[0] as u32 + p[1] as u32 + p[2] as u32 > 30).count();
+            println!("lit pixels on display {id}: {lit} of {}", st.fb.len() / 4);
+        }
         println!("[{:?}] now {w}x{h}, {upd} rectangles so far", t0.elapsed());
         s.set_display(None)?;
     }
