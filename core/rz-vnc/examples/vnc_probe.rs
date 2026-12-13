@@ -24,6 +24,7 @@ struct Sink(Mutex<Stats>, Instant);
 impl FrameSink for Sink {
     fn on_resize(&self, w: u32, h: u32) {
         let mut s = self.0.lock().unwrap();
+        println!("[{:?}] size {w}x{h}", self.1.elapsed());
         s.size = (w, h);
         s.fb = vec![0; (w * h * 4) as usize];
     }
@@ -86,6 +87,16 @@ fn main() -> anyhow::Result<()> {
         std::thread::sleep(Duration::from_millis(500));
         s.set_clipboard(&text)?;
         println!("sent clipboard {text:?}");
+    }
+    // --display ID: after 3 s show only that display (a Mac's), then all again.
+    if let Some(id) = args.iter().position(|a| a == "--display").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()) {
+        std::thread::sleep(Duration::from_secs(3));
+        println!("[{:?}] showing display {id}", t0.elapsed());
+        s.set_display(Some(id))?;
+        std::thread::sleep(Duration::from_secs(seconds));
+        let (w, h, upd) = { let st = sink.0.lock().unwrap(); (st.size.0, st.size.1, st.updates) };
+        println!("[{:?}] now {w}x{h}, {upd} rectangles so far", t0.elapsed());
+        s.set_display(None)?;
     }
     std::thread::sleep(Duration::from_secs(seconds));
     let st = sink.0.lock().unwrap();
