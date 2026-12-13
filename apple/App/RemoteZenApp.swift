@@ -72,6 +72,9 @@ struct ContentView: View {
     @State private var newName = ""
     @Environment(\.openWindow) private var openWindow
     @Environment(\.supportsMultipleWindows) private var multipleWindows
+    /// A desktop is shown full screen (iOS): no navigation bar, tabs or sidebar.
+    @State private var hideChrome = false
+    @State private var columns: NavigationSplitViewVisibility = .automatic
 
     /// Devices on the person's own Tailscale account, shown in "My devices".
     private var myPeers: [TailnetPeer] { model.tailnet.state == "Running" ? model.peers.filter(\.mine) : [] }
@@ -81,7 +84,7 @@ struct ContentView: View {
     }
 
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $columns) {
             List(selection: $model.selection) {
                 Section("Hosts") {
                     if otherHosts.isEmpty {
@@ -112,7 +115,7 @@ struct ContentView: View {
             #endif
         } detail: {
             VStack(spacing: 0) {
-                if !model.sessions.isEmpty {
+                if !model.sessions.isEmpty && !hideChrome {
                     SessionTabs(
                         onRename: { s in newName = s.title; renaming = s },
                         onDetach: multipleWindows ? { s in detach(s) } : nil,
@@ -125,6 +128,16 @@ struct ContentView: View {
             // Tabs at the top, always: a session view that wants more room than the
             // window has (a desktop picture) mustn't push the stack off-centre.
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            #if os(iOS)
+            .onPreferenceChange(HidesAppChrome.self) { hide in
+                guard hide != hideChrome else { return }
+                hideChrome = hide
+                columns = hide ? .detailOnly : .automatic
+            }
+            .toolbar(hideChrome ? .hidden : .visible, for: .navigationBar)
+            .statusBarHidden(hideChrome)
+            .persistentSystemOverlays(hideChrome ? .hidden : .automatic)
+            #endif
         }
         #if DEBUG
         // RZ_AUTOTEST=<host id>: open its Desktop, then go back to the host and open a Terminal (crash repro).

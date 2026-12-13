@@ -561,7 +561,8 @@ private struct SessionBody: View {
     @State private var remember = true
     @State private var importing = false
     #if os(iOS)
-    @State private var keyboardShown = false
+    /// Desktop sessions full screen: only the left bar stays (with a button back).
+    @AppStorage("desktopFullScreen") private var fullScreen = false
     #endif
 
     var body: some View {
@@ -620,10 +621,10 @@ private struct SessionBody: View {
                     #if os(iOS)
                     if case .desktop(let c) = session.phase {
                         ToolbarItem {
-                            Button {
-                                keyboardShown.toggle()
-                                _ = keyboardShown ? c.view?.becomeFirstResponder() : c.view?.resignFirstResponder()
-                            } label: { Label("Keyboard", systemImage: "keyboard") }
+                            Button { toggleKeyboard(c) } label: { Label("Keyboard", systemImage: "keyboard") }
+                        }
+                        ToolbarItem {
+                            Button { fullScreen = true } label: { Label("Full Screen", systemImage: "arrow.up.left.and.arrow.down.right") }
                         }
                     }
                     #endif
@@ -661,6 +662,24 @@ private struct SessionBody: View {
         }
         .labelStyle(.titleAndIcon)
         .help("Which of the Mac's displays to show (Command-Option-Left/Right Arrow switches)")
+    }
+
+    /// Full screen and showing this desktop: the app's bars make way for it.
+    private var immersive: Bool {
+        #if os(iOS)
+        fullScreen
+        #else
+        false
+        #endif
+    }
+
+    /// Nil on the Mac, where the window has its own full screen.
+    private var showControls: (() -> Void)? {
+        #if os(iOS)
+        { fullScreen = false }
+        #else
+        nil
+        #endif
     }
 
     @ViewBuilder private var content: some View {
@@ -773,10 +792,12 @@ private struct SessionBody: View {
                 }
         case .desktop(let c):
             HStack(spacing: 0) {
-                if showSideKeys { SideKeys(controller: c, session: session) }
+                if showSideKeys || immersive { SideKeys(controller: c, session: session, immersive: immersive, onShowControls: showControls) }
                 DesktopHostView(controller: c, active: active)
+                    .ignoresSafeArea(edges: immersive ? .all : [])
             }
                 .ignoresSafeArea(edges: .bottom)
+                .preference(key: HidesAppChrome.self, value: active && immersive)
                 .overlay { if session.dropTargeted { DropHint(session: session) } }
                 .overlay(alignment: .bottom) { UploadBanner(session: session) }
                 .sheet(item: $session.uploadNeedsLogin) { pending in
@@ -920,9 +941,18 @@ private struct UploadLoginSheet: View {
 private struct SideKeys: View {
     let controller: DesktopController
     @ObservedObject var session: SessionModel
+    var immersive = false
+    var onShowControls: (() -> Void)? = nil
 
     var body: some View {
         VStack(spacing: 6) {
+            #if os(iOS)
+            if immersive, let onShowControls {
+                key("Show Controls", "arrow.down.right.and.arrow.up.left", action: onShowControls)
+            }
+            key("Keyboard", "keyboard") { toggleKeyboard(controller) }
+            Divider().frame(width: 28)
+            #endif
             switch session.remoteOS {
             case .mac:
                 key("Mission Control", "rectangle.3.group") { controller.chord([Hid.ctrl, Hid.up]) }
@@ -971,6 +1001,20 @@ private struct SideKeys: View {
         .accessibilityLabel(title)
     }
 }
+
+/// When the app's bars and tabs should step aside for a desktop (iOS full screen).
+struct HidesAppChrome: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) { value = value || nextValue() }
+}
+
+#if os(iOS)
+/// Shows the on-screen keyboard for the desktop, or puts it away.
+@MainActor func toggleKeyboard(_ c: DesktopController) {
+    guard let v = c.view else { return }
+    _ = v.isFirstResponder ? v.resignFirstResponder() : v.becomeFirstResponder()
+}
+#endif
 
 /// USB HID usages for the special keys.
 enum Hid {
