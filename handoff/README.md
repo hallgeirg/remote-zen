@@ -1,6 +1,6 @@
 # Oppdragsvisning
 
-Åpne et konkret resultat fra et oppdrag på telefonen. Se én versjon eller sammenlign to ved samme steg. Prøv en interaktiv variant, marker et punkt og kopier et svar med en lenke til steget. Svaret sendes først når du limer det inn og sender det i oppdraget.
+Åpne et konkret resultat fra et oppdrag på telefonen. Se én versjon eller sammenlign to ved samme steg. Prøv en interaktiv variant, marker et punkt og kopier et svar med en lenke til steget. En markering følger lenken til riktig bilde selv om du blar videre før du kopierer. Kommentaren holdes utenfor lenken. Svaret sendes først når du limer det inn og sender det i oppdraget.
 
 Dette er et separat verktøy for forhåndsvisning. Det krever ingen endring i Remote Zen på telefonen, tilkobling til et skrivebord eller ny tilgang til maskiner. Eksemplet modellerer hva som skjer hvis skjermdeling blir tilgjengelig etter at en maskin er lagret med bare terminal. Det kjører med testdata. Det tester ikke de installerte appene.
 

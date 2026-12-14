@@ -47,8 +47,23 @@ async function verify() {
   }
 }
 
-function deepLink() {
-  return location.origin + location.pathname + '#steg=' + (step + 1) + '&vis=' + mode;
+function deepLink(point) {
+  const anchor = point ? { steg: point.step + 1, vis: point.slot, x: point.x, y: point.y }
+    : { steg: step + 1, vis: mode };
+  return location.origin + location.pathname + '#' + new URLSearchParams(anchor);
+}
+
+function readLink(steps) {
+  const hash = new URLSearchParams(location.hash.slice(1));
+  const requested = Number(hash.get('steg')) - 1;
+  const slot = hash.get('vis');
+  step = Number.isInteger(requested) && steps[requested] ? requested : view.start;
+  mode = single() ? 'A' : ['A', 'B', 'slide', 'both'].includes(slot) ? slot : 'both';
+  const x = hash.get('x'), y = hash.get('y');
+  const percent = value => /^(?:100|[1-9]?[0-9])$/.test(value);
+  if (requested === step && view.variants.some(v => v.slot === slot) && percent(x) && percent(y)) {
+    pin = { step, slot, x: Number(x), y: Number(y) };
+  }
 }
 
 function setup() {
@@ -62,10 +77,7 @@ function setup() {
   $('#expires').textContent = 'Tilgjengelig til ' + new Date(view.expires * 1000)
     .toLocaleString('nb-NO', { dateStyle: 'medium', timeStyle: 'short' });
   const steps = view.variants[0].steps;
-  const hash = new URLSearchParams(location.hash.slice(1));
-  const requested = Number(hash.get('steg')) - 1;
-  step = Number.isInteger(requested) && steps[requested] ? requested : view.start;
-  mode = single() ? 'A' : ['A', 'B', 'slide', 'both'].includes(hash.get('vis')) ? hash.get('vis') : 'both';
+  if (step === undefined) readLink(steps);
   if (compact.matches && mode === 'both') mode = 'B';
   $('#steps').replaceChildren();
   $('#steps').hidden = steps.length < 2;
@@ -217,11 +229,12 @@ async function copy(linkOnly) {
   const notice = $(linkOnly ? '#share-status' : '#feedback');
   if (!await verify()) return;
   const selectedVariant = view.variants.find(v => v.slot === choice);
-  const content = linkOnly ? deepLink() : [
+  const here = pin?.step === step && (mode === 'both' || mode === pin.slot);
+  const content = linkOnly ? deepLink(here ? pin : null) : [
     selectedVariant && 'Jeg velger ' + choice + ' · ' + selectedVariant.label,
-    $('#comment').value.trim(), pin && pinLabel(), view.title + ' · ' + currentStep(),
+    $('#comment').value.trim(), pin && pinLabel(), view.title + ' · ' + view.variants[0].steps[pin?.step ?? step],
     'Visning ' + view.digest.slice(0, 12) + ' · ' + view.variants.map(v => v.slot + ' ' + v.revision.slice(0, 12)).join(' / '),
-    deepLink(),
+    deepLink(pin),
   ].filter(Boolean).join('\n');
   try {
     await navigator.clipboard.writeText(content);

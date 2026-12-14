@@ -74,6 +74,8 @@ const flow = ready + `
     'separate trial context');
   check(q('iframe').src.endsWith('/A/try#step=2'), 'open at current step');
   q('#close').click();
+  q('#steps button:first-child').click();
+  q('#modes [value=B]').click();
   q('#choices [value=B]').click();
   q('#comment').value = 'Behold sist sett.';
   q('#comment').dispatchEvent(new Event('input'));
@@ -82,13 +84,13 @@ const flow = ready + `
   await until(() => !q('#fallback').hidden);
   const answer = q('#fallback').value;
   check(answer.includes('Jeg velger B') && answer.includes('Behold sist sett.') &&
-    answer.includes('Punkt A') && answer.includes('#steg=3&vis=A'), 'copy fallback with decision, pin and exact step');
+    answer.includes('Punkt A') && answer.endsWith('#steg=3&vis=A&x=50&y=50'), 'reply lost the annotated slot, step or coordinates');
   dispatchEvent(new Event('offline'));
   check(q('#review').hidden && !q('#panels img') && !q('iframe'), 'hide stale content when offline');
   dispatchEvent(new Event('online'));
   await until(() => !q('#review').hidden);
   check(q('#comment').value === 'Behold sist sett.', 'draft survives revalidation');
-  return JSON.stringify({ ok:true });
+  return JSON.stringify({ link:answer.split('\\n').at(-1) });
 `;
 
 test('WebKit workers, mobile decisions, desktop pair and shared deep links use the same pinned run', async t => {
@@ -113,9 +115,12 @@ test('WebKit workers, mobile decisions, desktop pair and shared deep links use t
   await once(app, 'listening');
   t.after(() => app.close());
   const url = 'http://127.0.0.1:' + app.address().port + new URL(receipt.url).pathname;
-  assert.deepEqual(await exercise(url, 390, flow), { ok: true });
+  const { link } = await exercise(url, 390, flow);
+  assert.equal(link, url + '#steg=3&vis=A&x=50&y=50');
   const layout = ready + `return JSON.stringify({ mode:q('#modes [aria-pressed=true]').value,
+    pin:q('.pin:not([hidden])')?.style.left || null,
     images:[...document.querySelectorAll('article:not([hidden]) img')].map(img=>img.getAttribute('src')) });`;
-  assert.deepEqual(await exercise(url, 1150, layout), { mode: 'both', images: ['A/1.png', 'B/1.png'] });
-  assert.deepEqual(await exercise(url + '#steg=3&vis=A', 320, layout), { mode: 'A', images: ['A/2.png'] });
+  assert.deepEqual(await exercise(url + '#x=999&y=-1', 1150, layout),
+    { mode: 'both', pin: null, images: ['A/1.png', 'B/1.png'] });
+  assert.deepEqual(await exercise(link, 320, layout), { mode: 'A', pin: '50%', images: ['A/2.png'] });
 });
