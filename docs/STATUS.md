@@ -41,8 +41,9 @@ M1 (terminal), M2 (VNC) and M3 (RDP) are built in the Rust core and wired into o
   - Passwords are kept in the Keychain if you tick Remember.
   - A wrong password sends you back to the prompt, and the saved password is deleted.
 - **Certificate and host-key trust, with no fiddling on either side:**
-  - Over Tailscale, the key or certificate is pinned silently on first use.
-  - Otherwise you see the fingerprint once, then it is pinned.
+  - Through the app's own Tailscale connection, the key or certificate is pinned silently on first use (Tailscale has already checked the machine).
+  - On every direct connection, including addresses that look like Tailscale ones (100.64/10, `*.ts.net`) and the system Tailscale app, you see the fingerprint once, then it is pinned.
+  - A VNC server that offers TLS (VeNCrypt) is always logged in to over TLS, and once its certificate is pinned an unencrypted login to it is refused.
   - A changed identity is shown as a warning, never as an automatic accept.
 - **+ → Add Test Screen** starts a built-in VNC test server inside the app. It lets you try the desktop view without a real machine.
 

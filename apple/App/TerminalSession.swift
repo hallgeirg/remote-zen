@@ -83,7 +83,11 @@ final class TerminalController: NSObject, TerminalOutput, TerminalViewDelegate, 
     func hostCurrentDirectoryUpdate(source: SwiftTerm.TerminalView, directory: String?) {}
     func scrolled(source: SwiftTerm.TerminalView, position: Double) {}
     func requestOpenLink(source: SwiftTerm.TerminalView, link: String, params: [String: String]) {
-        if let url = URL(string: link) { openURL(url) }
+        // The same schemes a plain click opens: a link's visible text can say anything,
+        // so file:, smb: and other apps' schemes never open from terminal output.
+        guard let url = URL(string: link), let scheme = url.scheme?.lowercased(),
+              ["http", "https", "mailto"].contains(scheme) else { return }
+        openURL(url)
     }
     func bell(source: SwiftTerm.TerminalView) {}
     func clipboardCopy(source: SwiftTerm.TerminalView, content: Data) {

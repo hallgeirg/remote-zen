@@ -548,8 +548,11 @@ impl Core {
 
     /// Opens the connection: through the embedded tailnet node when the host is a
     /// tailnet machine and the node is running, otherwise directly (which also
-    /// covers the system Tailscale app). Over Tailscale, new identities are pinned
-    /// silently; elsewhere the person confirms them once.
+    /// covers the system Tailscale app). Through the embedded node, new identities are
+    /// pinned silently (the node has already authenticated the machine); on every
+    /// direct connection the person confirms them once. An address that only looks like
+    /// a tailnet one (100.64/10 is also carrier NAT, a .ts.net name resolves through the
+    /// local DNS) proves nothing about the path, so it is not a reason to skip asking.
     fn dial(&self, host: &Host, port: u16) -> Result<(Socket, NewKeyPolicy), CoreError> {
         let addr = format!("{}:{}", host.address, port);
         if host.tailnet {
@@ -562,18 +565,7 @@ impl Core {
             }
         }
         let s = Socket::connect_tcp(&addr, Duration::from_secs(10)).map_err(|e| conn(format!("{addr}: {e}")))?;
-        let via_tailscale = host.tailnet || host.address.ends_with(".ts.net") || is_cgnat_tailscale(&host.address);
-        Ok((s, if via_tailscale { NewKeyPolicy::PinSilently } else { NewKeyPolicy::AskFirst }))
-    }
-}
-
-fn is_cgnat_tailscale(a: &str) -> bool {
-    match a.parse::<std::net::Ipv4Addr>() {
-        Ok(ip) => {
-            let o = ip.octets();
-            o[0] == 100 && (64..128).contains(&o[1])
-        }
-        Err(_) => a.starts_with("fd7a:115c:a1e0:"),
+        Ok((s, NewKeyPolicy::AskFirst))
     }
 }
 

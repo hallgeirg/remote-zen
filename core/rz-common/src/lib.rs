@@ -132,7 +132,23 @@ impl TrustStore {
         TrustStore { path, pins: Mutex::new(pins) }
     }
 
+    /// Whether this endpoint has a pinned identity.
+    pub fn is_pinned(&self, endpoint: &str) -> bool {
+        self.pins.lock().unwrap().contains_key(endpoint)
+    }
+
+    /// Endpoints and fingerprints are stored one pair a line, separated by a space:
+    /// a space or a control character in either would let one entry forge another.
+    fn valid(endpoint: &str, fingerprint: &str) -> Result<(), TrustError> {
+        let bad = |s: &str| s.is_empty() || s.chars().any(|c| c.is_whitespace() || c.is_control());
+        if bad(endpoint) || bad(fingerprint) {
+            return Err(TrustError::Storage(format!("refusing to store a pin for {endpoint:?}")));
+        }
+        Ok(())
+    }
+
     pub fn check(&self, endpoint: &str, fingerprint: &str, policy: NewKeyPolicy) -> Result<TrustOutcome, TrustError> {
+        Self::valid(endpoint, fingerprint)?;
         let mut pins = self.pins.lock().unwrap();
         match pins.get(endpoint) {
             Some(p) if p == fingerprint => Ok(TrustOutcome::Matched),
@@ -152,6 +168,7 @@ impl TrustStore {
 
     /// The person accepted (or re-accepted after a change) this fingerprint.
     pub fn trust(&self, endpoint: &str, fingerprint: &str) -> Result<(), TrustError> {
+        Self::valid(endpoint, fingerprint)?;
         let mut pins = self.pins.lock().unwrap();
         pins.insert(endpoint.into(), fingerprint.into());
         Self::save(&self.path, &pins)
@@ -255,3 +272,21 @@ pub mod buttons {
 
 pub mod keymap;
 pub mod tls;
+
+#[cfg(test)]
+mod store_key_tests {
+    use super::*;
+
+    #[test]
+    fn separators_cannot_forge_entries() {
+        let dir = std::env::temp_dir().join(format!("rz-common-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = TrustStore::open(dir.join("trust.txt"));
+        assert!(store.trust("vnc:evil:1 SHA256:x\nvnc:bank:5900", "SHA256:y").is_err());
+        assert!(store.trust("vnc:h:1", "a b").is_err());
+        assert!(store.check("vnc:h:1\n", "fp", NewKeyPolicy::PinSilently).is_err());
+        store.trust("vnc:h:1", "SHA256:ok").unwrap();
+        assert!(store.is_pinned("vnc:h:1"));
+        assert!(!TrustStore::open(dir.join("trust.txt")).is_pinned("vnc:bank:5900"));
+    }
+}

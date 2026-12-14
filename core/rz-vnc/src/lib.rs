@@ -203,10 +203,38 @@ pub(crate) fn read_u32(r: &mut impl Read) -> std::io::Result<u32> {
     r.read_exact(&mut b)?;
     Ok(u32::from_be_bytes(b))
 }
+/// The most a single server message may make us read into memory (an 8K raw
+/// rectangle is ~132 MB). A larger length is a broken or hostile server.
+pub(crate) const MAX_READ: usize = 256 << 20;
+/// The largest screen side accepted from a server.
+pub(crate) const MAX_SIDE: usize = 16384;
+
 pub(crate) fn read_vec(r: &mut impl Read, n: usize) -> std::io::Result<Vec<u8>> {
+    if n > MAX_READ {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("the server sent a length of {n} bytes, more than {MAX_READ}")));
+    }
     let mut v = vec![0u8; n];
     r.read_exact(&mut v)?;
     Ok(v)
+}
+
+/// Which login to use. A TLS login (VeNCrypt) wins whenever the server offers it and
+/// we can check its certificate: VeNCrypt carries a VNC password too (X509Vnc), so
+/// picking the plain VNC password instead would only give up the encryption.
+fn choose_security(types: &[u8], creds: &Credentials, vencrypt: bool) -> Result<u8> {
+    Ok(if vencrypt {
+        SEC_VENCRYPT
+    } else if !creds.username.is_empty() && types.contains(&SEC_ARD) {
+        SEC_ARD
+    } else if types.contains(&SEC_VNC) {
+        SEC_VNC
+    } else if types.contains(&SEC_NONE) {
+        SEC_NONE
+    } else if types.contains(&SEC_ARD) {
+        return Err(VncError::AuthFailed("this Mac needs your macOS username".into()));
+    } else {
+        return Err(VncError::UnsupportedSecurity(types.to_vec()));
+    })
 }
 
 /// VNC password challenge: DES with the password (8 bytes, each bit-reversed) as key.
@@ -250,21 +278,18 @@ fn handshake(socket: Socket, creds: &Credentials, pin: Option<&TlsPin>, quality:
     };
 
     let vencrypt = pin.is_some() && security_types.contains(&SEC_VENCRYPT);
-    let sec = if !creds.username.is_empty() && security_types.contains(&SEC_ARD) {
-        SEC_ARD
-    } else if vencrypt && (!creds.username.is_empty() || !security_types.contains(&SEC_VNC)) {
-        SEC_VENCRYPT
-    } else if security_types.contains(&SEC_VNC) {
-        SEC_VNC
-    } else if security_types.contains(&SEC_NONE) {
-        SEC_NONE
-    } else if security_types.contains(&SEC_ARD) {
-        return Err(VncError::AuthFailed("this Mac needs your macOS username".into()));
-    } else if vencrypt {
-        return Err(VncError::AuthFailed("this computer needs your username and password".into()));
-    } else {
-        return Err(VncError::UnsupportedSecurity(security_types));
-    };
+    let sec = choose_security(&security_types, creds, vencrypt)?;
+    // A server whose TLS certificate is pinned has used an encrypted login before.
+    // Offering none now is what someone stripping TLS from the connection looks like.
+    if sec != SEC_VENCRYPT
+        && let Some(p) = pin
+        && p.store.is_pinned(&format!("vnc:{}:{}", p.host, p.port))
+    {
+        return Err(VncError::Refused(format!(
+            "{}:{} used an encrypted login before and now offers only unencrypted ones. Refused: someone may be interfering with the connection. If the server's settings really changed, forget its certificate first.",
+            p.host, p.port
+        )));
+    }
     if minor >= 7 {
         s.write_all(&[sec])?;
     }
@@ -307,6 +332,9 @@ fn handshake(socket: Socket, creds: &Credentials, pin: Option<&TlsPin>, quality:
     s.write_all(&[if minor == 889 { 0x81 } else { 1 }])?;
     let width = read_u16(s)?;
     let height = read_u16(s)?;
+    if width as usize > MAX_SIDE || height as usize > MAX_SIDE {
+        return Err(VncError::Protocol(format!("screen size {width}x{height} is too large")));
+    }
     let _pf = read_vec(s, 16)?;
     let nlen = read_u32(s)? as usize;
     let raw = read_vec(s, nlen)?;
@@ -686,6 +714,9 @@ fn read_loop(s: &mut Stream, mut req: Stream, w: usize, h: usize, apple: bool, s
                         ENC_COPYRECT => {
                             let sx = read_u16(s)? as usize;
                             let sy = read_u16(s)? as usize;
+                            if sx + rw > fb.w || sy + rh > fb.h {
+                                return Err(VncError::Protocol(format!("CopyRect source {rw}x{rh}+{sx}+{sy} outside the screen")));
+                            }
                             fb.copy(sx, sy, x, y, rw, rh);
                         }
                         ENC_ZRLE => {
@@ -699,6 +730,9 @@ fn read_loop(s: &mut Stream, mut req: Stream, w: usize, h: usize, apple: bool, s
                         }
                         ENC_DESKTOP_SIZE => {
                             // Macs also send this when nothing changed: keep the picture then.
+                            if rw > MAX_SIDE || rh > MAX_SIDE {
+                                return Err(VncError::Protocol(format!("screen size {rw}x{rh} is too large")));
+                            }
                             if (rw, rh) != (fb.w, fb.h) {
                                 fb = Framebuffer::new(rw, rh);
                                 size.store((rw as u32) << 16 | rh as u32, Ordering::Relaxed);
@@ -835,7 +869,7 @@ fn apply_display_info(
         (w, h) = (i.width as usize, i.height as usize);
     }
     let mut again = false;
-    if w > 0 && h > 0 && (w != fb.w || h != fb.h) {
+    if w > 0 && h > 0 && w <= MAX_SIDE && h <= MAX_SIDE && (w != fb.w || h != fb.h) {
         *fb = Framebuffer::new(w, h);
         size.store((w as u32) << 16 | h as u32, Ordering::Relaxed);
         sink.on_resize(w as u32, h as u32);
@@ -852,4 +886,60 @@ fn apply_display_info(
         sink.on_displays(displays.0.clone(), shown);
     }
     again
+}
+
+#[cfg(test)]
+mod security_choice_tests {
+    use super::*;
+
+    fn creds(user: &str) -> Credentials {
+        Credentials { username: user.into(), password: "pw".into() }
+    }
+
+    #[test]
+    fn tls_wins_whenever_offered_and_checkable() {
+        // The downgrade this guards against: TLS and VNC password both offered, no username.
+        assert_eq!(choose_security(&[SEC_VENCRYPT, SEC_VNC], &creds(""), true).unwrap(), SEC_VENCRYPT);
+        assert_eq!(choose_security(&[SEC_VNC, SEC_VENCRYPT], &creds("me"), true).unwrap(), SEC_VENCRYPT);
+        assert_eq!(choose_security(&[SEC_ARD, SEC_VENCRYPT], &creds("me"), true).unwrap(), SEC_VENCRYPT);
+    }
+
+    #[test]
+    fn without_tls_the_old_order_holds() {
+        assert_eq!(choose_security(&[SEC_ARD, SEC_VNC], &creds("me"), false).unwrap(), SEC_ARD);
+        assert_eq!(choose_security(&[SEC_ARD, SEC_VNC], &creds(""), false).unwrap(), SEC_VNC);
+        assert_eq!(choose_security(&[SEC_NONE], &creds(""), false).unwrap(), SEC_NONE);
+        assert!(matches!(choose_security(&[SEC_ARD], &creds(""), false), Err(VncError::AuthFailed(_))));
+        assert!(matches!(choose_security(&[99], &creds(""), false), Err(VncError::UnsupportedSecurity(_))));
+    }
+
+    #[test]
+    fn huge_lengths_are_refused_before_allocating() {
+        let mut r: &[u8] = &[];
+        assert!(read_vec(&mut r, MAX_READ + 1).is_err());
+    }
+
+    #[test]
+    fn a_pinned_server_offering_no_tls_is_refused() {
+        // A local server offering only "no login"; its address has a pinned certificate.
+        let server = fake_server::FakeServer::start(0, 64, 48, None).unwrap();
+        let dir = std::env::temp_dir().join(format!("rz-vnc-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(TrustStore::open(dir.join("trust.txt")));
+        store.trust(&format!("vnc:127.0.0.1:{}", server.port), "SHA256:pinned").unwrap();
+        let pin = TlsPin { host: "127.0.0.1".into(), port: server.port, policy: NewKeyPolicy::AskFirst, store };
+        let sock = Socket::connect_tcp(&format!("127.0.0.1:{}", server.port), std::time::Duration::from_secs(5)).unwrap();
+        struct Nothing;
+        impl FrameSink for Nothing {
+            fn on_resize(&self, _: u32, _: u32) {}
+            fn on_frame(&self, _: u32, _: u32, _: u32, _: u32, _: Vec<u8>) {}
+            fn on_clipboard(&self, _: String) {}
+            fn on_closed(&self, _: Option<String>) {}
+        }
+        match VncSession::connect_with(sock, &Credentials::default(), Some(&pin), Quality::default(), Arc::new(Nothing)) {
+            Err(VncError::Refused(m)) => assert!(m.contains("encrypted login before"), "{m}"),
+            Err(e) => panic!("expected a refusal, got {e}"),
+            Ok(_) => panic!("expected a refusal, got a session"),
+        }
+    }
 }
