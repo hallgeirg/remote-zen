@@ -85,6 +85,23 @@ const flow = ready + `
   const answer = q('#fallback').value;
   check(answer.includes('Jeg velger B') && answer.includes('Behold sist sett.') &&
     answer.includes('Punkt A') && answer.endsWith('#steg=3&vis=A&x=50&y=50'), 'reply lost the annotated slot, step or coordinates');
+  const navigate = async fragment => {
+    const changed = new Promise(resolve => addEventListener('hashchange', resolve, { once:true }));
+    location.hash = fragment;
+    await changed;
+  };
+  q('[data-slot=B] .zoom').click();
+  await until(() => q('dialog').open);
+  await navigate('#steg=2&vis=A&x=0&y=71');
+  check(!q('dialog').open && !q('[data-slot=A]').hidden &&
+    q('[data-slot=A] img').src.endsWith('/A/1.png') && q('[data-slot=A] .pin').style.top === '71%',
+    'same-document link must open the new step, slot and marker');
+  await navigate('#steg=3&vis=B');
+  check(q('[data-slot=B] img').src.endsWith('/B/2.png') && q('#pin-note').hidden,
+    'same-document link without a marker must clear the old one');
+  await navigate('#steg=1&vis=both&x=200&y=30');
+  check(q('#modes [value=B]').ariaPressed === 'true' && q('#pin-note').hidden,
+    'compact deep links handle desktop layouts and malformed markers');
   dispatchEvent(new Event('offline'));
   check(q('#review').hidden && !q('#panels img') && !q('iframe'), 'hide stale content when offline');
   dispatchEvent(new Event('online'));

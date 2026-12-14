@@ -59,6 +59,7 @@ function readLink(steps) {
   const slot = hash.get('vis');
   step = Number.isInteger(requested) && steps[requested] ? requested : view.start;
   mode = single() ? 'A' : ['A', 'B', 'slide', 'both'].includes(slot) ? slot : 'both';
+  if (compact.matches && mode === 'both') mode = 'B';
   const x = hash.get('x'), y = hash.get('y');
   const percent = value => /^(?:100|[1-9]?[0-9])$/.test(value);
   if (requested === step && view.variants.some(v => v.slot === slot) && percent(x) && percent(y)) {
@@ -78,7 +79,6 @@ function setup() {
     .toLocaleString('nb-NO', { dateStyle: 'medium', timeStyle: 'short' });
   const steps = view.variants[0].steps;
   if (step === undefined) readLink(steps);
-  if (compact.matches && mode === 'both') mode = 'B';
   $('#steps').replaceChildren();
   $('#steps').hidden = steps.length < 2;
   steps.forEach((name, index) => {
@@ -170,7 +170,10 @@ function render() {
   for (const v of view.variants) {
     const panel = $(`[data-slot="${v.slot}"]`);
     panel.hidden = mode !== 'both' && mode !== v.slot;
-    if (panel.hidden) continue;
+    if (panel.hidden) {
+      panel.querySelector('.pin').hidden = true;
+      continue;
+    }
     const expand = panel.querySelector('.expand'), mark = panel.querySelector('.mark');
     frame(panel.querySelector('img'), v);
     const active = marking === v.slot;
@@ -263,6 +266,18 @@ compact.onchange = () => {
   if (mode === 'both' && compact.matches) mode = 'B';
   render();
 };
+window.addEventListener('hashchange', () => {
+  // A second link to the same result can arrive without a page load.
+  generation++;
+  if (dialog.open) dialog.close();
+  pin = marking = null;
+  step = undefined;
+  if (view) {
+    readLink(view.variants[0].steps);
+    render();
+  }
+  verify();
+});
 window.addEventListener('offline', () => unavailable('Du er frakoblet. Koble til igjen for å bekrefte versjonen.'));
 window.addEventListener('online', () => verify());
 window.addEventListener('pageshow', e => { if (e.persisted) verify(); });
