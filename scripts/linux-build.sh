@@ -1,0 +1,61 @@
+#!/bin/bash
+# Builds and tests Remote Zen for Linux (core/rz-linux, a VNC viewer), and packs
+# the release into dist/remote-zen-<version>-x86_64-linux.tar.gz.
+#   scripts/linux-build.sh                 test + release build + package
+# Rust from rustup (~/.cargo/bin); set CARGO_BUILD_JOBS to limit parallel jobs.
+# Builds into $CARGO_TARGET_DIR (default core/target). Offline after `cargo fetch`.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+ROOT=$PWD
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo --version
+TARGET=${CARGO_TARGET_DIR:-$ROOT/core/target}
+export CARGO_TARGET_DIR=$TARGET
+
+echo "== fetch"
+cargo fetch --locked --manifest-path core/Cargo.toml
+echo "== test rz-linux (session layer against the local test screen) and rz-vnc"
+cargo test --locked --offline --manifest-path core/Cargo.toml -p rz-linux -p rz-vnc -p rz-common
+echo "== release build"
+cargo build --locked --offline --release --manifest-path core/Cargo.toml -p rz-linux --bin remote-zen --example test_screen
+
+VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' core/rz-linux/Cargo.toml | head -1)
+COMMIT=$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
+NAME=remote-zen-$VERSION-x86_64-linux
+STAGE=$(mktemp -d "${TMPDIR:-$HOME/.cache/tmp}/rz-pack.XXXXXX")
+trap 'rm -rf "$STAGE"' EXIT
+mkdir -p "$STAGE/$NAME/bin" "$STAGE/$NAME/share/applications" "$STAGE/$NAME/libexec"
+install -m 755 "$TARGET/release/remote-zen" "$STAGE/$NAME/bin/remote-zen"
+install -m 755 "$TARGET/release/examples/test_screen" "$STAGE/$NAME/libexec/remote-zen-test-screen"
+strip "$STAGE/$NAME/bin/remote-zen" "$STAGE/$NAME/libexec/remote-zen-test-screen"
+cp LICENSE "$STAGE/$NAME/LICENSE"
+cat > "$STAGE/$NAME/share/applications/remote-zen.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Remote Zen
+Comment=VNC desktop viewer
+Exec=remote-zen
+Terminal=false
+Categories=Network;RemoteAccess;
+StartupWMClass=remote-zen
+EOF
+cat > "$STAGE/$NAME/README.txt" <<EOF
+Remote Zen for Linux $VERSION (commit $COMMIT): a VNC desktop viewer on the Remote Zen Rust core.
+
+Run:            bin/remote-zen
+Connect now:    bin/remote-zen --connect HOST[:PORT]  (port 5900 if none)
+Test screen:    libexec/remote-zen-test-screen 120    (prints PORT n, 127.0.0.1 only)
+                bin/remote-zen --connect 127.0.0.1:n
+
+Passwords are typed in the window and kept in memory only. TLS (VeNCrypt) server
+certificates are pinned in \$XDG_DATA_HOME/remote-zen/trust.txt after you accept
+their fingerprint; a changed certificate is refused.
+EOF
+mkdir -p dist
+tar -C "$STAGE" -czf "dist/$NAME.tar.gz" "$NAME"
+echo "== artifact"
+sha256sum "dist/$NAME.tar.gz" "$STAGE/$NAME/bin/remote-zen"
+echo "== dynamic libraries the binary needs (GUI libraries load at run time)"
+ldd "$STAGE/$NAME/bin/remote-zen"
+"$STAGE/$NAME/bin/remote-zen" --version
+echo "BUILD OK dist/$NAME.tar.gz commit $COMMIT"

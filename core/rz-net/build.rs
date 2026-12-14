@@ -22,12 +22,15 @@ fn main() {
     };
     println!("cargo:rustc-link-search=native={}", root.display());
     println!("cargo:rustc-link-lib=static={lib}");
-    let mut fws = vec!["CoreFoundation", "Security", "SystemConfiguration"];
-    if !target.contains("ios") {
-        fws.push("IOKit");
-    }
-    for fw in fws {
-        println!("cargo:rustc-link-lib=framework={fw}");
+    // Frameworks exist only on Apple targets; elsewhere (Linux) linking them is an error.
+    if target.contains("-apple-") {
+        let mut fws = vec!["CoreFoundation", "Security", "SystemConfiguration"];
+        if !target.contains("ios") {
+            fws.push("IOKit");
+        }
+        for fw in fws {
+            println!("cargo:rustc-link-lib=framework={fw}");
+        }
     }
     println!("cargo:rustc-link-lib=resolv");
     println!("cargo:rerun-if-changed={}", root.join(format!("lib{lib}.a")).display());

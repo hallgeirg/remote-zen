@@ -1,0 +1,20 @@
+[package]
+name = "rz-linux"
+version = "0.1.0"
+edition = "2024"
+description = "Remote Zen for Linux: a VNC desktop viewer on the shared Rust core"
+license = "GPL-3.0-only"
+
+[[bin]]
+name = "remote-zen"
+path = "src/main.rs"
+
+[lib]
+name = "rz_linux"
+path = "src/lib.rs"
+
+[dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
+png = "0.17"
+rz-common = { version = "0.1.0", path = "../rz-common" }
+rz-vnc = { version = "0.1.0", path = "../rz-vnc" }
