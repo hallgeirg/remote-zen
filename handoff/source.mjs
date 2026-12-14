@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { statSync, readFileSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
+import { crc32 } from 'node:zlib';
 
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 export const now = () => Math.floor(Date.now() / 1000);
@@ -76,6 +77,17 @@ export function imageInfo(bytes) {
   check(bytes.length >= 45 && bytes.length <= MAX_IMAGE &&
     bytes.subarray(0, 16).toString('hex') === '89504e470d0a1a0a0000000d49484452' &&
     bytes.subarray(-12).toString('hex') === '0000000049454e44ae426082', 'Invalid PNG');
+  let data = false;
+  for (let pos = 8; pos < bytes.length;) {
+    check(pos + 12 <= bytes.length, 'Invalid PNG chunk');
+    const end = pos + 8 + bytes.readUInt32BE(pos);
+    check(end + 4 <= bytes.length && crc32(bytes.subarray(pos + 4, end)) === bytes.readUInt32BE(end), 'Invalid PNG checksum');
+    const type = bytes.toString('ascii', pos + 4, pos + 8);
+    if (type === 'IDAT') data = true;
+    if (type === 'IEND') check(end + 4 === bytes.length, 'Invalid PNG trailer');
+    pos = end + 4;
+  }
+  check(data, 'Missing PNG data');
   const width = bytes.readUInt32BE(16), height = bytes.readUInt32BE(20);
   check(width > 0 && height > 0 && width * height <= 8_000_000, 'Invalid image size');
   return { width, height, hash: sha256(bytes) };

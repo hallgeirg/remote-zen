@@ -1,5 +1,6 @@
 """Off-screen Linux WebKitGTK renderer. Uses a private Unix socket and no desktop."""
 import base64
+from contextlib import contextmanager
 import io
 import json
 import os
@@ -16,25 +17,32 @@ gi.require_version('Gdk', '3.0')
 gi.require_version('WebKit2', '4.1')
 
 
-def render(task):
-    from gi.repository import GLib, Gtk, WebKit2, Gdk
+def window(width, height, scale):
+    from gi.repository import Gdk, Gtk, WebKit2
 
     # Broadway has no physical monitor and can report -1 DPI.
     Gtk.Settings.get_default().set_property('gtk-xft-dpi', 96 * 1024)
     Gdk.Screen.get_default().set_resolution(96.0)
 
-    frames = []
-    errors = []
-    width, height = task['viewport']['width'], task['viewport']['height']
     win = Gtk.OffscreenWindow()
     context = WebKit2.WebContext.new_ephemeral()
     view = WebKit2.WebView.new_with_context(context)
     settings = view.get_settings()
     settings.set_hardware_acceleration_policy(WebKit2.HardwareAccelerationPolicy.NEVER)
     settings.set_enable_page_cache(False)
-    view.set_size_request(width * 2, height * 2)
-    view.set_zoom_level(2)
+    view.set_size_request(width * scale, height * scale)
+    view.set_zoom_level(scale)
     win.add(view)
+    return win, view
+
+
+def render(task):
+    from gi.repository import GLib, Gtk, WebKit2
+
+    frames = []
+    errors = []
+    width, height = task['viewport']['width'], task['viewport']['height']
+    win, view = window(width, height, 2)
 
     def fail(message):
         errors.append(str(message))
@@ -91,8 +99,8 @@ def render(task):
     return frames
 
 
-def main():
-    task = json.load(sys.stdin)
+@contextmanager
+def display_session():
     with tempfile.TemporaryDirectory(prefix='rz-') as tmp:
         sock = Path(tmp) / 'display.sock'
         os.environ.update(GDK_BACKEND='broadway', BROADWAY_DISPLAY=':1', XDG_RUNTIME_DIR=tmp)
@@ -103,10 +111,11 @@ def main():
                     if display.poll() is not None or time.monotonic() > deadline:
                         raise RuntimeError('Private off-screen display unavailable')
                     time.sleep(0.01)
-                print(json.dumps(render(task)))
+                yield
             finally:
                 display.terminate()
 
 
 if __name__ == '__main__':
-    main()
+    with display_session():
+        print(json.dumps(render(json.load(sys.stdin))))
