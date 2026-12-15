@@ -2,16 +2,22 @@ import XCTest
 
 final class DesktopZoomUITests: XCTestCase {
     @MainActor
-    func testPinchPanResumeAndFit() throws {
+    private func openDesktop(sideKeys: Bool = true, fullScreen: Bool = false) -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchEnvironment["RZ_AUTOTEST"] = "testscreen"
         app.launchEnvironment["RZ_AUTOTEST_KIND"] = "desktop"
-        app.launchArguments = ["-showSideKeys", "YES", "-desktopFullScreen", "NO"]
+        app.launchArguments = ["-showSideKeys", sideKeys ? "YES" : "NO",
+                               "-desktopFullScreen", fullScreen ? "YES" : "NO"]
         app.launch()
+        XCTAssertTrue(app.buttons["Zoom Desktop"].waitForExistence(timeout: 20))
+        return app
+    }
 
+    @MainActor
+    func testPinchPanResumeAndFit() throws {
+        let app = openDesktop()
         let zoom = app.buttons["Zoom Desktop"]
-        XCTAssertTrue(zoom.waitForExistence(timeout: 20))
         capture(app, "Fit")
         zoom.tap()
         let area = app.otherElements["Zoom Area"]
@@ -27,6 +33,8 @@ final class DesktopZoomUITests: XCTestCase {
         app.buttons["Done"].tap()
         XCTAssertFalse(area.exists)
         capture(app, "Control while zoomed")
+        // Only now should a tap move the test screen's white marker.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.7, dy: 0.6)).tap()
         zoom.tap()
         XCTAssertEqual(app.staticTexts["Zoom"].value as? String, level)
         area.pinch(withScale: 0.6, velocity: -2)
@@ -37,6 +45,35 @@ final class DesktopZoomUITests: XCTestCase {
         capture(app, "Back to fit")
         zoom.tap()
         XCTAssertFalse(out.isEnabled)
+    }
+
+    @MainActor
+    func testZoomInFullScreenAndLandscape() throws {
+        let app = openDesktop(fullScreen: true)
+        app.buttons["Zoom Desktop"].tap()
+        let plus = app.buttons["Zoom In"]
+        XCTAssertTrue(plus.isHittable)
+        plus.tap()
+        let level = try XCTUnwrap(app.staticTexts["Zoom"].value as? String)
+        capture(app, "Full screen")
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
+        XCTAssertEqual(app.staticTexts["Zoom"].value as? String, level)
+        capture(app, "Landscape")
+        app.otherElements["Zoom Area"].swipeUp()
+        app.buttons["Done"].tap()
+        XCTAssertTrue(app.buttons["Zoom Desktop"].isHittable)
+    }
+
+    @MainActor
+    func testZoomFromToolbarWhenSideKeysAreHidden() {
+        let app = openDesktop(sideKeys: false)
+        app.buttons["Zoom Desktop"].tap()
+        app.buttons["Zoom In"].tap()
+        XCTAssertTrue(app.buttons["Zoom Out"].isEnabled)
+        capture(app, "No side bar")
+        app.buttons["Fit Desktop"].tap()
+        XCTAssertFalse(app.otherElements["Zoom Area"].exists)
     }
 
     @MainActor
