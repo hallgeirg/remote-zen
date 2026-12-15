@@ -1,57 +1,66 @@
 #if os(iOS)
 import SwiftUI
 
-/// Lives above the Metal view only in zoom mode. Neither recognizer shares
-/// touches with the remote trackpad, mouse buttons or scroll wheel.
-struct DesktopZoom: View {
+/// The picture and the local gestures share the same bounds, even in full
+/// screen. Only the buttons need to stay clear of the camera and status bar.
+struct ZoomableDesktop: View {
     let controller: DesktopController
-    let done: () -> Void
+    let active: Bool
+    let immersive: Bool
+    @Binding var adjustingZoom: Bool
     @State private var scale: CGFloat = 1
 
     private var desktop: DesktopMTKView? { controller.view as? DesktopMTKView }
 
     var body: some View {
-        ZoomSurface { factor, start, end in
-            adjust(by: factor, from: start, to: end)
-        }
-        .onAppear { scale = desktop?.viewport.scale ?? 1 }
-        .overlay(alignment: .top) {
-            VStack(spacing: 4) {
-                HStack(spacing: 0) {
-                    step("Zoom Out", "minus", by: 0.5).disabled(scale <= 1)
-                    Text("\(scale, specifier: "%.1f")×")
-                        .monospacedDigit()
-                        .frame(minWidth: 44)
-                        .accessibilityLabel("Zoom")
-                        .accessibilityValue("\(scale, specifier: "%.1f") times")
-                    step("Zoom In", "plus", by: 2).disabled(scale >= DesktopViewport.maximumScale)
-                    Divider().frame(height: 20)
-                    Button {
-                        desktop?.fitDesktop()
-                        done()
-                    } label: {
-                        Text("Fit").frame(minWidth: 48, minHeight: 44).contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("Fit Desktop")
-                    Button(action: done) {
-                        Text("Done").fontWeight(.semibold)
-                            .frame(minWidth: 54, minHeight: 44).contentShape(Rectangle())
-                    }
-                    .accessibilityHint("Resume control at this zoom level")
+        ZStack(alignment: .top) {
+            DesktopHostView(controller: controller, active: active, adjustingZoom: adjustingZoom)
+                .overlay {
+                    if adjustingZoom { ZoomSurface(adjust: adjust) }
                 }
-                .font(.subheadline)
-                .padding(.horizontal, 5)
-                .background(.regularMaterial, in: Capsule())
-                if scale == 1 {
-                    Text("Pinch to zoom · Drag to pan")
-                        .font(.caption)
-                        .padding(.horizontal, 10).padding(.vertical, 5)
-                        .background(.regularMaterial, in: Capsule())
-                        .allowsHitTesting(false)
-                }
+                .ignoresSafeArea(edges: immersive ? .all : [.bottom, .trailing])
+            if adjustingZoom {
+                controls.onAppear { scale = desktop?.viewport.scale ?? 1 }
             }
-            .padding(.top, 8)
         }
+    }
+
+    private var controls: some View {
+        VStack(spacing: 4) {
+            HStack(spacing: 0) {
+                step("Zoom Out", "minus", by: 0.5).disabled(scale <= 1)
+                Text("\(scale, specifier: "%.1f")×")
+                    .monospacedDigit()
+                    .frame(minWidth: 44)
+                    .accessibilityLabel("Zoom")
+                    .accessibilityValue("\(scale, specifier: "%.1f") times")
+                step("Zoom In", "plus", by: 2).disabled(scale >= DesktopViewport.maximumScale)
+                Divider().frame(height: 20)
+                Button {
+                    desktop?.fitDesktop()
+                    adjustingZoom = false
+                } label: {
+                    Text("Fit").frame(minWidth: 48, minHeight: 44).contentShape(Rectangle())
+                }
+                .accessibilityLabel("Fit Desktop")
+                Button { adjustingZoom = false } label: {
+                    Text("Done").fontWeight(.semibold)
+                        .frame(minWidth: 54, minHeight: 44).contentShape(Rectangle())
+                }
+                .accessibilityHint("Resume control at this zoom level")
+            }
+            .font(.subheadline)
+            .padding(.horizontal, 5)
+            .background(.regularMaterial, in: Capsule())
+            if scale == 1 {
+                Text("Pinch to zoom · Drag to pan")
+                    .font(.caption)
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .background(.regularMaterial, in: Capsule())
+                    .allowsHitTesting(false)
+            }
+        }
+        .padding(.top, 8)
     }
 
     private func step(_ title: String, _ icon: String, by factor: CGFloat) -> some View {
@@ -72,6 +81,8 @@ struct DesktopZoom: View {
     }
 }
 
+/// A sibling of the disabled Metal view. The recognizers never share touches
+/// with the remote trackpad, mouse buttons or scroll wheel.
 private struct ZoomSurface: UIViewRepresentable {
     let adjust: (CGFloat, CGPoint, CGPoint) -> Void
 

@@ -807,13 +807,7 @@ private struct SessionBody: View {
             HStack(spacing: 0) {
                 if showSideKeys || immersive { SideKeys(controller: c, session: session, immersive: immersive, onShowControls: showControls) }
                 #if os(iOS)
-                DesktopHostView(controller: c, active: active, adjustingZoom: session.adjustingZoom)
-                    .overlay {
-                        if session.adjustingZoom {
-                            DesktopZoom(controller: c) { session.adjustingZoom = false }
-                        }
-                    }
-                    .ignoresSafeArea(edges: immersive ? .all : [.bottom, .trailing])
+                ZoomableDesktop(controller: c, active: active, immersive: immersive, adjustingZoom: $session.adjustingZoom)
                 #else
                 DesktopHostView(controller: c, active: active)
                     .ignoresSafeArea(edges: [.bottom, .trailing])
