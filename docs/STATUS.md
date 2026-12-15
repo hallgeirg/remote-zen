@@ -37,6 +37,7 @@ M1 (terminal), M2 (VNC) and M3 (RDP) are built in the Rust core and wired into o
 - **Each host has two big buttons: Terminal and Desktop.**
   - Terminal uses SwiftTerm (1.11). Its output passes through `KittyKeyFilter`, which drops the kitty keyboard protocol's `CSI <>=? … u` sequences: SwiftTerm 1.11 took them for "restore cursor" and scrambled the screen (seen with Claude Code's installer; replayed headlessly and fixed). SwiftTerm 1.99 handles them itself, but it's a large rewrite. Copy and paste use this device's shortcuts: Cmd+C copies the selection, Cmd+V pastes, Cmd+A selects all (Mac, and iPad with a keyboard); Ctrl+C still goes to the shell. Mac also has a right-click menu; touch uses SwiftTerm's own menu. Links (OSC 8) open in the default browser with a plain click or tap (http, https and mailto only); SwiftTerm alone needed Cmd+click. The pointer shows what a click does: on the Mac a pointing hand over a link, the text beam over text and the arrow over anything on top of the terminal (SwiftTerm's own cursor rect gives the text beam everywhere and can't be overridden, so a tracking area of our own sets the cursor, using a hit test to tell the terminal from overlays); on iPad with a trackpad a highlight around the link and a text beam elsewhere (`UIPointerInteraction`). Programs on the remote side that want to open a browser (`gh auth login`, `gcloud auth login`, Python's `webbrowser`) get one: on connect the core writes a small helper to `~/.cache/remote-zen/browser` over an exec channel and starts the login shell with `BROWSER` pointing at it (`exec sh -c '… exec "$SHELL" -l'`; plain shell where `sh` is missing, e.g. Windows). The helper sends the link back as OSC 7701 (wrapped for tmux), `OpenLinkFilter` takes it out of the output, and a banner offers **Open** (http/https only; never opened without a click). Trade-off: sshd's "Last login" line no longer shows, as with `ssh host -t cmd`.
   - Desktop uses a Metal view, with mouse, scroll, keyboard and modifier keys on the Mac, and touch, gestures and a keyboard toggle on iPad and iPhone.
+  - **Zoom Desktop** on iPhone and iPad: tap the magnifying glass in the side bar (or the toolbar if the bar is hidden). Spread two fingers to zoom in, pinch to zoom out, and drag to pan. The + and − buttons zoom around the centre. **Done** keeps the view and returns to remote control. **Fit** restores the whole desktop and returns to control. Zoom is local to each session, up to 8×. Two-finger scrolling works as usual outside zoom mode.
 - **Login prompt.**
   - Passwords are kept in the Keychain if you tick Remember.
   - A wrong password sends you back to the prompt, and the saved password is deleted.
@@ -57,6 +58,8 @@ cd apple && xcodegen && open RemoteZen.xcodeproj
 cd core && cargo test                 # unit + fake-server tests
 eval "$(scripts/test-sshd.sh)" && (cd core && cargo test -p rz-ssh)   # SSH against a throwaway sshd
 scripts/smoke-ffi.sh                  # Swift ↔ Rust, headless
+# After generating the project, use an available iPhone simulator for viewport and gesture tests.
+xcodebuild test -project apple/RemoteZen.xcodeproj -scheme DesktopZoomTests -destination 'platform=iOS Simulator,name=iPhone 17'
 ```
 
 ## TestFlight

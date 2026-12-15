@@ -18,8 +18,8 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
     /// The session's own view (keyboard focus on iPad); Separate Windows adds more.
     weak var view: MTKView?
     private let views = NSHashTable<MTKView>.weakObjects()
-    /// Separate Windows: the part of the remote picture (pixels) the session's own view
-    /// shows; nil: all of it. Views in the other windows carry their own.
+    /// Pixels shown by the session's own view (Separate Windows on Mac, zoom on
+    /// iOS). Other windows carry their own crop. Nil shows the whole desktop.
     var primaryCrop: CGRect? { didSet { redraw() } }
 
     private let device = MTLCreateSystemDefaultDevice()!
@@ -639,6 +639,42 @@ final class DesktopMTKView: MTKView, UIKeyInput {
     private let drop = FileDrop()
     weak var controller: DesktopController?
     private var lastTouch = CGPoint.zero
+    private(set) var viewport = DesktopViewport()
+
+    /// The zoom surface takes over touch input. Stop a previous flick, and
+    /// release a drag before disabling the trackpad for the duration.
+    var adjustingZoom = false {
+        didSet {
+            guard oldValue != adjustingZoom else { return }
+            if adjustingZoom {
+                scroller.stop()
+                if let c = controller, c.buttons != 0 {
+                    c.buttons = 0
+                    if trackpad, let p = currentCursor() { c.pointer(remote: p) }
+                    else { c.pointer(at: lastTouch, in: bounds.size) }
+                }
+            }
+            isUserInteractionEnabled = !adjustingZoom
+            placeCursor()
+        }
+    }
+
+    func adjustZoom(by factor: CGFloat, from start: CGPoint, to end: CGPoint) {
+        guard let c = controller else { return }
+        viewport.adjust(by: factor, from: start, to: end, in: bounds.size, remote: c.remoteSize)
+        updateCrop()
+    }
+
+    func fitDesktop() {
+        viewport = DesktopViewport()
+        updateCrop()
+    }
+
+    private func updateCrop() {
+        guard let c = controller else { return }
+        let crop = viewport.crop(in: bounds.size, remote: c.remoteSize)
+        if c.primaryCrop != crop { c.primaryCrop = crop }
+    }
 
     override var canBecomeFirstResponder: Bool { true }
 
@@ -805,7 +841,11 @@ final class DesktopMTKView: MTKView, UIKeyInput {
     }
 
     private func placeCursor() {
-        guard trackpad, let c = controller, let p = currentCursor() else { cursorView.isHidden = true; return }
+        guard trackpad, !adjustingZoom, let c = controller else { cursorView.isHidden = true; return }
+        // If the previous pointer is off screen, start in the visible area.
+        // The remote machine only receives its position on the next input.
+        if let cursor, !c.crop(for: self).contains(cursor) { self.cursor = nil }
+        guard let p = currentCursor() else { cursorView.isHidden = true; return }
         let v = c.viewPoint(p, in: bounds.size, from: self)
         cursorView.isHidden = false
         cursorView.frame.origin = CGPoint(x: v.x - 1, y: v.y - 1)
@@ -814,6 +854,7 @@ final class DesktopMTKView: MTKView, UIKeyInput {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        updateCrop()
         if trackpad { placeCursor() }
     }
 
@@ -883,6 +924,7 @@ final class DesktopMTKView: MTKView, UIKeyInput {
 struct DesktopHostView: UIViewRepresentable {
     let controller: DesktopController
     var active = true
+    var adjustingZoom = false
     func makeUIView(context: Context) -> DesktopMTKView {
         let v = DesktopMTKView(frame: .zero)
         v.controller = controller
@@ -893,6 +935,7 @@ struct DesktopHostView: UIViewRepresentable {
     func makeCoordinator() -> ActiveState { ActiveState() }
     func updateUIView(_ v: DesktopMTKView, context: Context) {
         v.isHidden = !active
+        v.adjustingZoom = adjustingZoom
         if !active && context.coordinator.wasActive { _ = v.resignFirstResponder() }
         context.coordinator.wasActive = active
     }

@@ -63,3 +63,27 @@ targets:
         "ARCHS[sdk=iphonesimulator*]": arm64
         ENABLE_HARDENED_RUNTIME: YES
         "OTHER_LDFLAGS[sdk=macosx*]": [-lresolv, -lz, -framework, IOKit]
+
+  DesktopZoomTests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - ZoomTests
+      - App/DesktopViewport.swift
+    dependencies:
+      - target: RemoteZen
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.0"
+        TEST_TARGET_NAME: RemoteZen
+        PRODUCT_BUNDLE_IDENTIFIER: no.erlingowe.remotezen.zoomtests
+schemes:
+  DesktopZoomTests:
+    build:
+      targets:
+        RemoteZen: all
+        DesktopZoomTests: [test]
+    test:
+      targets:
+        - DesktopZoomTests
