@@ -18,7 +18,6 @@ final class DesktopZoomUITests: XCTestCase {
     func testPinchPanResumeAndFit() throws {
         let app = openDesktop()
         let zoom = app.buttons["Zoom Desktop"]
-        capture("Fit")
         zoom.tap()
         let area = app.otherElements["Zoom Area"]
         XCTAssertTrue(area.waitForExistence(timeout: 5))

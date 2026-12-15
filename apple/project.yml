@@ -78,7 +78,12 @@ targets:
         SWIFT_VERSION: "5.0"
         TEST_TARGET_NAME: RemoteZen
         PRODUCT_BUNDLE_IDENTIFIER: no.erlingowe.remotezen.zoomtests
+# Keep the app scheme used by both platform builds when adding the test scheme.
 schemes:
+  RemoteZen:
+    build:
+      targets:
+        RemoteZen: all
   DesktopZoomTests:
     build:
       targets:
