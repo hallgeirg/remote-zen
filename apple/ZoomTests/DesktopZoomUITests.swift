@@ -56,11 +56,18 @@ final class DesktopZoomUITests: XCTestCase {
         plus.tap()
         let level = try XCTUnwrap(app.staticTexts["Zoom"].value as? String)
         capture(app, "Full screen")
+        let area = app.otherElements["Zoom Area"]
         XCUIDevice.shared.orientation = .landscapeLeft
         defer { XCUIDevice.shared.orientation = .portrait }
+        let rotated = expectation(for: NSPredicate { object, _ in
+            guard let frame = (object as? XCUIElement)?.frame else { return false }
+            return frame.width > frame.height
+        }, evaluatedWith: area)
+        wait(for: [rotated], timeout: 8)
+        XCTAssertTrue(plus.isHittable)
         XCTAssertEqual(app.staticTexts["Zoom"].value as? String, level)
+        area.swipeUp()
         capture(app, "Landscape")
-        app.otherElements["Zoom Area"].swipeUp()
         app.buttons["Done"].tap()
         XCTAssertTrue(app.buttons["Zoom Desktop"].isHittable)
     }
