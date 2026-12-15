@@ -18,21 +18,21 @@ final class DesktopZoomUITests: XCTestCase {
     func testPinchPanResumeAndFit() throws {
         let app = openDesktop()
         let zoom = app.buttons["Zoom Desktop"]
-        capture(app, "Fit")
+        capture("Fit")
         zoom.tap()
         let area = app.otherElements["Zoom Area"]
         XCTAssertTrue(area.waitForExistence(timeout: 5))
         let out = app.buttons["Zoom Out"]
         XCTAssertFalse(out.isEnabled)
-        capture(app, "Zoom controls")
+        capture("Zoom controls")
         area.pinch(withScale: 2.5, velocity: 3)
         XCTAssertTrue(out.isEnabled)
         area.swipeLeft()
-        capture(app, "Panned")
+        capture("Panned")
         let level = try XCTUnwrap(app.staticTexts["Zoom"].value as? String)
         app.buttons["Done"].tap()
         XCTAssertFalse(area.exists)
-        capture(app, "Control while zoomed")
+        capture("Control while zoomed")
         // Only now should a tap move the test screen's white marker.
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.7, dy: 0.6)).tap()
         zoom.tap()
@@ -42,7 +42,7 @@ final class DesktopZoomUITests: XCTestCase {
         app.buttons["Zoom In"].tap()
         app.buttons["Fit Desktop"].tap()
         XCTAssertFalse(area.exists)
-        capture(app, "Back to fit")
+        capture("Back to fit")
         zoom.tap()
         XCTAssertFalse(out.isEnabled)
     }
@@ -55,7 +55,7 @@ final class DesktopZoomUITests: XCTestCase {
         XCTAssertTrue(plus.isHittable)
         plus.tap()
         let level = try XCTUnwrap(app.staticTexts["Zoom"].value as? String)
-        capture(app, "Full screen")
+        capture("Full screen")
         let area = app.otherElements["Zoom Area"]
         XCUIDevice.shared.orientation = .landscapeLeft
         defer { XCUIDevice.shared.orientation = .portrait }
@@ -67,7 +67,7 @@ final class DesktopZoomUITests: XCTestCase {
         XCTAssertTrue(plus.isHittable)
         XCTAssertEqual(app.staticTexts["Zoom"].value as? String, level)
         area.swipeUp()
-        capture(app, "Landscape")
+        capture("Landscape")
         app.buttons["Done"].tap()
         XCTAssertTrue(app.buttons["Zoom Desktop"].isHittable)
     }
@@ -78,14 +78,15 @@ final class DesktopZoomUITests: XCTestCase {
         app.buttons["Zoom Desktop"].tap()
         app.buttons["Zoom In"].tap()
         XCTAssertTrue(app.buttons["Zoom Out"].isEnabled)
-        capture(app, "No side bar")
+        capture("No side bar")
         app.buttons["Fit Desktop"].tap()
         XCTAssertFalse(app.otherElements["Zoom Area"].exists)
     }
 
     @MainActor
-    private func capture(_ app: XCUIApplication, _ name: String) {
-        let attachment = XCTAttachment(screenshot: app.screenshot())
+    private func capture(_ name: String) {
+        // The application screenshot can clip a landscape window to portrait bounds.
+        let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         attachment.name = name
         attachment.lifetime = .keepAlways
         add(attachment)

@@ -21,6 +21,10 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
     /// Pixels shown by the session's own view (Separate Windows on Mac, zoom on
     /// iOS). Other windows carry their own crop. Nil shows the whole desktop.
     var primaryCrop: CGRect? { didSet { redraw() } }
+    #if os(iOS)
+    /// Belongs to the session even when SwiftUI replaces the Metal view.
+    var viewport = DesktopViewport()
+    #endif
 
     private let device = MTLCreateSystemDefaultDevice()!
     private lazy var queue = device.makeCommandQueue()!
@@ -639,7 +643,6 @@ final class DesktopMTKView: MTKView, UIKeyInput {
     private let drop = FileDrop()
     weak var controller: DesktopController?
     private var lastTouch = CGPoint.zero
-    private(set) var viewport = DesktopViewport()
 
     /// The zoom surface takes over touch input. Stop a previous flick, and
     /// release a drag before disabling the trackpad for the duration.
@@ -661,18 +664,18 @@ final class DesktopMTKView: MTKView, UIKeyInput {
 
     func adjustZoom(by factor: CGFloat, from start: CGPoint, to end: CGPoint) {
         guard let c = controller else { return }
-        viewport.adjust(by: factor, from: start, to: end, in: bounds.size, remote: c.remoteSize)
+        c.viewport.adjust(by: factor, from: start, to: end, in: bounds.size, remote: c.remoteSize)
         updateCrop()
     }
 
     func fitDesktop() {
-        viewport = DesktopViewport()
+        controller?.viewport = DesktopViewport()
         updateCrop()
     }
 
     private func updateCrop() {
         guard let c = controller else { return }
-        let crop = viewport.crop(in: bounds.size, remote: c.remoteSize)
+        let crop = c.viewport.crop(in: bounds.size, remote: c.remoteSize)
         if c.primaryCrop != crop { c.primaryCrop = crop }
     }
 

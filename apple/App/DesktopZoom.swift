@@ -20,7 +20,7 @@ struct ZoomableDesktop: View {
                 }
                 .ignoresSafeArea(edges: immersive ? .all : [.bottom, .trailing])
             if adjustingZoom {
-                controls.onAppear { scale = desktop?.viewport.scale ?? 1 }
+                controls.onAppear { scale = controller.viewport.scale }
             }
         }
     }
@@ -77,7 +77,7 @@ struct ZoomableDesktop: View {
     private func adjust(by factor: CGFloat, from start: CGPoint, to end: CGPoint) {
         guard let v = desktop else { return }
         v.adjustZoom(by: factor, from: start, to: end)
-        scale = v.viewport.scale
+        scale = controller.viewport.scale
     }
 }
 
