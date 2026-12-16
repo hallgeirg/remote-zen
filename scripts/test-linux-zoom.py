@@ -14,22 +14,6 @@ def sway(*args):
     return json.loads(subprocess.check_output(["swaymsg", "-r", *args], timeout=4))
 
 
-def cursor(*args):
-    result = sway("seat", "seat0", "cursor", *map(str, args))
-    if not result or not all(row["success"] for row in result):
-        raise RuntimeError("Private seat command failed")
-
-
-def move(x, y):
-    cursor("set", x, y)
-
-
-def click(x, y):
-    move(x, y)
-    cursor("press", "button1")
-    cursor("release", "button1")
-
-
 def capture():
     ppm = subprocess.check_output(["grim", "-o", "HEADLESS-1", "-t", "ppm", "-"], timeout=4)
     header, w, h, maximum, data = ppm.split(None, 4)
@@ -72,20 +56,34 @@ def near(point, x, y, tolerance=16):
     return point is not None and abs(point[0]-x) < tolerance and abs(point[1]-y) < tolerance
 
 
-def exercise():
+def exercise(seat):
+    def send(command):
+        seat.stdin.write(f"{command}\n".encode())
+        seat.stdin.flush()
+        if seat.stdout.readline() != b"ok\n":
+            raise RuntimeError("Private seat command failed")
+
+    def move(x, y):
+        send(f"move {x} {y}")
+
+    def click(x, y):
+        move(x, y)
+        send("down")
+        send("up")
+
     check("initial fit", lambda step, _: 133 <= step <= 138)
     move(550, 330)
     check("pointer at fit", lambda _, p: near(p, 550, 330))
     click(215, 13)  # +
     check("2x zoom", lambda step, p: 267 <= step <= 274 and near(p, 550, 266))
     move(420, 430)
-    cursor("press", "button1")
+    send("down")
     capture()
     move(441, 449)
     capture()
     move(500, 490)
     check("local pan without remote input", lambda step, p: step > 250 and near(p, 620, 317, 20))
-    cursor("release", "button1")
+    send("up")
     click(134, 13)  # Done
     move(460, 240)
     check("remote pointer at 2x after pan", lambda step, p: step > 250 and near(p, 460, 240))
@@ -111,7 +109,7 @@ def headless_seat(home):
             while not any(s["name"] == "seat0" and s["capabilities"] & 3 == 3 for s in sway("-t", "get_seats")):
                 if keyboard.poll() is not None or time.monotonic() >= deadline:
                     raise RuntimeError("Missing virtual pointer or keyboard")
-            yield
+            yield seat
         finally:
             keyboard.terminate()
             seat.stdin.close()
@@ -125,14 +123,14 @@ def main():
         raise SystemExit("Requires a disposable private compositor")
     assert [o["name"] for o in sway("-t", "get_outputs")] == ["HEADLESS-1"]
     package = Path(sys.argv[1])
-    with headless_seat(home), subprocess.Popen([package / "libexec/remote-zen-test-screen", "90"],
+    with headless_seat(home) as seat, subprocess.Popen([package / "libexec/remote-zen-test-screen", "90"],
                           stdout=subprocess.PIPE, text=True) as server:
         try:
             label, port = server.stdout.readline().split()
             assert label == "PORT" and 0 < int(port) <= 65535
             with subprocess.Popen([package / "bin/remote-zen", "--connect", f"127.0.0.1:{port}"]) as client:
                 try:
-                    exercise()
+                    exercise(seat)
                 finally:
                     client.terminate()
         finally:
