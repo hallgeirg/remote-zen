@@ -19,6 +19,8 @@ cargo test --locked --offline --manifest-path core/Cargo.toml -p rz-linux -p rz-
 echo "== release build"
 cargo build --locked --offline --release --manifest-path core/Cargo.toml -p rz-linux --bin remote-zen --example test_screen
 
+cargo build --locked --offline --release --manifest-path core/Cargo.toml -p rz-sync --bin mobile-relay
+
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' core/rz-linux/Cargo.toml | head -1)
 COMMIT=$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
 NAME=remote-zen-$VERSION-x86_64-linux
@@ -27,7 +29,8 @@ trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/$NAME/bin" "$STAGE/$NAME/share/applications" "$STAGE/$NAME/libexec"
 install -m 755 "$TARGET/release/remote-zen" "$STAGE/$NAME/bin/remote-zen"
 install -m 755 "$TARGET/release/examples/test_screen" "$STAGE/$NAME/libexec/remote-zen-test-screen"
-strip "$STAGE/$NAME/bin/remote-zen" "$STAGE/$NAME/libexec/remote-zen-test-screen"
+install -m 755 "$TARGET/release/mobile-relay" "$STAGE/$NAME/libexec/mobile-relay"
+strip "$STAGE/$NAME/libexec/mobile-relay" "$STAGE/$NAME/bin/remote-zen" "$STAGE/$NAME/libexec/remote-zen-test-screen"
 install -Dm644 apple/Mobilzoom.svg "$STAGE/$NAME/share/icons/hicolor/scalable/apps/mobilzoom.svg"
 cp LICENSE "$STAGE/$NAME/LICENSE"
 cat > "$STAGE/$NAME/share/applications/remote-zen.desktop" <<EOF

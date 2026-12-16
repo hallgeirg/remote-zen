@@ -360,3 +360,236 @@ fn transport_fixture_uses_the_same_authenticated_slots() {
         "371be7dc759602c366e8af954a4d686faccdb151f188eed118c2e6a7ba118205.rz"
     );
 }
+
+struct Paired {
+    fleet: Fleet,
+    relay_dir: TempDir,
+    phone_ip: std::net::Ipv4Addr,
+}
+
+impl Paired {
+    fn new(mut fleet: Fleet) -> Self {
+        let relay_dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(relay_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        phone::init_relay(relay_dir.path()).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        phone::prepare_phone(root.path()).unwrap();
+        let key = Device::generate();
+        let device = Device::load(&key).unwrap();
+        let ip = "100.64.1.2".parse().unwrap();
+        phone::identify(root.path(), &device, "phone", ip).unwrap();
+        let pairing = phone::Pairing {
+            version: 2,
+            phone_key: device.public_key(),
+            relay_key: fs::read_to_string(relay_dir.path().join("transport.pub")).unwrap(),
+            phone_node: "phone".into(),
+            phone_ip: ip,
+            hub_ip: "100.64.1.1".parse().unwrap(),
+        };
+        for dir in &fleet.roots {
+            vault::atomic(
+                &dir.path().join("paired-phone.json"),
+                &serde_json::to_vec(&pairing).unwrap(),
+            )
+            .unwrap();
+        }
+        let invite = serde_json::json!({"group":fleet.open(0).group,"phone":pairing});
+        vault::atomic(
+            &root.path().join("invite.json"),
+            &serde_json::to_vec(&invite).unwrap(),
+        )
+        .unwrap();
+        assert!(phone::accept(root.path(), &device, "other", ip).is_err());
+        assert!(!root.path().join("group.json").exists());
+        phone::accept(root.path(), &device, "phone", ip).unwrap();
+        fleet.keys.push(key);
+        fleet.roots.push(root);
+        Self {
+            fleet,
+            relay_dir,
+            phone_ip: ip,
+        }
+    }
+
+    fn client(&self) -> phone::Client {
+        phone::Client::open(
+            self.fleet.roots[COUNT].path(),
+            Device::load(&self.fleet.keys[COUNT]).unwrap(),
+            "phone",
+            self.phone_ip,
+        )
+        .unwrap()
+    }
+
+    fn relay(&self) -> phone::Relay {
+        phone::Relay::open(self.fleet.roots[0].path(), self.relay_dir.path()).unwrap()
+    }
+
+    fn exchange(&self) -> phone::Counts {
+        let (mut a, mut b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let relay = self.relay();
+        let ip = self.phone_ip;
+        let handle = std::thread::spawn(move || relay.exchange(&mut b, ip).unwrap());
+        let client = self.client().exchange(&mut a).unwrap();
+        let server = handle.join().unwrap();
+        assert_eq!(client.sent, server.received);
+        assert_eq!(client.received, server.sent);
+        client
+    }
+}
+
+#[test]
+fn five_desktops_and_one_phone_converge_through_a_blind_relay() {
+    let mut fleet = Fleet::new();
+    // A saved value in v1 must still be usable if the update is rolled back.
+    fleet.refresh(0, Some("v1"));
+    let previous = fleet.open(0).path(&fleet.scope, 0, 0).0;
+    let previous_bytes = fs::read(&previous).unwrap();
+    let scopes: Vec<_> = fleet.open(0).members().iter().map(Member::scope).collect();
+    for scope in scopes {
+        fleet.scope = scope;
+        fleet.refresh(0, Some("v1"));
+    }
+    let pair = Paired::new(fleet);
+    let f = &pair.fleet;
+    for scope in f.open(0).members().iter().map(Member::scope) {
+        f.open(0)
+            .sync(&scope, Some(login("v1")), Action::Refresh)
+            .unwrap();
+    }
+    assert_eq!(fs::read(previous).unwrap(), previous_bytes);
+    assert_eq!(pair.exchange().received, 5);
+    for scope in f.open(COUNT).members().iter().map(Member::scope) {
+        let applied = f
+            .open(COUNT)
+            .sync(&scope, None, Action::Refresh)
+            .unwrap()
+            .apply;
+        assert!(applied == Some(login("v1")));
+        f.open(COUNT)
+            .sync(&scope, applied, Action::Refresh)
+            .unwrap();
+    }
+    f.open(COUNT)
+        .sync(&f.scope, Some(login("phone-change")), Action::Saved)
+        .unwrap();
+    assert_eq!(pair.exchange().sent, 5);
+    // Ordinary desktop transport forwards only the file addressed to each recipient.
+    for i in 1..COUNT {
+        for sender in [0, COUNT] {
+            let src = f.open(0).path(&f.scope, sender, i).0;
+            let dest = f.open(i).path(&f.scope, sender, i).0;
+            fs::copy(src, dest).unwrap();
+        }
+        assert!(f.refresh(i, None).apply == Some(login("phone-change")));
+    }
+    assert!(f.refresh(0, Some("v1")).apply == Some(login("phone-change")));
+    let phone_scope = scope("phone", 5900);
+    assert!(f.open(0).sync(&phone_scope, None, Action::Refresh).is_err());
+}
+
+#[test]
+fn pairing_keeps_phone_conflicts_and_resolves_only_a_displayed_version() {
+    let pair = Paired::new(Fleet::new());
+    let f = &pair.fleet;
+    f.refresh(0, Some("computer"));
+    f.refresh(COUNT, Some("other"));
+    pair.exchange();
+    let conflict = f.refresh(0, Some("computer"));
+    assert_eq!(conflict.choices.len(), 2);
+    let theirs = conflict
+        .choices
+        .iter()
+        .find(|c| c.source == "iPhone")
+        .unwrap();
+    assert!(conflict.apply.is_none());
+    let second = f.refresh(COUNT, Some("other"));
+    assert_eq!(second.choices.len(), 2);
+    assert!(second.apply.is_none());
+    let result = f
+        .open(0)
+        .sync(
+            &f.scope,
+            Some(login("computer")),
+            Action::Choose(theirs.token.clone()),
+        )
+        .unwrap();
+    assert!(result.apply == Some(login("other")));
+    pair.exchange();
+    assert!(f.refresh(COUNT, Some("other")).choices.is_empty());
+}
+
+#[test]
+fn paired_group_preserves_a_local_pause_and_rejects_downgrade() {
+    let f = Fleet::new();
+    f.refresh(0, Some("local"));
+    f.open(0).sync(&f.scope, None, Action::Pause).unwrap();
+    let pair = Paired::new(f);
+    let f = &pair.fleet;
+    f.refresh(COUNT, Some("phone"));
+    pair.exchange();
+    let paused = f.refresh(0, None);
+    assert!(paused.paused && paused.apply.is_none());
+    assert!(f.refresh(0, None).paused);
+    fs::remove_file(f.roots[0].path().join("paired-phone.json")).unwrap();
+    assert!(matches!(
+        Replica::open(f.roots[0].path(), Device::load(&f.keys[0]).unwrap()),
+        Err(Error::Identity)
+    ));
+}
+
+#[test]
+fn relay_refuses_unknown_devices_and_oversized_or_unauthenticated_frames() {
+    use std::io::Cursor;
+    let pair = Paired::new(Fleet::new());
+    let phone = &pair.fleet.roots[COUNT];
+    let private = &pair.fleet.keys[COUNT];
+    assert!(
+        phone::Client::open(
+            phone.path(),
+            Device::load(private).unwrap(),
+            "wrong",
+            pair.phone_ip
+        )
+        .is_err()
+    );
+    assert!(
+        phone::Client::open(
+            phone.path(),
+            Device::load(private).unwrap(),
+            "phone",
+            "192.168.0.2".parse().unwrap()
+        )
+        .is_err()
+    );
+    let hub = &pair.fleet.roots[0];
+    assert!(phone::Relay::open(pair.fleet.roots[1].path(), pair.relay_dir.path()).is_err());
+    let rogue = "100.64.1.7".parse().unwrap();
+    assert!(
+        pair.relay()
+            .exchange(&mut Cursor::new(vec![]), rogue)
+            .is_err()
+    );
+    let mut bytes = vec![0; 64];
+    bytes.extend_from_slice(&u32::MAX.to_be_bytes());
+    assert!(matches!(
+        pair.relay()
+            .exchange(&mut Cursor::new(bytes), pair.phone_ip),
+        Err(Error::Invalid)
+    ));
+    let mut forged = vec![0; 64];
+    for _ in 0..(COUNT * COUNT + 1) {
+        forged.extend_from_slice(&64_u32.to_be_bytes());
+        forged.extend_from_slice(&[1; 64]);
+    }
+    assert!(
+        pair.relay()
+            .exchange(&mut Cursor::new(forged), pair.phone_ip)
+            .is_err()
+    );
+    assert_eq!(
+        fs::read_dir(hub.path().join("exchange")).unwrap().count(),
+        0
+    );
+}

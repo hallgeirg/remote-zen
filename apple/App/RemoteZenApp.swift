@@ -13,7 +13,10 @@ struct RemoteZenApp: App {
         .commands { SessionCommands(model: model) }
         // Certificates pinned during sessions are kept too (see DataBackup).
         // The older form of onChange: macOS 13 has no other for scenes.
-        .onChange(of: phase) { p in if p != .active { model.backUp() } }
+        .onChange(of: phase) { p in
+            if p != .active { model.backUp() }
+            else { model.refreshDesktopLogins(force: true) }
+        }
         #if os(macOS)
         .defaultSize(width: 1100, height: 720)
         #endif
@@ -512,7 +515,6 @@ struct HostDetail: View {
                     .multilineTextAlignment(.center).foregroundStyle(.secondary).frame(maxWidth: 420)
                 if host.tailnet { Button("Check Again") { model.checkAgain(host) } }
             }
-            #if os(macOS)
             if model.core.usesDesktopSync(host: host) {
                 VStack(spacing: 8) {
                     if let notice = model.syncNotice {
@@ -532,7 +534,6 @@ struct HostDetail: View {
                 .font(.callout)
                 .disabled(model.syncingLogins)
             }
-            #endif
             Button("Edit Host…", action: onEdit)
         }
         .padding()

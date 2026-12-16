@@ -393,13 +393,11 @@ final class SessionModel: ObservableObject {
                         return try core.openDesktop(host: host, password: password, sshPassword: sshPassword, width: 1920, height: 1080, quality: quality, view: c)
                     }.value
                     c.session = s
-                    #if os(macOS)
                     if synced {
                         if let warning = s.loginSyncWarning() { model.errorMessage = warning }
                         model.refreshDesktopLogins(force: true)
                         typedPassword = nil
                     }
-                    #endif
                     isMac = s.isMac()
                     c.commandIsControl = remoteOS == .linux
                     if remoteOS == .mac && host.desktop == .vnc {

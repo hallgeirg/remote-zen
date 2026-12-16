@@ -1,5 +1,6 @@
-//! Opt-in, authenticated replication of five desktop logins. No network or
-//! keyring enumeration. Each caller supplies one known, scoped login.
+//! Authenticated replication between five desktops and one optional phone.
+//! Callers supply scoped VNC logins. No keyring enumeration.
+pub mod phone;
 mod replica;
 mod vault;
 
@@ -163,22 +164,20 @@ pub struct Replica {
     group: Group,
     keys: Vec<vault::Public>,
     fingerprint: String,
+    previous: Option<String>,
+    companion: Option<phone::Pairing>,
     device: Device,
     me: usize,
     _lock: File,
 }
 
-impl Replica {
-    pub fn open(root: &Path, device: Device) -> Result<Self> {
-        let lock = vault::lock(root)?;
-        vault::check_dir(&root.join("exchange"))?;
-        let bytes = vault::read(&root.join("group.json"), true)?.ok_or(Error::Group)?;
-        let group: Group = serde_json::from_slice(&bytes).map_err(|_| Error::Group)?;
-        if group.version != 1 {
+impl Group {
+    fn keys(&self) -> Result<Vec<vault::Public>> {
+        if self.version != 1 {
             return Err(Error::Group);
         }
         let mut keys = Vec::new();
-        for (i, member) in group.members.iter().enumerate() {
+        for (i, member) in self.members.iter().enumerate() {
             let key = vault::parse_public(&member.public_key)?;
             if member.node_id.is_empty()
                 || member.node_id.len() > 128
@@ -200,7 +199,7 @@ impl Replica {
                     .bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
                 || keys.contains(&key)
-                || group.members[..i]
+                || self.members[..i]
                     .iter()
                     .any(|x| x.node_id == member.node_id || x.name == member.name)
             {
@@ -208,23 +207,65 @@ impl Replica {
             }
             keys.push(key);
         }
+        Ok(keys)
+    }
+
+    fn fingerprint(&self) -> Result<String> {
+        Ok(hex::encode(Sha256::digest(
+            serde_json::to_vec(self).map_err(|_| Error::Group)?,
+        )))
+    }
+}
+
+fn slot(root: &Path, fingerprint: &str, scope: &str, from: usize, to: usize) -> (PathBuf, String) {
+    let local = from == to;
+    let domain = if local { "local" } else { "exchange" };
+    let aad = format!("v1:{fingerprint}:{domain}:{scope}:{from}:{to}");
+    let name = format!("{:x}.rz", Sha256::digest(aad.as_bytes()));
+    let dir = if local {
+        root.to_owned()
+    } else {
+        root.join("exchange")
+    };
+    (dir.join(name), aad)
+}
+
+impl Replica {
+    pub fn open(root: &Path, device: Device) -> Result<Self> {
+        let lock = vault::lock(root)?;
+        vault::check_dir(&root.join("exchange"))?;
+        let bytes = vault::read(&root.join("group.json"), true)?.ok_or(Error::Group)?;
+        let group: Group = serde_json::from_slice(&bytes).map_err(|_| Error::Group)?;
+        let mut keys = group.keys()?;
+        let mut fingerprint = group.fingerprint()?;
+        let companion = phone::Pairing::read(root)?;
+        let mut previous = None;
+        if let Some(pair) = &companion {
+            keys.push(pair.validate(&group)?);
+            previous = Some(fingerprint);
+            fingerprint = pair.fingerprint(&group)?;
+        }
         let public = device.public_key();
-        let me = group
-            .members
-            .iter()
-            .position(|m| m.public_key == public)
-            .ok_or(Error::Identity)?;
+        let key = vault::parse_public(&public)?;
+        let me = keys.iter().position(|k| k == &key).ok_or(Error::Identity)?;
         if vault::read(&root.join("device.pub"), true)?.as_deref() != Some(public.as_bytes()) {
             return Err(Error::Identity);
         }
-        let fingerprint = hex::encode(Sha256::digest(
-            serde_json::to_vec(&group).map_err(|_| Error::Group)?,
-        ));
+        let pin = root.join("paired.sha256");
+        match vault::read(&pin, true)? {
+            Some(bytes) if companion.is_none() || bytes != fingerprint.as_bytes() => {
+                return Err(Error::Identity);
+            }
+            None if companion.is_some() => vault::atomic(&pin, fingerprint.as_bytes())?,
+            _ => {}
+        }
         Ok(Self {
             root: root.to_owned(),
             group,
             keys,
             fingerprint,
+            previous,
+            companion,
             device,
             me,
             _lock: lock,
@@ -242,16 +283,28 @@ impl Replica {
     // The roster, protocol, desktop, direction and storage domain are bound
     // to every message. No filenames or destinations come from the network.
     fn path(&self, scope: &str, from: usize, to: usize) -> (PathBuf, String) {
-        let local = from == to;
-        let domain = if local { "local" } else { "exchange" };
-        let aad = format!("v1:{}:{domain}:{scope}:{from}:{to}", self.fingerprint);
-        let name = format!("{:x}.rz", Sha256::digest(aad.as_bytes()));
-        let dir = if local {
-            self.root.clone()
-        } else {
-            self.root.join("exchange")
-        };
-        (dir.join(name), aad)
+        slot(&self.root, &self.fingerprint, scope, from, to)
+    }
+
+    /// A new group gets independent slots. Keep the desktop-only snapshots
+    /// intact and preserve any local opt-out before receiving peer logins.
+    fn bootstrap(&self, scope: &str, has_login: bool) -> Result<State> {
+        let mut state = State::default();
+        if self.me < COUNT
+            && let Some(previous) = &self.previous
+        {
+            let (path, aad) = slot(&self.root, previous, scope, self.me, self.me);
+            if let Some(bytes) = vault::read(&path, true)? {
+                let old: State = self
+                    .device
+                    .open(&self.keys[self.me], aad.as_bytes(), &bytes)?;
+                if old.dirty || old.conflict() {
+                    return Err(Error::History);
+                }
+                state.paused = old.paused || (!has_login && old.had_login());
+            }
+        }
+        Ok(state)
     }
 
     fn store(&self, scope: &str, state: &State) -> Result<()> {
@@ -294,12 +347,12 @@ impl Replica {
                 .open(&self.keys[self.me], aad.as_bytes(), &bytes)?,
             None => {
                 // Never restart this writer's clock if its snapshot was lost.
-                for i in 0..COUNT {
+                for i in 0..self.keys.len() {
                     if i != self.me && self.path(scope, self.me, i).0.try_exists()? {
                         return Err(Error::History);
                     }
                 }
-                State::default()
+                self.bootstrap(scope, local.is_some())?
             }
         };
         self.flush(scope, &mut state)?;
@@ -313,7 +366,10 @@ impl Replica {
                 let (path, aad) = self.path(scope, from, self.me);
                 if let Some(bytes) = vault::read(&path, false)? {
                     let incoming: Version = self.device.open(author, aad.as_bytes(), &bytes)?;
-                    if incoming.author != from || incoming.clock[from] == 0 {
+                    if incoming.author != from
+                        || incoming.clock[from] == 0
+                        || (self.companion.is_none() && incoming.clock[COUNT] != 0)
+                    {
                         return Err(Error::Invalid);
                     }
                     incoming.login.validate(member)?;

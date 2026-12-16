@@ -131,7 +131,7 @@ fn reconcile(
     } else if result.choices.is_empty() {
         "Desktop sync on"
     } else {
-        "Different logins saved · Choose which one all five computers should use"
+        "Different logins saved · Choose a version for all paired devices"
     };
     Ok(Status {
         choices: result.choices,

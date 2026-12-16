@@ -4,12 +4,37 @@ use super::{Action, COUNT, Choice, Error, Login, Member, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-type Clock = [u64; COUNT];
+// Five desktop writers, plus an optional phone. The phone is never a target.
+type Clock = [u64; COUNT + 1];
+
+mod clock_codec {
+    use super::{COUNT, Clock};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Clock, D::Error> {
+        let values = Vec::<u64>::deserialize(d)?;
+        if !(COUNT..=COUNT + 1).contains(&values.len()) {
+            return Err(D::Error::custom("Unexpected version vector"));
+        }
+        let mut clock = Clock::default();
+        clock[..values.len()].copy_from_slice(&values);
+        Ok(clock)
+    }
+
+    pub fn serialize<S: Serializer>(clock: &Clock, s: S) -> Result<S::Ok, S::Error> {
+        if clock[COUNT] == 0 {
+            clock[..COUNT].serialize(s)
+        } else {
+            clock.serialize(s)
+        }
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Version {
     pub author: usize,
+    #[serde(with = "clock_codec")]
     pub clock: Clock,
     pub login: Login,
 }
@@ -30,8 +55,12 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub fn had_login(&self) -> bool {
+        self.observed.is_some()
+    }
+
     fn clock(&self) -> Clock {
-        let mut clock = [0; COUNT];
+        let mut clock = Clock::default();
         for v in &self.heads {
             for (n, seen) in clock.iter_mut().zip(v.clock) {
                 *n = (*n).max(seen);
@@ -150,7 +179,10 @@ impl State {
                     return None;
                 }
                 Some(Choice {
-                    source: members[v.author].name.clone(),
+                    source: members
+                        .get(v.author)
+                        .map_or("iPhone", |m| m.name.as_str())
+                        .to_owned(),
                     token: self.token(v.author, scope),
                 })
             })

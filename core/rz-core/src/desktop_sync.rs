@@ -1,5 +1,5 @@
-//! Only the signed macOS app uses the legacy .desktop item. No password or
-//! device key is exposed by the synchronization API. iOS remains local.
+//! Only a locally enrolled Apple app uses a legacy .desktop item. The public
+//! synchronization API exposes neither a saved login nor a private device key.
 use super::{Core, CoreError, DesktopKind, Host, conn};
 use std::path::Path;
 
@@ -25,11 +25,11 @@ impl Core {
         host_id: Option<String>,
         choice: Option<String>,
     ) -> Result<Vec<DesktopSyncStatus>, CoreError> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             self.reconcile_desktops(host_id, choice)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         {
             let _ = (host_id, choice);
             Ok(Vec::new())
@@ -46,12 +46,12 @@ impl Core {
         quality: super::PictureQuality,
         view: std::sync::Arc<dyn super::DesktopOutput>,
     ) -> Result<std::sync::Arc<super::Desktop>, CoreError> {
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         {
             let _ = (host, typed, remember, quality, view);
             Err(conn("Desktop sync is not configured on this device."))
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             use super::{DeskAdapter, Desktop, DesktopInner};
             use std::sync::Arc;
@@ -96,7 +96,8 @@ impl Core {
     }
 
     pub fn uses_desktop_sync(&self, host: Host) -> bool {
-        cfg!(target_os = "macos") && is_enrolled(&self.dir.join("sync-v1"), &host)
+        cfg!(any(target_os = "macos", target_os = "ios"))
+            && is_enrolled(&self.dir.join("sync-v1"), &host)
     }
 }
 
@@ -108,8 +109,8 @@ fn is_enrolled(root: &Path, host: &Host) -> bool {
         && rz_sync::configured_for(root, &host.address).unwrap_or(true)
 }
 
-#[cfg(target_os = "macos")]
-mod mac {
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod apple {
     use super::*;
     use rz_common::{NewKeyPolicy, Socket};
     use rz_sync::{Action, Device, Login, Member, Method, Replica};
@@ -132,6 +133,25 @@ mod mac {
         }
     }
 
+    fn write(key: &str, bytes: &[u8]) -> Result<(), CoreError> {
+        #[cfg(target_os = "ios")]
+        if read(SERVICE, key)?.is_none() {
+            use security_framework::{
+                access_control::{ProtectionMode, SecAccessControl},
+                passwords::{PasswordOptions, set_generic_password_options},
+            };
+            let mut options = PasswordOptions::new_generic_password(SERVICE, key);
+            let access = SecAccessControl::create_with_protection(
+                Some(ProtectionMode::AccessibleWhenUnlockedThisDeviceOnly),
+                0,
+            )
+            .map_err(|_| unavailable())?;
+            options.set_access_control(access);
+            return set_generic_password_options(bytes, options).map_err(|_| unavailable());
+        }
+        set_generic_password(SERVICE, key, bytes).map_err(|_| unavailable())
+    }
+
     fn device(root: &Path) -> Result<Device, CoreError> {
         let key = match read(SERVICE, KEY)? {
             Some(key) => key,
@@ -140,7 +160,7 @@ mod mac {
                 && !root.join("group.json").exists() =>
             {
                 let bytes = Device::generate();
-                set_generic_password(SERVICE, KEY, &bytes).map_err(|_| unavailable())?;
+                write(KEY, &bytes)?;
                 bytes
             }
             None => return Err(unavailable()),
@@ -150,7 +170,7 @@ mod mac {
 
     fn put(scope: &str, login: &Login) -> Result<(), CoreError> {
         let bytes = Zeroizing::new(serde_json::to_vec(login).map_err(|_| unavailable())?);
-        set_generic_password(SERVICE, scope, &bytes).map_err(|_| unavailable())
+        write(scope, &bytes)
     }
 
     fn existing(member: &Member, host: &Host) -> Result<Option<Login>, CoreError> {
@@ -186,9 +206,57 @@ mod mac {
     }
 
     fn match_peer<'a>(peers: &'a [rz_net::Peer], member: &Member) -> Option<&'a rz_net::Peer> {
-        peers
-            .iter()
-            .find(|p| p.node_id == member.node_id && p.dns.eq_ignore_ascii_case(&member.dns))
+        peers.iter().find(|p| {
+            p.mine && p.node_id == member.node_id && p.dns.eq_ignore_ascii_case(&member.dns)
+        })
+    }
+
+    #[cfg(target_os = "ios")]
+    fn phone_identity(node: &rz_net::Node) -> Result<(String, std::net::Ipv4Addr), CoreError> {
+        let status = node.status().map_err(|_| unavailable())?;
+        let current = &status["Self"];
+        let id = current["ID"].as_str().ok_or_else(unavailable)?;
+        let ip = current["TailscaleIPs"]
+            .as_array()
+            .and_then(|ips| ips.iter().find_map(|ip| ip.as_str()?.parse().ok()))
+            .ok_or_else(unavailable)?;
+        Ok((id.to_owned(), ip))
+    }
+
+    #[cfg(target_os = "ios")]
+    fn phone_refresh(
+        root: &Path,
+        node: &rz_net::Node,
+        peers: &[rz_net::Peer],
+    ) -> Result<bool, CoreError> {
+        use rz_sync::phone;
+        let (id, ip) = phone_identity(node)?;
+        let key = device(root)?;
+        phone::identify(root, &key, &id, ip).map_err(|_| unavailable())?;
+        phone::accept(root, &key, &id, ip).map_err(|_| unavailable())?;
+        if !root.join("group.json").is_file() {
+            return Ok(false);
+        }
+        let client = phone::Client::open(root, key, &id, ip).map_err(|_| unavailable())?;
+        let exchange = || -> Option<phone::Counts> {
+            peers.iter().find(|p| {
+                p.mine
+                    && p.online
+                    && p.node_id == client.hub_node
+                    && p.dns.eq_ignore_ascii_case(&client.hub_dns)
+                    && p.ips.iter().any(|ip| ip == &client.hub_ip.to_string())
+            })?;
+            let mut stream = node
+                .dial(&format!("{}:{}", client.hub_ip, phone::PORT))
+                .ok()?;
+            let timeout = Some(std::time::Duration::from_secs(8));
+            stream.set_read_timeout(timeout).ok()?;
+            stream.set_write_timeout(timeout).ok()?;
+            client.exchange(&mut stream).ok()
+        };
+        let result = exchange();
+        phone::record(root, result.as_ref()).map_err(|_| unavailable())?;
+        Ok(result.is_some())
     }
 
     impl Core {
@@ -198,6 +266,16 @@ mod mac {
             choice: Option<String>,
         ) -> Result<Vec<DesktopSyncStatus>, CoreError> {
             let root = self.dir.join("sync-v1");
+            #[cfg(target_os = "ios")]
+            if self.dir.join("enroll-phone").is_file() {
+                rz_sync::phone::prepare_phone(&root).map_err(|_| unavailable())?;
+                std::fs::remove_file(self.dir.join("enroll-phone")).map_err(|_| unavailable())?;
+            }
+            #[cfg(target_os = "ios")]
+            if !root.join("group.json").is_file() && !root.join("enroll").is_file() {
+                return Ok(vec![]);
+            }
+            #[cfg(target_os = "macos")]
             if !root.join("group.json").is_file() {
                 if root.join("enroll").is_file() {
                     device(&root)?.enroll(&root).map_err(|_| unavailable())?;
@@ -211,6 +289,13 @@ mod mac {
                 return Ok(vec![]);
             }
             let peers = node.peers().map_err(|_| unavailable())?;
+            #[cfg(target_os = "ios")]
+            let online = phone_refresh(&root, &node, &peers)?;
+            #[cfg(target_os = "macos")]
+            let online = true;
+            if !root.join("group.json").is_file() {
+                return Ok(vec![]);
+            }
             let hosts = self.hosts();
             let replica = Replica::open(&root, device(&root)?).map_err(|_| unavailable())?;
             let mut results = Vec::new();
@@ -247,9 +332,13 @@ mod mac {
                     else if ready { health.ready += 1; }
                     Ok::<_, CoreError>(DesktopSyncStatus {
                         host_id: host.id.clone(),
-                        notice: if result.choices.is_empty() { "Desktop sync on" } else {
-                            "Different logins saved. Choose which one all five computers should use."
-                        }.into(),
+                        notice: if !result.choices.is_empty() {
+                            "Different logins saved. Choose a version for all paired devices."
+                        } else if !online {
+                            "Offline · Saved changes will sync when the relay is available"
+                        } else if !ready {
+                            "Desktop sync on · No login saved yet"
+                        } else { "Desktop sync on" }.into(),
                         choices: result.choices.into_iter().map(|c| DesktopChoice {source:c.source,token:c.token}).collect(),
                     })
                 })().unwrap_or_else(|_| { health.errors += 1; DesktopSyncStatus {
@@ -361,5 +450,5 @@ mod mac {
     }
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) use mac::method;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) use apple::method;
