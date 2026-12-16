@@ -437,7 +437,7 @@ impl App {
         let before = self.viewport.image(bounds, size);
         let resp = ui.allocate_rect(bounds.intersect(before), egui::Sense::click_and_drag());
         let (zoom, touch, pointer, wheel) = ui.input(|i| {
-            (i.zoom_delta(), i.multi_touch(), i.pointer.hover_pos(), i.raw_scroll_delta)
+            (i.zoom_delta(), i.multi_touch(), i.pointer.hover_pos(), i.smooth_scroll_delta)
         });
         let middle = bounds.center();
         let step = std::mem::replace(&mut self.zoom_step, 1.0);
