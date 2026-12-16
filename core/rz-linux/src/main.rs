@@ -9,9 +9,10 @@
 //!   --smoke-screenshot FILE.png         after the first pictures, save the window as PNG and quit
 //!   --smoke-timeout SECONDS             give up (exit 1) after this long, default 30
 //!
-//! Passwords are typed in the window only, kept in memory for the session and
-//! never written anywhere.
+//! After a successful interactive login, the desktop keyring can remember
+//! one account per machine and port. CLI autoconnect never uses saved logins.
 
+mod credentials;
 mod devices;
 mod tailscale;
 
@@ -48,7 +49,7 @@ fn parse_args() -> Result<Args, String> {
                 a.smoke_timeout = Duration::from_secs(s.parse().map_err(|_| format!("not a number of seconds: {s}"))?);
             }
             "--version" | "-V" => {
-                println!("remote-zen {} (rz-linux, Tailscale + VNC)", env!("CARGO_PKG_VERSION"));
+                println!("remote-zen {} (rz-linux, Tailscale + VNC + keyring)", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
             "--help" | "-h" => {
@@ -95,8 +96,8 @@ struct Smoke {
 struct App {
     devices: devices::Sidebar,
     host: String,
-    username: String,
-    password: String,
+    login: credentials::Form,
+    lookup_at: Instant,
     phase: Phase,
     status: String,
     error: Option<String>,
@@ -124,8 +125,8 @@ impl App {
         App {
             devices: devices::Sidebar::default(),
             host: args.connect.clone().unwrap_or_default(),
-            username: args.username,
-            password: String::new(),
+            login: credentials::Form::new(args.username, args.connect.as_deref().and_then(|s| Endpoint::parse(s).ok()).as_ref()),
+            lookup_at: Instant::now(),
             phase: Phase::Idle,
             status: "Not connected".into(),
             error: None,
@@ -150,7 +151,9 @@ impl App {
         };
         let repaint_ctx = ctx.clone();
         let repaint: session::Repaint = Arc::new(move || repaint_ctx.request_repaint());
-        match session::Pending::start(endpoint, self.username.clone(), self.password.clone(), self.store.clone(), repaint) {
+        let peer_ip = self.devices.selected(&self.host).and_then(|d| d.ip.parse().ok());
+        let (creds, expected) = self.login.credentials();
+        match session::Pending::start_login(endpoint, peer_ip, creds, expected, self.store.clone(), repaint) {
             Ok(pending) => {
                 self.status = format!("Connecting to {}…", self.host.trim());
                 self.phase = Phase::Connecting(pending);
@@ -183,12 +186,13 @@ impl App {
 
     /// Moves state forward: connect results and the session ending.
     fn poll(&mut self) {
+        self.login.poll();
         if let Phase::Connecting(pending) = &self.phase
             && let Some(result) = pending.poll(Instant::now())
         {
             match result {
                 Ok(c) => {
-                    self.password.clear();
+                    self.login.connected(c.session.info.password_method);
                     self.status = format!("Connected to {} ({}): {}", c.endpoint.socket_addr(), c.server_name(), c.security());
                     self.phase = Phase::Connected(c);
                 }
@@ -236,8 +240,7 @@ impl App {
             && self.host != host
         {
             self.host = host;
-            self.password.clear();
-            self.username.clear();
+            self.lookup_at = Instant::now();
             self.error = None;
         }
 
@@ -246,7 +249,7 @@ impl App {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().inner_margin(margin).fill(ui.visuals().window_fill()))
             .show(ui, |ui| {
-                let top = ((ui.available_height() - 430.0) / 2.0).max(0.0);
+                let top = ((ui.available_height() - 460.0) / 2.0).max(0.0);
                 egui::ScrollArea::vertical().id_salt("login").show(ui, |ui| {
                     ui.add_space(top);
                     ui.vertical_centered(|ui| {
@@ -275,22 +278,55 @@ impl App {
         let host = ui.add(TextEdit::singleline(&mut self.host).desired_width(f32::INFINITY)
             .margin(9.0).hint_text("Hostname or IP, optionally with a port"));
         if host.changed() {
-            self.password.clear();
+            self.lookup_at = Instant::now() + Duration::from_millis(350);
             self.error = None;
         }
-        let mac = self.devices.selected(&self.host).is_some_and(|d| d.os.eq_ignore_ascii_case("macos"));
+        let device = self.devices.selected(&self.host);
+        let scope = Endpoint::parse(&self.host).ok().map(|ep| {
+            credentials::Scope::new(&ep, device.map(|d| d.id.as_str()))
+        });
+        let wait = self.lookup_at.saturating_duration_since(Instant::now());
+        let ready = !host.has_focus() || wait.is_zero();
+        if !ready { ui.ctx().request_repaint_after(wait); }
+        self.login.select(scope, ready);
+        let mac = device.is_some_and(|d| d.os.eq_ignore_ascii_case("macos"));
         ui.label(RichText::new("Username").strong());
-        let user = ui.add(TextEdit::singleline(&mut self.username).desired_width(f32::INFINITY)
+        let user = ui.add(TextEdit::singleline(&mut self.login.username).desired_width(f32::INFINITY)
             .margin(9.0).hint_text(if mac { "Mac account name" } else { "For macOS or wayvnc" }));
+        if user.changed() { self.login.edited(); }
         ui.label(RichText::new("Password").strong());
-        let pass = ui.add(TextEdit::singleline(&mut self.password).id_salt("desktop-password").desired_width(f32::INFINITY)
-            .margin(9.0).password(true).hint_text("Desktop password"));
-        // Don't let Undo restore another machine's password after a switch.
-        if let Some(mut state) = TextEdit::load_state(ui.ctx(), pass.id) {
-            state.clear_undoer();
-            TextEdit::store_state(ui.ctx(), pass.id, state);
+        // Keep the recalled password out of the editor, clipboard and undo history.
+        let hint = if self.login.using_saved() { "Saved in keyring · Type to replace" } else { "Desktop password" };
+        let pass = ui.add(TextEdit::singleline(&mut *self.login.password).id_salt("desktop-password").desired_width(f32::INFINITY)
+            .margin(9.0).password(true).hint_text(hint));
+        if pass.changed() { self.login.edited(); }
+        // Don't let Undo restore another machine's login after a switch.
+        for id in [user.id, pass.id] {
+            if let Some(mut state) = TextEdit::load_state(ui.ctx(), id) {
+                state.clear_undoer();
+                TextEdit::store_state(ui.ctx(), id, state);
+            }
         }
         if user.changed() || pass.changed() { self.error = None; }
+        ui.horizontal_wrapped(|ui| {
+            if ui.checkbox(&mut self.login.remember, "Remember login")
+                .on_hover_text("Save successful logins in this computer’s keyring. Use Forget to remove an existing login.").changed()
+            {
+                self.login.toggle();
+            }
+            if let Some(message) = self.login.progress() {
+                ui.weak(message);
+            } else if self.login.has_entry && ui.link("Forget").on_hover_text("Remove this desktop’s saved login").clicked() {
+                self.login.forget();
+                self.error = None;
+            }
+        });
+        if let Some(warning) = self.login.warning {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(ui.visuals().warn_fg_color, warning);
+                if ui.link("Check keyring").clicked() { self.login.retry(); }
+            });
+        }
         ui.label(if mac {
             "Use the Mac account allowed in Screen Sharing."
         } else {
@@ -308,7 +344,8 @@ impl App {
         let connect = Button::new((Atom::grow(), label, Atom::grow()))
             .min_size(egui::vec2(ui.available_width(), 40.0)).corner_radius(8)
             .fill(Color32::from_rgb(36, 100, 202));
-        if ui.add_enabled(!self.host.trim().is_empty(), connect).clicked() || submit {
+        let ready = !self.host.trim().is_empty() && (self.login.progress().is_none() || !self.login.password.is_empty());
+        if ui.add_enabled(ready, connect).clicked() || (ready && submit) {
             self.connect(ui.ctx());
         }
     }
@@ -583,11 +620,19 @@ impl eframe::App for App {
                 egui::Panel::top("bar").show(ui, |ui| {
                     ui.horizontal(|ui| {
                         if ui.button("Disconnect").clicked() { self.disconnect(); }
-                        ui.label(&self.status);
+                        if let Some(warning) = self.login.warning {
+                            ui.colored_label(ui.visuals().warn_fg_color, warning);
+                        } else if let Some(message) = self.login.progress() {
+                            ui.label(message);
+                        }
+                        ui.add(egui::Label::new(&self.status).truncate()).on_hover_text(&self.status);
                     });
                 });
                 egui::CentralPanel::default().show(ui, |ui| self.desktop(ui));
             }
+        }
+        if self.login.progress().is_some() {
+            ctx.request_repaint_after(Duration::from_millis(75));
         }
         self.run_smoke(&ctx);
     }

@@ -8,7 +8,9 @@
 //! person accepts. A changed certificate is refused.
 
 use rz_common::{FrameSink, NewKeyPolicy, Socket, TrustError, TrustStore};
-use rz_vnc::{Credentials, Quality, TlsPin, VncError, VncSession};
+use rz_vnc::{Credentials, PasswordMethod, Quality, TlsPin, VncError, VncSession};
+use std::net::IpAddr;
+use zeroize::Zeroize;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -234,7 +236,7 @@ impl Connection {
 /// Connects to one server. Blocking: call it off the UI thread.
 pub fn connect(endpoint: &Endpoint, username: &str, password: &str, store: Arc<TrustStore>, repaint: Repaint) -> Result<Connection, ConnectError> {
     let creds = Credentials { username: username.to_string(), password: password.to_string() };
-    login(dial(endpoint)?, endpoint, creds, store, repaint)
+    login(dial(endpoint)?, endpoint, creds, None, store, repaint)
 }
 
 fn dial(endpoint: &Endpoint) -> Result<Socket, ConnectError> {
@@ -242,12 +244,13 @@ fn dial(endpoint: &Endpoint) -> Result<Socket, ConnectError> {
         .map_err(|e| ConnectError::Other(format!("Could not reach {}: {e}", endpoint.socket_addr())))
 }
 
-fn login(socket: Socket, endpoint: &Endpoint, creds: Credentials, store: Arc<TrustStore>, repaint: Repaint) -> Result<Connection, ConnectError> {
+fn login(socket: Socket, endpoint: &Endpoint, mut creds: Credentials, expected: Option<PasswordMethod>, store: Arc<TrustStore>, repaint: Repaint) -> Result<Connection, ConnectError> {
     let pin = TlsPin { host: endpoint.host.clone(), port: endpoint.port, policy: NewKeyPolicy::AskFirst, store };
     let screen = Arc::new(Mutex::new(Screen::default()));
     let sink = Arc::new(Sink { screen: screen.clone(), repaint });
-    let session = VncSession::connect_with(socket, &creds, Some(&pin), Quality::default(), sink)?;
-    Ok(Connection { endpoint: endpoint.clone(), session, screen })
+    let result = VncSession::connect_with_method(socket, &creds, Some(&pin), Quality::default(), sink, expected);
+    creds.password.zeroize();
+    Ok(Connection { endpoint: endpoint.clone(), session: result?, screen })
 }
 
 #[derive(Default)]
@@ -266,12 +269,25 @@ pub struct Pending {
 
 impl Pending {
     pub fn start(endpoint: Endpoint, username: String, password: String, store: Arc<TrustStore>, repaint: Repaint) -> Result<Self, ConnectError> {
+        Self::start_login(endpoint, None, Credentials { username, password }, None, store, repaint)
+    }
+
+    /// Dial a selected peer's Tailscale IP directly. Keep the original hostname
+    /// for certificate verification, even when system DNS points somewhere else.
+    pub fn start_login(
+        endpoint: Endpoint, peer_ip: Option<IpAddr>, creds: Credentials,
+        expected: Option<PasswordMethod>, store: Arc<TrustStore>, repaint: Repaint,
+    ) -> Result<Self, ConnectError> {
         let (tx, result) = channel();
         let interrupt = Arc::new(Mutex::new(Handshake::default()));
         let pending = Self { result, deadline: Instant::now() + Duration::from_secs(20), interrupt };
         let watch = pending.interrupt.clone();
         std::thread::Builder::new().name("rz-connect".into()).spawn(move || {
-            let attempt = dial(&endpoint).and_then(|socket| {
+            let destination = match peer_ip {
+                Some(ip) => Endpoint { host: ip.to_string(), port: endpoint.port },
+                None => endpoint.clone(),
+            };
+            let attempt = dial(&destination).and_then(|socket| {
                 let copy = socket.try_clone().map_err(|e| ConnectError::Other(e.to_string()))?;
                 {
                     let mut handshake = watch.lock().unwrap();
@@ -280,7 +296,7 @@ impl Pending {
                     }
                     handshake.socket = Some(copy);
                 }
-                login(socket, &endpoint, Credentials { username, password }, store, repaint.clone())
+                login(socket, &endpoint, creds, expected, store, repaint.clone())
             });
             let _ = tx.send(attempt);
             repaint();

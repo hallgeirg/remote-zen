@@ -6,6 +6,7 @@ use std::net::IpAddr;
 use std::process::{Command, Stdio};
 
 pub struct Device {
+    pub id: String,
     pub name: String,
     pub address: String,
     pub ip: String,
@@ -76,6 +77,7 @@ fn device(peer: &Value, me: &Value, suffix: &str, magic_dns: bool) -> Option<Dev
         && name != "remote-zen"
         && !name.starts_with("remote-zen-");
     Some(Device {
+        id: field(peer, "ID").to_owned(),
         name: if name.is_empty() {
             ip.clone()
         } else {
@@ -227,7 +229,7 @@ mod tests {
             "Self":{"ID":"here","HostName":"local","UserID":1,"Online":true},
             "Peer":{
                 "self":{"ID":"here","UserID":1,"TailscaleIPs":["100.64.0.1"]},
-                "mine":{"HostName":"My Mac","DNSName":"mac.example.ts.net.","OS":"macOS","Online":true,
+                "mine":{"ID":"machine-A","HostName":"My Mac","DNSName":"mac.example.ts.net.","OS":"macOS","Online":true,
                         "UserID":1,"TailscaleIPs":["fd7a:115c:a1e0::2","100.64.0.2"]},
                 "old":{"HostName":"old","UserID":1,"TailscaleIPs":["100.64.0.3"]},
                 "tagged":{"DNSName":"lab.example.ts.net.","UserID":2,"Online":true,"TailscaleIPs":["100.64.0.4"]},
@@ -255,6 +257,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["lab", "mac", "old"]
         );
+        assert_eq!(computers[1].id, "machine-A");
         assert!(computers[1].matches("macos") && computers[1].matches("100.64.0.2"));
         assert_eq!(computers[1].address, "mac.example.ts.net");
         assert_eq!(computers[2].address, "100.64.0.3");

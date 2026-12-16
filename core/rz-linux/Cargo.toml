@@ -17,5 +17,8 @@ path = "src/lib.rs"
 eframe = { version = "0.38.0", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
 png = "0.17"
 serde_json = "1"
+dbus-secret-service = { version = "4.1", features = ["crypto-rust"] }
+sha2 = "0.10"
+zeroize = "1"
 rz-common = { version = "0.1.0", path = "../rz-common" }
 rz-vnc = { version = "0.1.0", path = "../rz-vnc" }

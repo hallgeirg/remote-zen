@@ -177,6 +177,25 @@ pub struct TlsPin {
     pub store: Arc<TrustStore>,
 }
 
+/// The exact exchange in which a password was used. A saved password must
+/// never be offered to a different exchange (including a different TLS subtype).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasswordMethod {
+    Apple,
+    Vnc,
+    TlsVnc,
+    TlsPlain,
+}
+
+fn check_method(expected: Option<PasswordMethod>, offered: Option<PasswordMethod>) -> Result<()> {
+    if expected.is_some() && expected != offered {
+        return Err(VncError::Refused(
+            "The server's login method changed. Check the server before entering a new password.".into()
+        ));
+    }
+    Ok(())
+}
+
 pub struct ServerInfo {
     pub version: String,
     pub security_types: Vec<u8>,
@@ -184,6 +203,8 @@ pub struct ServerInfo {
     pub width: u16,
     pub height: u16,
     pub security_used: u8,
+    /// None for both unencrypted and TLS-protected desktops without a login.
+    pub password_method: Option<PasswordMethod>,
     /// macOS Screen Sharing (RFB 003.889): Apple's extensions are used.
     pub apple: bool,
 }
@@ -254,7 +275,7 @@ pub fn vnc_auth_response(challenge: &[u8; 16], password: &str) -> [u8; 16] {
 }
 
 /// The handshake: version, login, ClientInit/ServerInit, pixel format, encodings.
-fn handshake(socket: Socket, creds: &Credentials, pin: Option<&TlsPin>, quality: Quality) -> Result<(Stream, ServerInfo)> {
+fn handshake(socket: Socket, creds: &Credentials, pin: Option<&TlsPin>, quality: Quality, expected: Option<PasswordMethod>) -> Result<(Stream, ServerInfo)> {
     let mut stream = Stream::Plain(socket);
     let s = &mut stream;
     let v = read_vec(s, 12)?;
@@ -290,6 +311,14 @@ fn handshake(socket: Socket, creds: &Credentials, pin: Option<&TlsPin>, quality:
             p.host, p.port
         )));
     }
+    let mut password_method = match sec {
+        SEC_ARD => Some(PasswordMethod::Apple),
+        SEC_VNC => Some(PasswordMethod::Vnc),
+        _ => None,
+    };
+    if sec != SEC_VENCRYPT {
+        check_method(expected, password_method)?;
+    }
     if minor >= 7 {
         s.write_all(&[sec])?;
     }
@@ -310,7 +339,8 @@ fn handshake(socket: Socket, creds: &Credentials, pin: Option<&TlsPin>, quality:
             s.write_all(&vnc_auth_response(&ch, &creds.password))?;
         }
         SEC_VENCRYPT => {
-            let tls = vencrypt_tls(s, creds, pin.expect("checked above"))?;
+            let (tls, method) = vencrypt_tls(s, creds, pin.expect("checked above"), expected)?;
+            password_method = method;
             *s = tls;
         }
         _ => {}
@@ -384,12 +414,12 @@ fn handshake(socket: Socket, creds: &Credentials, pin: Option<&TlsPin>, quality:
     };
     s.write_all(&set_encodings_msg(&encs))?;
 
-    Ok((stream, ServerInfo { version, security_types, name, width, height, security_used: sec, apple }))
+    Ok((stream, ServerInfo { version, security_types, name, width, height, security_used: sec, password_method, apple }))
 }
 
 /// VeNCrypt: agree on a subtype, switch to TLS (certificate pinned), then log in
 /// inside it. Returns the TLS stream; the SecurityResult follows on it.
-fn vencrypt_tls(s: &mut Stream, creds: &Credentials, pin: &TlsPin) -> Result<Stream> {
+fn vencrypt_tls(s: &mut Stream, creds: &Credentials, pin: &TlsPin, expected: Option<PasswordMethod>) -> Result<(Stream, Option<PasswordMethod>)> {
     let (major, minor) = (read_u8(s)?, read_u8(s)?);
     if (major, minor) < (0, 2) {
         return Err(VncError::Protocol(format!("VeNCrypt {major}.{minor} is too old")));
@@ -411,6 +441,12 @@ fn vencrypt_tls(s: &mut Stream, creds: &Credentials, pin: &TlsPin) -> Result<Str
     } else {
         return Err(VncError::Protocol(format!("this server's encrypted logins aren't supported yet (VeNCrypt {subtypes:?})")));
     };
+    let method = match pick {
+        VENCRYPT_X509_PLAIN => Some(PasswordMethod::TlsPlain),
+        VENCRYPT_X509_VNC => Some(PasswordMethod::TlsVnc),
+        _ => None,
+    };
+    check_method(expected, method)?;
     s.write_all(&pick.to_be_bytes())?;
     if read_u8(s)? != 1 {
         return Err(VncError::Protocol("the server refused the VeNCrypt login type".into()));
@@ -446,7 +482,7 @@ fn vencrypt_tls(s: &mut Stream, creds: &Credentials, pin: &TlsPin) -> Result<Str
         }
         _ => {}
     }
-    Ok(tls)
+    Ok((tls, method))
 }
 
 struct Framebuffer {
@@ -509,7 +545,15 @@ impl VncSession {
     }
 
     pub fn connect_with(socket: Socket, creds: &Credentials, pin: Option<&TlsPin>, quality: Quality, sink: Arc<dyn FrameSink>) -> Result<VncSession> {
-        let (stream, info) = handshake(socket, creds, pin, quality)?;
+        Self::connect_with_method(socket, creds, pin, quality, sink, None)
+    }
+
+    /// As above, but bind a recalled credential to the method that accepted it.
+    pub fn connect_with_method(
+        socket: Socket, creds: &Credentials, pin: Option<&TlsPin>, quality: Quality,
+        sink: Arc<dyn FrameSink>, expected: Option<PasswordMethod>,
+    ) -> Result<VncSession> {
+        let (stream, info) = handshake(socket, creds, pin, quality, expected)?;
         let mut reader = stream.try_clone()?;
         let closer = stream.socket()?;
         let mut writer = Writer { s: stream, down_keys: HashMap::new() };
@@ -914,9 +958,26 @@ mod security_choice_tests {
             server.write_all(banner.as_bytes()).unwrap();
             server.write_all(&[1, SEC_NONE, 0, 0, 0, 1]).unwrap();
             server.write_all(b"\0\0\0\x0eserver message").unwrap();
-            let result = handshake(Socket::Unix(client), &creds(""), None, Quality::default());
+            let result = handshake(Socket::Unix(client), &creds(""), None, Quality::default(), None);
             assert!(matches!(result, Err(VncError::AuthFailed(ref m)) if m.contains(expected)));
         }
+    }
+
+    #[test]
+    fn saved_password_cannot_be_downgraded_or_sent_to_another_method() {
+        use std::os::unix::net::UnixStream;
+        let (client, mut server) = UnixStream::pair().unwrap();
+        server.write_all(b"RFB 003.008\n").unwrap();
+        server.write_all(&[1, SEC_VNC]).unwrap();
+        server.shutdown(std::net::Shutdown::Write).unwrap();
+        let result = handshake(Socket::Unix(client), &creds("mac"), None, Quality::default(), Some(PasswordMethod::Apple));
+        assert!(matches!(result, Err(VncError::Refused(_))));
+        let mut reply = Vec::new();
+        server.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply, b"RFB 003.008\n"); // Only the version, no security selection or login.
+        assert!(check_method(Some(PasswordMethod::TlsPlain), Some(PasswordMethod::TlsVnc)).is_err());
+        assert!(check_method(Some(PasswordMethod::TlsPlain), None).is_err());
+        assert!(check_method(Some(PasswordMethod::TlsPlain), Some(PasswordMethod::TlsPlain)).is_ok());
     }
 
     #[test]

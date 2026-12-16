@@ -80,7 +80,8 @@ impl Sidebar {
         let Some(Network::Running { devices, .. }) = &self.network else {
             return None;
         };
-        devices.iter().find(|d| d.address == host)
+        let endpoint = rz_linux::session::Endpoint::parse(host).ok()?;
+        devices.iter().find(|d| d.address == endpoint.host || d.ip == endpoint.host)
     }
 
     pub fn show(&mut self, ui: &mut Ui, host: &str) -> Option<String> {

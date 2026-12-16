@@ -46,6 +46,7 @@ fn connects_without_password_and_shows_the_test_screen() {
     let c = session::connect(&endpoint(&server), "", "", temp_store("plain"), repaint).unwrap();
     assert_eq!((c.session.info.width, c.session.info.height), (300, 200));
     assert_eq!(c.server_name(), "Remote Zen test screen");
+    assert_eq!(c.session.info.password_method, None);
     assert!(c.security().contains("not encrypted"), "{}", c.security());
     wait_for("first frame", || c.screen.lock().unwrap().frames >= 1);
     let s = c.screen.lock().unwrap();
@@ -74,6 +75,7 @@ fn wrong_password_is_a_login_error_and_right_one_connects() {
     }
     assert!(err.to_string().starts_with("Login failed"));
     let c = session::connect(&endpoint(&server), "", "s3cret", temp_store("pw-right"), repaint).unwrap();
+    assert_eq!(c.session.info.password_method, Some(rz_vnc::PasswordMethod::Vnc));
     assert!(c.security().starts_with("VNC password"), "{}", c.security());
     wait_for("first frame", || c.screen.lock().unwrap().frames >= 1);
     c.disconnect();

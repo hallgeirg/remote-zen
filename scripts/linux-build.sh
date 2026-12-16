@@ -59,9 +59,19 @@ Discovery uses the coreutils timeout command. Manual VNC works without Tailscale
 Select a computer and use its own Screen Sharing or VNC account. Changing
 the host clears the password. Cancel or press Escape to stop a connection.
 
-Passwords are typed in the window and kept in memory only. TLS (VeNCrypt) server
+Remember login is on by default. After a successful password login, the Linux
+Secret Service keyring stores one username and password per Tailscale node
+(or manual address) and port. Select the desktop again and press Connect.
+Type a new password to replace it on success. Forget removes that login.
+Uncheck Remember login to enter a login without saving or using a stored one.
+The keyring is local to this Linux account. If it is locked or unavailable,
+you can still enter credentials manually. The app never saves them to a file.
+Command-line autoconnect does not fetch a password.
+
+The app needs libdbus-1. For login storage use a desktop Secret Service provider
+such as GNOME Keyring with an unlocked default collection. TLS (VeNCrypt)
 certificates are pinned in \$XDG_DATA_HOME/remote-zen/trust.txt after you accept
-their fingerprint; a changed certificate is refused.
+their fingerprint. A changed certificate is refused.
 EOF
 mkdir -p dist
 tar -C "$STAGE" -czf "dist/$NAME.tar.gz" "$NAME"
