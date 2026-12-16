@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the packaged Linux UI with the loopback fixture in disposable Sway only."""
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -89,6 +90,23 @@ def exercise():
     check("back to fit", lambda step, _: 133 <= step <= 138)
 
 
+@contextlib.contextmanager
+def headless_pointer(home):
+    xml = os.environ["RZ_VIRTUAL_POINTER_XML"]
+    source = Path(__file__).with_name("zoom-test-seat.c")
+    for mode, filename in [("client-header", "virtual-pointer.h"), ("private-code", "virtual-pointer.c")]:
+        subprocess.run(["wayland-scanner", mode, xml, home / filename], check=True)
+    subprocess.run(["cc", "-I", home, source, home / "virtual-pointer.c", "-lwayland-client",
+                    "-o", home / "test-seat"], check=True)
+    with subprocess.Popen([home / "test-seat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as seat:
+        try:
+            assert seat.stdout.readline() == b"ready\n"
+            assert any(s["name"] == "seat0" and s["capabilities"] & 1 for s in sway("-t", "get_seats"))
+            yield
+        finally:
+            seat.stdin.close()
+
+
 def main():
     home = Path.home()
     runtime = home / "run"
@@ -97,7 +115,7 @@ def main():
         raise SystemExit("Requires a disposable private compositor")
     assert [o["name"] for o in sway("-t", "get_outputs")] == ["HEADLESS-1"]
     package = Path(sys.argv[1])
-    with subprocess.Popen([package / "libexec/remote-zen-test-screen", "90"],
+    with headless_pointer(home), subprocess.Popen([package / "libexec/remote-zen-test-screen", "90"],
                           stdout=subprocess.PIPE, text=True) as server:
         try:
             label, port = server.stdout.readline().split()
