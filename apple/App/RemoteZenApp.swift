@@ -516,8 +516,7 @@ struct HostDetail: View {
             }
             HStack(spacing: 16) {
                 if host.sshEnabled {
-                    let method = model.tailscaleSSHNode(for: host) == nil ? "SSH" : "Tailscale SSH"
-                    BigButton(title: "Terminal", subtitle: method + (host.sshUser.isEmpty ? "" : " as \(host.sshUser)"), icon: "terminal") { onOpen(.terminal) }
+                    BigButton(title: "Terminal", subtitle: model.terminalLabel(for: host), icon: "terminal") { onOpen(.terminal) }
                         .accessibilityIdentifier("Open Terminal")
                 }
                 if host.desktop != .none {

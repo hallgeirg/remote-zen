@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod desktop_sync;
+mod device_ssh;
 mod tailnet_terminal;
+pub use device_ssh::TerminalAccount;
 pub use desktop_sync::{DesktopChoice, DesktopSyncStatus};
 
 uniffi::setup_scaffolding!();
@@ -220,6 +222,7 @@ impl rz_common::FrameSink for DeskAdapter {
 #[derive(uniffi::Object)]
 pub struct Core {
     dir: PathBuf,
+    device_ssh: Result<Option<device_ssh::Setup>, CoreError>,
     hosts: Mutex<Vec<Host>>,
     trust: Arc<TrustStore>,
     rt: tokio::runtime::Runtime,
@@ -239,6 +242,7 @@ impl Core {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         Arc::new(Core {
+            device_ssh: device_ssh::load(&dir),
             trust: Arc::new(TrustStore::open(dir.join("trust.txt"))),
             hosts: Mutex::new(hosts),
             rt: tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime"),

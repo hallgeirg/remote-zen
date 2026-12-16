@@ -36,6 +36,14 @@ impl DeviceKey {
     }
 }
 
+/// The mobile enrollment profile accepts only a bare public Ed25519 host key.
+pub fn valid_device_host_key(s: &str) -> bool {
+    s.len() <= 128 && s.starts_with("ssh-ed25519 ") && s.split_whitespace().count() == 2
+        && russh::keys::PublicKey::from_openssh(s).is_ok_and(|key| {
+            key.algorithm().is_ed25519() && key.to_openssh().is_ok_and(|canonical| canonical == s)
+        })
+}
+
 #[derive(Clone)]
 pub enum SshAuth {
     Password(String),

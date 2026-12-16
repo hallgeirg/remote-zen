@@ -5,7 +5,7 @@ use rz_common::{NewKeyPolicy, Socket};
 use rz_ssh::{SshAuth, SshError, SshOptions};
 use std::sync::Arc;
 
-fn target<'a>(
+pub(super) fn target<'a>(
     peers: &'a [rz_net::Peer],
     host: &Host,
     node_id: &str,
@@ -34,8 +34,8 @@ fn target<'a>(
 
 #[uniffi::export]
 impl Core {
-    /// The server authenticates this app's Tailscale node, including any check
-    /// required by the tailnet policy. No SSH password is sent.
+    /// Use either the provisioned key on this device or Tailscale SSH. No
+    /// SSH password is sent, even if another login is saved for this host.
     pub fn open_tailnet_terminal(
         &self,
         host: Host,
@@ -55,13 +55,22 @@ impl Core {
         }
         let peers = node.peers().map_err(conn)?;
         let peer = target(&peers, &host, &node_id)?;
-        if peer.ssh_host_keys.is_empty() {
-            return Err(conn("This device is not advertising Tailscale SSH."));
-        }
-        let notices = view.clone();
-        let auth = SshAuth::Tailscale {
-            host_keys: peer.ssh_host_keys.clone(),
-            approval: Arc::new(move |url| notices.ssh_approval(url)),
+        let device_auth = match self.ssh_setup()? {
+            Some(setup) => setup.auth(&node, &host, peer)?,
+            None => None,
+        };
+        let device_key = device_auth.is_some();
+        let auth = if let Some(auth) = device_auth {
+            auth
+        } else {
+            if peer.ssh_host_keys.is_empty() {
+                return Err(conn("This device is not advertising Tailscale SSH."));
+            }
+            let notices = view.clone();
+            SshAuth::Tailscale {
+                host_keys: peer.ssh_host_keys.clone(),
+                approval: Arc::new(move |url| notices.ssh_approval(url)),
+            }
         };
         let ip = peer
             .ips
@@ -80,6 +89,9 @@ impl Core {
         };
         match rz_ssh::connect(&self.rt, socket, opts, self.trust.clone(), Arc::new(TermAdapter(view))) {
             Ok(s) => Ok(Arc::new(Terminal { s })),
+            Err(SshError::AuthFailed(_)) if device_key => Err(conn(
+                "This computer did not accept the device key. Check the SSH account and its authorized keys.",
+            )),
             Err(SshError::AuthFailed(_)) => Err(CoreError::AuthFailed {
                 message: "Tailscale SSH did not authorize this user. Check the account and tailnet policy.".into(),
             }),
