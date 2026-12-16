@@ -125,7 +125,7 @@ impl App {
         App {
             devices: devices::Sidebar::default(),
             host: args.connect.clone().unwrap_or_default(),
-            login: credentials::Form::new(args.username, args.connect.as_deref().and_then(|s| Endpoint::parse(s).ok()).as_ref()),
+            login: credentials::Form::new(args.username, args.connect.as_deref().and_then(|s| Endpoint::parse(s).ok()).as_ref(), args.connect.is_none() && smoke.is_none()),
             lookup_at: Instant::now(),
             phase: Phase::Idle,
             status: "Not connected".into(),
@@ -310,17 +310,32 @@ impl App {
         if user.changed() || pass.changed() { self.error = None; }
         ui.horizontal_wrapped(|ui| {
             if ui.checkbox(&mut self.login.remember, "Remember login")
-                .on_hover_text("Save successful logins in this computer’s keyring. Use Forget to remove an existing login.").changed()
+                .on_hover_text("Save successful logins in this computer’s keyring. Enrolled desktops also sync with your other computers.").changed()
             {
                 self.login.toggle();
             }
             if let Some(message) = self.login.progress() {
                 ui.weak(message);
-            } else if self.login.has_entry && ui.link("Forget").on_hover_text("Remove this desktop’s saved login").clicked() {
+            } else if self.login.has_entry && ui.link(if self.login.sync_status.enrolled { "Forget here" } else { "Forget" })
+                .on_hover_text("Remove the local login and pause sync here until a new login is saved.").clicked() {
                 self.login.forget();
                 self.error = None;
             }
         });
+        if let Some(label) = self.login.sync_status.label {
+            ui.weak(label);
+            let mut chosen = None;
+            let can_choose = self.login.can_choose();
+            ui.horizontal_wrapped(|ui| {
+                for choice in &self.login.sync_status.choices {
+                    if ui.add_enabled(can_choose, egui::Button::new(format!("Use {}", choice.source)))
+                        .on_hover_text("Use the login from this computer across the group").clicked() {
+                        chosen = Some(choice.token.clone());
+                    }
+                }
+            });
+            if let Some(token) = chosen { self.login.choose(token); }
+        }
         if let Some(warning) = self.login.warning {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(ui.visuals().warn_fg_color, warning);
@@ -639,6 +654,14 @@ impl eframe::App for App {
 }
 
 fn main() {
+    if std::env::args().skip(1).eq(["--init-desktop-sync"]) {
+        if !credentials::sync::enroll() {
+            eprintln!("Could not enroll this computer. Check the keyring and app directory.");
+            std::process::exit(1);
+        }
+        println!("Desktop sync identity ready.");
+        return;
+    }
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {

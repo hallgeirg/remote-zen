@@ -17,10 +17,14 @@ fn example(username: &str) -> Login {
     }
 }
 
-fn reply(form: &mut Form, jobs: &Receiver<Job>, result: Reply) {
+fn reply(form: &mut Form, jobs: &Receiver<Job>, result: Local) {
     let job = jobs.try_recv().unwrap();
     assert!(matches!(job.action, Action::Read));
-    assert!(job.reply.send(result).is_ok());
+    assert!(
+        job.reply
+            .send(result.map(|entry| (entry, sync::Status::default())))
+            .is_ok()
+    );
     form.poll();
 }
 
@@ -76,7 +80,7 @@ fn only_an_accepted_password_is_saved_and_reuse_does_not_rewrite_it() {
     };
     assert!(entry.username == "alice" && entry.password.as_str() == "accepted");
     assert!(f.password.is_empty());
-    assert!(job.reply.send(Ok(None)).is_ok());
+    assert!(job.reply.send(Ok((None, sync::Status::default()))).is_ok());
     f.poll();
     f.select(Some(a), true);
     reply(&mut f, &jobs, Ok(Some(entry)));
@@ -116,7 +120,11 @@ fn late_read_cannot_follow_a_switch_or_overwrite_manual_input() {
     assert!(f.using_saved());
     f.select(Some(a), true);
     assert!(!f.using_saved() && f.username.is_empty() && f.credentials().0.password.is_empty());
-    assert!(old.reply.send(Ok(Some(example("stale")))).is_err());
+    assert!(
+        old.reply
+            .send(Ok((Some(example("stale")), sync::Status::default())))
+            .is_err()
+    );
     f.username = "manual".into();
     f.password.push_str("typed");
     f.edited();
@@ -139,7 +147,7 @@ fn editing_the_account_detaches_the_secret_and_forget_removes_only_its_scope() {
     f.forget();
     let job = jobs.try_recv().unwrap();
     assert!(job.scope == a && matches!(job.action, Action::Forget));
-    assert!(job.reply.send(Ok(None)).is_ok());
+    assert!(job.reply.send(Ok((None, sync::Status::default()))).is_ok());
     f.poll();
     assert!(!f.has_entry && f.username.is_empty() && f.credentials().0.password.is_empty());
 }

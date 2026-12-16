@@ -23,6 +23,31 @@ final class AppModel: ObservableObject {
     /// Open Terminal and Desktop sessions, across hosts; they keep running while another is shown.
     @Published var sessions: [OpenSession] = []
     private var poll: Task<Void, Never>?
+    #if os(macOS)
+    @Published var desktopSync: [String: DesktopSyncStatus] = [:]
+    @Published var syncingLogins = false
+    @Published var syncNotice: String?
+    private var nextSync = Date.distantPast
+
+    func refreshDesktopLogins(hostId: String? = nil, choice: String? = nil, force: Bool = false) {
+        guard !syncingLogins, force || choice != nil || Date() >= nextSync else { return }
+        syncingLogins = true
+        nextSync = Date().addingTimeInterval(30)
+        let core = self.core
+        Task {
+            defer { syncingLogins = false }
+            do {
+                let rows = try await Task.detached {
+                    try core.refreshDesktopSync(hostId: hostId, choice: choice)
+                }.value
+                desktopSync = Dictionary(rows.map { ($0.hostId, $0) }, uniquingKeysWith: { a, _ in a })
+                syncNotice = nil
+            } catch {
+                syncNotice = "Desktop sync unavailable. Check Keychain access and the device setup."
+            }
+        }
+    }
+    #endif
 
     init() {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -31,6 +56,9 @@ final class AppModel: ObservableObject {
         core = Core(dataDir: dir.path)
         hosts = core.hosts()
         if UserDefaults.standard.bool(forKey: "tailnetEnabled") { startTailnet() }
+        #if os(macOS)
+        refreshDesktopLogins()
+        #endif
     }
 
     func reload() { hosts = core.hosts() }
@@ -126,7 +154,12 @@ final class AppModel: ObservableObject {
                 // Nor are iPhones, iPads and Apple TVs: they run no SSH, VNC or RDP server.
                 self.hiddenPeers = ps.filter { me.isThis($0) || $0.isAppleMobile }
                 self.peers = ps.filter { !me.isThis($0) && !$0.isAppleMobile }
-                if st.state == "Running" { self.setUpOwnDevices() }
+                if st.state == "Running" {
+                    self.setUpOwnDevices()
+                    #if os(macOS)
+                    self.refreshDesktopLogins()
+                    #endif
+                }
                 try? await Task.sleep(for: .seconds(st.state == "Running" ? 5 : 1))
             }
         }

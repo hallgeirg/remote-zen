@@ -1,11 +1,13 @@
 //! One local Secret Service item per desktop. Only an opaque identifier is
 //! searchable. The username, password and original login method stay together.
+pub(crate) mod sync;
 use dbus_secret_service::{EncryptionType, Error, SecretService};
 use rz_linux::session::Endpoint;
 use rz_vnc::{Credentials, PasswordMethod};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -14,14 +16,17 @@ pub struct Scope(String);
 impl Scope {
     pub fn new(endpoint: &Endpoint, node_id: Option<&str>) -> Self {
         // A re-enrolled machine with the same DNS name must not inherit a login.
-        let name = match node_id.filter(|id| !id.is_empty()) {
-            Some(id) => format!("node:{id}:{}", endpoint.port),
-            None => format!("host:{}", endpoint.socket_addr()),
-        };
-        Self(format!("{:x}", Sha256::digest(name.as_bytes())))
+        match node_id.filter(|id| !id.is_empty()) {
+            Some(id) => Self(rz_sync::scope(id, endpoint.port)),
+            None => Self(format!(
+                "{:x}",
+                Sha256::digest(format!("host:{}", endpoint.socket_addr()))
+            )),
+        }
     }
 }
 
+#[derive(Clone)]
 struct Login {
     username: String,
     password: Zeroizing<String>,
@@ -66,12 +71,14 @@ impl Login {
 enum Action {
     Read,
     Save(Login),
+    Choose(String),
     Forget,
 }
 
-type Reply = Result<Option<Login>, Error>;
+type Local = Result<Option<Login>, Error>;
+type Reply = Result<(Option<Login>, sync::Status), Error>;
 
-fn keyring(scope: &Scope, action: Action) -> Reply {
+fn keyring(scope: &Scope, action: Action) -> Local {
     // Never prompt during device browsing, create a collection or fall back
     // to a file. A locked or unavailable keyring still allows manual login.
     let service = SecretService::connect_with_max_prompt_timeout(EncryptionType::Dh, 0)?;
@@ -84,7 +91,7 @@ fn keyring(scope: &Scope, action: Action) -> Reply {
         ("desktop", scope.0.as_str()),
     ]);
     match action {
-        Action::Read => match collection.search_items(attributes)?.as_slice() {
+        Action::Read | Action::Choose(_) => match collection.search_items(attributes)?.as_slice() {
             [] => Ok(None),
             [item] => Login::decode(&Zeroizing::new(item.get_secret()?)).map(Some),
             _ => Err(Error::Parse),
@@ -97,7 +104,7 @@ fn keyring(scope: &Scope, action: Action) -> Reply {
                 true,
                 "application/json",
             )?;
-            Ok(None)
+            Ok(Some(login))
         }
         Action::Forget => {
             for item in collection.search_items(attributes)? {
@@ -117,6 +124,7 @@ struct Job {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Operation {
     Read,
+    Choose,
     Save,
     Forget,
 }
@@ -133,20 +141,35 @@ pub struct Form {
     pub username: String,
     pub password: Zeroizing<String>,
     pub remember: bool,
+    pub sync_status: sync::Status,
+    refresh_at: Instant,
     pub has_entry: bool,
     pub warning: Option<&'static str>,
 }
 
 impl Form {
-    pub fn new(username: String, endpoint: Option<&Endpoint>) -> Self {
+    pub fn new(username: String, endpoint: Option<&Endpoint>, allow_sync: bool) -> Self {
         let (worker, jobs) = mpsc::channel::<Job>();
         // If spawning fails, the disconnected channel reports unavailability.
         let _ = std::thread::Builder::new()
             .name("rz-keyring".into())
             .spawn(move || {
-                for job in jobs {
-                    let result = keyring(&job.scope, job.action);
-                    let _ = job.reply.send(result);
+                let mut next = Instant::now();
+                loop {
+                    if Instant::now() >= next {
+                        if allow_sync {
+                            sync::refresh_all();
+                        }
+                        next = Instant::now() + Duration::from_secs(45);
+                    }
+                    match jobs.recv_timeout(next.saturating_duration_since(Instant::now())) {
+                        Ok(job) => {
+                            let result = sync::run(&job.scope, job.action, allow_sync);
+                            let _ = job.reply.send(result);
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
                 }
             });
         let mut form = Self::with_worker(username, worker);
@@ -166,6 +189,8 @@ impl Form {
             username,
             password: Zeroizing::new(String::new()),
             remember: true,
+            sync_status: sync::Status::default(),
+            refresh_at: Instant::now(),
             has_entry: false,
             warning: None,
         }
@@ -182,8 +207,16 @@ impl Form {
             self.edited = !self.username.is_empty();
             self.has_entry = false;
             self.warning = None;
+            self.sync_status = sync::Status::default();
             self.scope = scope;
             self.needs_read = self.scope.is_some();
+        }
+        if self.sync_status.enrolled
+            && !self.edited
+            && self.warning.is_none()
+            && Instant::now() >= self.refresh_at
+        {
+            self.needs_read = true;
         }
         if self.needs_read && self.remember && read_now && self.pending.is_none() {
             self.needs_read = false;
@@ -197,6 +230,7 @@ impl Form {
         };
         let operation = match action {
             Action::Read => Operation::Read,
+            Action::Choose(_) => Operation::Choose,
             Action::Save(_) => Operation::Save,
             Action::Forget => Operation::Forget,
         };
@@ -207,6 +241,7 @@ impl Form {
             reply,
         });
         self.pending = Some((operation, result));
+        self.refresh_at = Instant::now() + Duration::from_secs(20);
         self.warning = None;
     }
 
@@ -222,7 +257,11 @@ impl Form {
         let op = *op;
         self.pending = None;
         match result {
-            Ok(entry) => {
+            Ok((entry, status)) => {
+                self.sync_status = status;
+                if entry.is_none() && self.saved.take().is_some() && !self.edited {
+                    self.username.clear();
+                }
                 self.has_entry = op == Operation::Save || entry.is_some();
                 if let Some(login) = entry
                     && !self.edited
@@ -234,6 +273,9 @@ impl Form {
             }
             Err(error) => {
                 self.warning = Some(match op {
+                    Operation::Choose => {
+                        "Could not apply that choice. Check the keyring and try again."
+                    }
                     Operation::Save => "Could not save login. Check your desktop keyring.",
                     Operation::Forget => "Could not remove login. Check your desktop keyring.",
                     Operation::Read if matches!(error, Error::Parse) => {
@@ -251,6 +293,7 @@ impl Form {
     pub fn progress(&self) -> Option<&'static str> {
         self.pending.as_ref().map(|(op, _)| match op {
             Operation::Read => "Checking keyring…",
+            Operation::Choose => "Updating login…",
             Operation::Save => "Saving login…",
             Operation::Forget => "Removing login…",
         })
@@ -274,6 +317,16 @@ impl Form {
         if !self.remember {
             self.warning = None;
         }
+    }
+
+    pub fn choose(&mut self, token: String) {
+        if self.remember && !self.edited && self.pending.is_none() {
+            self.request(Action::Choose(token));
+        }
+    }
+
+    pub fn can_choose(&self) -> bool {
+        self.remember && !self.edited && self.pending.is_none()
     }
 
     pub fn forget(&mut self) {
@@ -312,7 +365,9 @@ impl Form {
     /// Called exclusively on a successful handshake, never on submission,
     /// cancellation, a certificate prompt, or a failed login.
     pub fn connected(&mut self, method: Option<PasswordMethod>) {
-        if self.remember
+        if self.remember && !self.sync_status.choices.is_empty() && !self.password.is_empty() {
+            self.warning = Some("Login not saved. Choose between the existing copies first.");
+        } else if self.remember
             && !self.password.is_empty()
             && let Some(method) = method
         {
@@ -334,7 +389,7 @@ impl Drop for Form {
     fn drop(&mut self) {
         // Closing the window immediately after login or Forget shouldn't race
         // a pending write. Bound the wait if the service stops responding.
-        if let Some((Operation::Save | Operation::Forget, rx)) = &self.pending {
+        if let Some((Operation::Save | Operation::Forget | Operation::Choose, rx)) = &self.pending {
             let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
         }
     }

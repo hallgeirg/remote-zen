@@ -28,6 +28,7 @@ pub struct Node {
 
 #[derive(Debug, Clone)]
 pub struct Peer {
+    pub node_id: String,
     pub name: String,
     pub dns: String,
     pub os: String,
@@ -123,6 +124,7 @@ fn peer(v: &Value, me: Option<i64>, users: &Value) -> Peer {
         .unwrap_or("")
         .to_string();
     Peer {
+        node_id: s("ID"),
         name: s("HostName"),
         dns: s("DNSName").trim_end_matches('.').to_string(),
         os: s("OS"),
@@ -146,8 +148,9 @@ mod tests {
             "1": {"LoginName": "me@example.com", "DisplayName": "Me"},
             "2": {"LoginName": "friend@github", "DisplayName": ""},
         });
-        let mine = peer(&serde_json::json!({"HostName": "nas", "UserID": 1}), Some(1), &users);
+        let mine = peer(&serde_json::json!({"HostName": "nas", "UserID": 1, "ID": "stable-nas"}), Some(1), &users);
         assert!(mine.mine);
+        assert_eq!(mine.node_id, "stable-nas");
         assert_eq!(mine.owner, "Me");
         let shared = peer(&serde_json::json!({"HostName": "pi", "UserID": 2}), Some(1), &users);
         assert!(!shared.mine);

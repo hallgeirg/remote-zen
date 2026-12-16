@@ -15,7 +15,7 @@ export CARGO_TARGET_DIR=$TARGET
 echo "== fetch"
 cargo fetch --locked --manifest-path core/Cargo.toml
 echo "== test rz-linux (session layer against the local test screen) and rz-vnc"
-cargo test --locked --offline --manifest-path core/Cargo.toml -p rz-linux -p rz-vnc -p rz-common
+cargo test --locked --offline --manifest-path core/Cargo.toml -p rz-linux -p rz-vnc -p rz-common -p rz-sync
 echo "== release build"
 cargo build --locked --offline --release --manifest-path core/Cargo.toml -p rz-linux --bin remote-zen --example test_screen
 
@@ -64,8 +64,10 @@ Secret Service keyring stores one username and password per Tailscale node
 (or manual address) and port. Select the desktop again and press Connect.
 Type a new password to replace it on success. Forget removes that login.
 Uncheck Remember login to enter a login without saving or using a stored one.
-The keyring is local to this Linux account. If it is locked or unavailable,
-you can still enter credentials manually. The app never saves them to a file.
+Your keyring belongs to this Linux account. If it is locked or unavailable,
+you can still enter credentials manually. Desktop sync is off by default.
+For an enrolled desktop, Remote Zen shares an encrypted copy with each
+enrolled computer. Forget here pauses sync locally until you save again.
 Command-line autoconnect does not fetch a password.
 
 The app needs libdbus-1. For login storage use a desktop Secret Service provider

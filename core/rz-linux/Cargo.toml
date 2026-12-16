@@ -14,6 +14,7 @@ name = "rz_linux"
 path = "src/lib.rs"
 
 [dependencies]
+rz-sync = { path = "../rz-sync" }
 eframe = { version = "0.38.0", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
 png = "0.17"
 serde_json = "1"

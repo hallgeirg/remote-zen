@@ -6,6 +6,14 @@ and no account with us, and it sends nothing to its developer.
 - **What stays on your device:** the hosts you add, the identities of machines
   you have trusted, saved passwords (in the system Keychain) and, if you use it,
   your Tailscale login. None of it leaves your device, except as below.
+- **Optional desktop sync in this fork** shares existing and newly remembered
+  VNC usernames and passwords only with the computers in your locally
+  configured group. Remote Zen encrypts each copy for a specific recipient.
+  A dedicated Syncthing service moves these encrypted files between the
+  enrolled computers over Tailscale. File sizes, update times and device
+  addresses can be visible to the transport. Local diagnostics contain
+  aggregate counts. SSH and RDP credentials, private device keys, Tailscale
+  credentials and certificates are excluded. See [setup and limits](docs/DESKTOP-SYNC.md).
 - **Connections you make:** the app connects only to the computers you choose,
   over SSH, VNC or RDP, directly or through your Tailscale network. What you do
   in those sessions goes between your device and your computer.

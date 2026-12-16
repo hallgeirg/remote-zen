@@ -512,6 +512,27 @@ struct HostDetail: View {
                     .multilineTextAlignment(.center).foregroundStyle(.secondary).frame(maxWidth: 420)
                 if host.tailnet { Button("Check Again") { model.checkAgain(host) } }
             }
+            #if os(macOS)
+            if model.core.usesDesktopSync(host: host) {
+                VStack(spacing: 8) {
+                    if let notice = model.syncNotice {
+                        Text(notice)
+                    } else if let sync = model.desktopSync[host.id] {
+                        Text(sync.notice)
+                        ForEach(sync.choices, id: \.token) { choice in
+                            Button("Use login from \(choice.source)") {
+                                model.refreshDesktopLogins(hostId: host.id, choice: choice.token)
+                            }
+                        }
+                    } else {
+                        Text("Waiting for this computer in Tailscale")
+                    }
+                    Button("Refresh desktop logins") { model.refreshDesktopLogins(force: true) }
+                }
+                .font(.callout)
+                .disabled(model.syncingLogins)
+            }
+            #endif
             Button("Edit Host…", action: onEdit)
         }
         .padding()

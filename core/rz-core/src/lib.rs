@@ -8,6 +8,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod desktop_sync;
+pub use desktop_sync::{DesktopChoice, DesktopSyncStatus};
+
 uniffi::setup_scaffolding!();
 
 // ------------------------------------------------------------------ errors
@@ -472,7 +475,7 @@ impl Core {
                 // Encrypted logins (VeNCrypt, e.g. wayvnc on a Raspberry Pi) pin the server's certificate.
                 let pin = rz_vnc::TlsPin { host: host.address.clone(), port: host.desktop_port, policy, store: self.trust.clone() };
                 match rz_vnc::VncSession::connect_with(socket, &creds, Some(&pin), quality.into(), sink) {
-                    Ok(s) => Ok(Arc::new(Desktop { inner: DesktopInner::Vnc(s) })),
+                    Ok(s) => Ok(Arc::new(Desktop { inner: DesktopInner::Vnc(s), sync_warning: None })),
                     Err(rz_vnc::VncError::AuthFailed(m)) => Err(CoreError::AuthFailed { message: m }),
                     Err(rz_vnc::VncError::Trust(t)) => Err(t.into()),
                     Err(e) => Err(conn(e)),
@@ -490,7 +493,7 @@ impl Core {
                     policy,
                 };
                 match rz_rdp::connect(socket, opts, self.trust.clone(), sink) {
-                    Ok(s) => Ok(Arc::new(Desktop { inner: DesktopInner::Rdp(s) })),
+                    Ok(s) => Ok(Arc::new(Desktop { inner: DesktopInner::Rdp(s), sync_warning: None })),
                     Err(rz_rdp::RdpError::Trust(t)) => Err(t.into()),
                     Err(rz_rdp::RdpError::AuthFailed(m)) => Err(CoreError::AuthFailed { message: m }),
                     Err(e) => Err(conn(e)),
@@ -639,10 +642,15 @@ enum DesktopInner {
 #[derive(uniffi::Object)]
 pub struct Desktop {
     inner: DesktopInner,
+    sync_warning: Option<String>,
 }
 
 #[uniffi::export]
 impl Desktop {
+    pub fn login_sync_warning(&self) -> Option<String> {
+        self.sync_warning.clone()
+    }
+
     /// Pointer position in remote pixels; `buttons` per rz_common::buttons (1 left, 2 middle, 4 right, 8/16 wheel).
     pub fn pointer(&self, x: u16, y: u16, buttons: u8) {
         match &self.inner {

@@ -205,7 +205,7 @@ final class SessionModel: ObservableObject {
     func sshLogin() -> (host: Host, password: String)? {
         guard host.sshEnabled else { return nil }
         if !host.sshUser.isEmpty, let pw = Keychain.get(host.id + ".ssh") { return (host, pw) }
-        if remoteOS == .mac, host.desktop == .vnc, !host.desktopUser.isEmpty,
+        if !usesDesktopSync, remoteOS == .mac, host.desktop == .vnc, !host.desktopUser.isEmpty,
            let pw = desktopPassword ?? Keychain.get(host.id + ".desktop") {
             var h = host
             h.sshUser = host.desktopUser
@@ -297,6 +297,13 @@ final class SessionModel: ObservableObject {
         core = model.core
     }
 
+    private var usesDesktopSync: Bool {
+        kind == .desktop && core.usesDesktopSync(host: host)
+    }
+    private var localLogin: String? {
+        usesDesktopSync ? nil : Keychain.get(keychainKey)
+    }
+
     var keychainKey: String { host.id + (kind == .terminal ? ".ssh" : ".desktop") }
     var user: String {
         get { kind == .terminal ? host.sshUser : host.desktopUser }
@@ -306,7 +313,11 @@ final class SessionModel: ObservableObject {
     private var mayNeedNoPassword: Bool { kind == .desktop && host.desktop == .vnc && host.desktopUser.isEmpty }
 
     func start() {
-        let saved = Keychain.get(keychainKey)
+        if usesDesktopSync {
+            connect(password: nil)
+            return
+        }
+        let saved = localLogin
         if saved == nil && !mayNeedNoPassword || (kind == .terminal && host.sshUser.isEmpty) {
             phase = .needsLogin(nil)
             return
@@ -317,7 +328,7 @@ final class SessionModel: ObservableObject {
     func login(user: String, password: String, remember: Bool) {
         if user != self.user {
             self.user = user
-            model.save(host)
+            if !usesDesktopSync { model.save(host) }
         }
         typedPassword = password
         self.remember = remember
@@ -326,12 +337,14 @@ final class SessionModel: ObservableObject {
 
     func accept(endpoint: String, fingerprint: String) {
         do { try core.trust(endpoint: endpoint, fingerprint: fingerprint) } catch { phase = .failed("\(error)"); return }
-        connect(password: typedPassword ?? Keychain.get(keychainKey))
+        connect(password: typedPassword ?? localLogin)
     }
 
     func connect(password: String?) {
         phase = .connecting
         let (core, host, kind) = (self.core, self.host, self.kind)
+        let synced = usesDesktopSync
+        let rememberLogin = remember
         Task {
             do {
                 switch kind {
@@ -360,18 +373,28 @@ final class SessionModel: ObservableObject {
                     }
                     // The SSH login (if saved) lets the core unlock a locked Linux
                     // desktop before RDP; GNOME won't share a locked screen.
-                    let sshPassword = host.sshEnabled ? Keychain.get(host.id + ".ssh") : nil
+                    let sshPassword = host.sshEnabled && host.desktop == .rdp ? Keychain.get(host.id + ".ssh") : nil
                     let quality = self.quality
                     c.onDisplays = { [weak self] list, shown in self?.displaysChanged(list, shown) }
                     c.onSwitchDisplay = { [weak self] step in self?.switchDisplay(step) }
                     let s = try await Task.detached {
-                        try core.openDesktop(host: host, password: password, sshPassword: sshPassword, width: 1920, height: 1080, quality: quality, view: c)
+                        if synced {
+                            return try core.openSyncedDesktop(host: host, typed: password, remember: rememberLogin, quality: quality, view: c)
+                        }
+                        return try core.openDesktop(host: host, password: password, sshPassword: sshPassword, width: 1920, height: 1080, quality: quality, view: c)
                     }.value
                     c.session = s
+                    #if os(macOS)
+                    if synced {
+                        if let warning = s.loginSyncWarning() { model.errorMessage = warning }
+                        model.refreshDesktopLogins(force: true)
+                        typedPassword = nil
+                    }
+                    #endif
                     isMac = s.isMac()
                     c.commandIsControl = remoteOS == .linux
                     if remoteOS == .mac && host.desktop == .vnc {
-                        desktopPassword = password
+                        if !synced { desktopPassword = password }
                         c.setRemoteClipboard = { [weak self] text, done in
                             guard let self else { return done() }
                             self.pushMacClipboard(text, done)
@@ -387,7 +410,7 @@ final class SessionModel: ObservableObject {
                     readMacVersion()
                     phase = .desktop(c)
                 }
-                if let pw = typedPassword, remember { Keychain.set(pw, for: keychainKey) }
+                if !synced, let pw = typedPassword, remember { Keychain.set(pw, for: keychainKey) }
             } catch let e as CoreError {
                 switch e {
                 case .UnknownIdentity(let endpoint, let fp):
@@ -395,7 +418,7 @@ final class SessionModel: ObservableObject {
                 case .IdentityChanged(let endpoint, let pinned, let presented):
                     phase = .trust(endpoint: endpoint, fingerprint: presented, changedFrom: pinned)
                 case .AuthFailed(let m):
-                    Keychain.delete(keychainKey)
+                    if !synced { Keychain.delete(keychainKey) }
                     phase = .needsLogin(m)
                 case .Connection(let m):
                     phase = .failed(m)
@@ -418,7 +441,7 @@ final class SessionModel: ObservableObject {
             do {
                 try await Task.detached { try core.unlockDesktop(host: host, sshPassword: password) }.value
                 if remember { Keychain.set(password, for: host.id + ".ssh") }
-                connect(password: typedPassword ?? Keychain.get(keychainKey))
+                connect(password: typedPassword ?? localLogin)
             } catch CoreError.AuthFailed(let m) {
                 phase = .needsUnlock(m)
             } catch CoreError.Connection(let m) {
