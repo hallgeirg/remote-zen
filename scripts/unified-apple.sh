@@ -45,7 +45,7 @@ mkdir -p "$apple/Generated" "$work/headers"
 swift scripts/mobilzoom-icons.swift "$apple"
 (
     cd core
-    cargo test --locked --release -p rz-sync -p rz-net -p rz-vnc -p rz-common
+    cargo test --locked --release -p rz-sync -p rz-net -p rz-vnc -p rz-common -p rz-ssh -p rz-core
     cargo build --locked --release -p rz-core --lib --features cli
     cargo run --locked --release --features cli -p rz-core --bin uniffi-bindgen -- \
         generate --library "$CARGO_TARGET_DIR/release/librz_core.dylib" --language swift --out-dir "$apple/Generated"

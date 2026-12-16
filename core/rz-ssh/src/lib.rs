@@ -4,6 +4,7 @@
 use rz_common::{NewKeyPolicy, Socket, TrustError, TrustOutcome, TrustStore};
 use russh::client::{self, KeyboardInteractiveAuthResponse};
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key};
+use russh::keys::{PrivateKey, ssh_key::private::Ed25519Keypair};
 use russh::{ChannelMsg, Disconnect};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,11 +21,28 @@ pub trait TerminalSink: Send + Sync {
     fn on_closed(&self, reason: Option<String>);
 }
 
+/// A platform-held Ed25519 identity. Only its public half can be exported.
+#[derive(Clone)]
+pub struct DeviceKey(Arc<PrivateKey>);
+
+impl DeviceKey {
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        Self(Arc::new(Ed25519Keypair::from_seed(seed).into()))
+    }
+
+    pub fn public(&self) -> Result<String, SshError> {
+        self.0.public_key().to_openssh()
+            .map_err(|_| SshError::Other("Cannot encode the public SSH key.".into()))
+    }
+}
+
 #[derive(Clone)]
 pub enum SshAuth {
     Password(String),
     /// OpenSSH private key text (Ed25519 or ECDSA).
     Key { pem: String, passphrase: Option<String> },
+    /// Standard OpenSSH, bound to separately verified server keys.
+    DeviceKey { key: DeviceKey, host_keys: Vec<String> },
     /// Only for the embedded tailnet transport with a control-plane verified host key.
     Tailscale {
         host_keys: Vec<String>,
@@ -144,7 +162,7 @@ fn tailnet_fingerprints(keys: &[String]) -> Result<Vec<String>, SshError> {
         .map(|k| k.fingerprint(HashAlg::Sha256).to_string())
         .collect();
     if pins.is_empty() {
-        return Err(SshError::Other("No verified Tailscale SSH host keys.".into()));
+        return Err(SshError::Other("No verified SSH host keys.".into()));
     }
     Ok(pins)
 }
@@ -325,6 +343,7 @@ async fn login(
     let result = Arc::new(Mutex::new(None));
     let (expected_keys, approval) = match auth {
         SshAuth::Tailscale { host_keys, approval } => (Some(tailnet_fingerprints(host_keys)?), Some(approval.clone())),
+        SshAuth::DeviceKey { host_keys, .. } => (Some(tailnet_fingerprints(host_keys)?), None),
         _ => (None, None),
     };
     let handler = Handler { endpoint: endpoint.to_string(), policy, store, result: result.clone(), expected_keys, approval };
@@ -333,12 +352,16 @@ async fn login(
         ..Default::default()
     });
     let stream = into_async(socket).map_err(|e| SshError::Other(e.to_string()))?;
-    let mut handle = match client::connect_stream(config, stream, handler).await {
+    let mut handle = match tokio::time::timeout(Duration::from_secs(20), client::connect_stream(config, stream, handler))
+        .await.map_err(|_| SshError::Other("SSH handshake timed out.".into()))? {
         Ok(h) => h,
         Err(e) => {
             // A refused host key surfaces as a generic error; report the real reason.
             if let Some(Err(t)) = result.lock().unwrap().take() {
                 return Err(SshError::Trust(t));
+            }
+            if matches!(e, russh::Error::UnknownKey) {
+                return Err(SshError::Other("The SSH server key does not match the verified device.".into()));
             }
             return Err(e.into());
         }
@@ -398,6 +421,12 @@ async fn authenticate(handle: &mut client::Handle<Handler>, user: &str, auth: &S
             // Tailscale authenticates the peer over WireGuard and evaluates its SSH policy.
             let reply = tokio::time::timeout(Duration::from_secs(180), handle.authenticate_none(user))
                 .await.map_err(|_| SshError::Other("Tailscale SSH approval timed out.".into()))??;
+            if reply.success() { Ok(()) } else { Err(SshError::AuthFailed(user.into())) }
+        }
+        SshAuth::DeviceKey { key, .. } => {
+            let signer = PrivateKeyWithHashAlg::new(key.0.clone(), None);
+            let reply = tokio::time::timeout(Duration::from_secs(20), handle.authenticate_publickey(user, signer))
+                .await.map_err(|_| SshError::Other("SSH key authentication timed out.".into()))??;
             if reply.success() { Ok(()) } else { Err(SshError::AuthFailed(user.into())) }
         }
         SshAuth::Key { pem, passphrase } => {

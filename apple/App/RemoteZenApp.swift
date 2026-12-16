@@ -148,6 +148,22 @@ struct ContentView: View {
         .task {
             // RZ_AUTOTEST=testscreen: the built-in test screen (no saved hosts needed).
             guard let id = ProcessInfo.processInfo.environment["RZ_AUTOTEST"] else { return }
+            #if targetEnvironment(simulator)
+            // Blank username stops at the login form. No credentials or real network needed.
+            if id == "ssh-login-form" {
+                var host = newBlankHost()
+                host.name = "Login fixture"
+                host.address = "login.example.invalid"
+                host.tailnet = true
+                model.hosts = [host]
+                let ts = ProcessInfo.processInfo.environment["RZ_AUTOTEST_KIND"] == "tailscale"
+                model.peers = [TailnetPeer(nodeId: "fixture", tailscaleSsh: ts, name: host.name,
+                                           dnsName: host.address, os: "linux", online: true,
+                                           ip: nil, mine: true, owner: "Fixture")]
+                selection = host.id
+                return
+            }
+            #endif
             if id == "testscreen" { model.addTestScreen() }
             guard let h = model.hosts.first(where: { id == "testscreen" ? $0.address == "127.0.0.1" : $0.id == id }) else { return }
             func log(_ m: String) { print("AUTOTEST", m); fflush(stdout) }
@@ -502,6 +518,7 @@ struct HostDetail: View {
                 if host.sshEnabled {
                     let method = model.tailscaleSSHNode(for: host) == nil ? "SSH" : "Tailscale SSH"
                     BigButton(title: "Terminal", subtitle: method + (host.sshUser.isEmpty ? "" : " as \(host.sshUser)"), icon: "terminal") { onOpen(.terminal) }
+                        .accessibilityIdentifier("Open Terminal")
                 }
                 if host.desktop != .none {
                     BigButton(title: "Desktop", subtitle: host.desktop == .rdp ? "RDP" : "VNC", icon: "display") { onOpen(.desktop) }

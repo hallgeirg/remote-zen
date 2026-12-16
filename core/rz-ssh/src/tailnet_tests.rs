@@ -1,5 +1,4 @@
 use super::*;
-use russh::keys::{PrivateKey, ssh_key::private::Ed25519Keypair};
 use russh::server;
 use std::os::unix::net::UnixStream;
 
@@ -80,6 +79,19 @@ impl server::Handler for LocalSsh {
             server::Auth::reject()
         })
     }
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        key: server::VerifiedPublicKey<'_>,
+    ) -> Result<server::Auth, Self::Error> {
+        Ok(
+            if user == "mobile" && key.public_key == fixture_key(5).public_key() {
+                server::Auth::Accept
+            } else {
+                server::Auth::reject()
+            },
+        )
+    }
 }
 
 /// An in-memory server, no network or real user credentials.
@@ -113,6 +125,47 @@ async fn test_login(
     .await;
     task.abort();
     result.map(|(_, outcome)| outcome)
+}
+
+#[tokio::test]
+async fn signed_login_needs_the_correct_device_key_server_key_and_account() {
+    let path = std::env::temp_dir().join(format!("test-device-{}.pins", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let store = Arc::new(TrustStore::open(path.clone()));
+    let key = |n: u8| DeviceKey::from_seed(&[n; 32]);
+    let auth = |device, server| SshAuth::DeviceKey {
+        key: key(device),
+        host_keys: vec![fixture_key(server).public_key().to_openssh().unwrap()],
+    };
+    assert_eq!(
+        key(5).public().unwrap(),
+        fixture_key(5).public_key().to_openssh().unwrap()
+    );
+    assert!(
+        test_login("mobile", auth(5, 2), store.clone())
+            .await
+            .is_err()
+    );
+    assert!(!store.is_pinned("ssh:host:22"));
+    assert_eq!(
+        test_login("mobile", auth(5, 1), store.clone())
+            .await
+            .unwrap(),
+        TrustOutcome::NewlyPinned
+    );
+    // "local" would succeed with Tailscale. A rejected public key must never fall back.
+    for (account, device) in [("local", 5), ("mobile", 6)] {
+        assert!(matches!(
+            test_login(account, auth(device, 1), store.clone()).await,
+            Err(SshError::AuthFailed(_))
+        ));
+    }
+    store.trust("ssh:host:22", "old-pin").unwrap();
+    assert!(matches!(
+        test_login("mobile", auth(5, 1), store.clone()).await,
+        Err(SshError::Trust(TrustError::Changed { .. }))
+    ));
+    let _ = std::fs::remove_file(path);
 }
 
 #[tokio::test]

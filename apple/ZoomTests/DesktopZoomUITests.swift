@@ -10,7 +10,13 @@ final class DesktopZoomUITests: XCTestCase {
         app.launchArguments = ["-showSideKeys", sideKeys ? "YES" : "NO",
                                "-desktopFullScreen", fullScreen ? "YES" : "NO"]
         app.launch()
-        XCTAssertTrue(app.buttons["Zoom Desktop"].waitForExistence(timeout: 20))
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 20))
+        let zoom = app.buttons["Zoom Desktop"]
+        let ready = expectation(for: NSPredicate { item, _ in
+            guard let button = item as? XCUIElement else { return false }
+            return button.exists && button.isHittable && button.isEnabled
+        }, evaluatedWith: zoom)
+        wait(for: [ready], timeout: 20)
         return app
     }
 
