@@ -40,7 +40,8 @@ def capture():
     intervals = []
     for x in (160, 340, 700, 900):
         bands = []
-        last = False
+        # A cropped band at the top has no visible leading edge.
+        last = True
         for y in range(35, 745):
             i = (1100 * y + x) * 3
             blue = data[i:i+3] == bytes((20, 40, 80))
@@ -79,10 +80,12 @@ def exercise():
     check("2x zoom", lambda step, p: 267 <= step <= 274 and near(p, 550, 266))
     move(420, 430)
     cursor("press", "button1")
+    capture()
     move(441, 449)
+    capture()
     move(500, 490)
+    check("local pan without remote input", lambda step, p: step > 250 and near(p, 620, 317, 20))
     cursor("release", "button1")
-    check("local pan without remote input", lambda step, p: step > 250 and near(p, 630, 326, 20))
     click(134, 13)  # Done
     move(460, 240)
     check("remote pointer at 2x after pan", lambda step, p: step > 250 and near(p, 460, 240))
@@ -91,19 +94,26 @@ def exercise():
 
 
 @contextlib.contextmanager
-def headless_pointer(home):
+def headless_seat(home):
     xml = os.environ["RZ_VIRTUAL_POINTER_XML"]
     source = Path(__file__).with_name("zoom-test-seat.c")
     for mode, filename in [("client-header", "virtual-pointer.h"), ("private-code", "virtual-pointer.c")]:
         subprocess.run(["wayland-scanner", mode, xml, home / filename], check=True)
     subprocess.run(["cc", "-I", home, source, home / "virtual-pointer.c", "-lwayland-client",
                     "-o", home / "test-seat"], check=True)
-    with subprocess.Popen([home / "test-seat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as seat:
+    # winit also needs keyboard focus to forward pointer events. Keep a
+    # virtual keyboard present without typing anything into the test client.
+    with subprocess.Popen([home / "test-seat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as seat, \
+            subprocess.Popen(["wtype", "-s", "65000", ""]) as keyboard:
         try:
             assert seat.stdout.readline() == b"ready\n"
-            assert any(s["name"] == "seat0" and s["capabilities"] & 1 for s in sway("-t", "get_seats"))
+            deadline = time.monotonic() + 4
+            while not any(s["name"] == "seat0" and s["capabilities"] & 3 == 3 for s in sway("-t", "get_seats")):
+                if keyboard.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError("Missing virtual pointer or keyboard")
             yield
         finally:
+            keyboard.terminate()
             seat.stdin.close()
 
 
@@ -115,7 +125,7 @@ def main():
         raise SystemExit("Requires a disposable private compositor")
     assert [o["name"] for o in sway("-t", "get_outputs")] == ["HEADLESS-1"]
     package = Path(sys.argv[1])
-    with headless_pointer(home), subprocess.Popen([package / "libexec/remote-zen-test-screen", "90"],
+    with headless_seat(home), subprocess.Popen([package / "libexec/remote-zen-test-screen", "90"],
                           stdout=subprocess.PIPE, text=True) as server:
         try:
             label, port = server.stdout.readline().split()
