@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Exercise the packaged Linux UI with the loopback fixture in disposable Sway only."""
+import json
+import os
+from pathlib import Path
+import statistics
+import subprocess
+import sys
+import time
+
+
+def sway(*args):
+    return json.loads(subprocess.check_output(["swaymsg", "-r", *args], timeout=4))
+
+
+def cursor(*args):
+    result = sway("seat", "seat0", "cursor", *map(str, args))
+    if not result or not all(row["success"] for row in result):
+        raise RuntimeError("Private seat command failed")
+
+
+def move(x, y):
+    cursor("set", x, y)
+
+
+def click(x, y):
+    move(x, y)
+    cursor("press", "button1")
+    cursor("release", "button1")
+
+
+def capture():
+    ppm = subprocess.check_output(["grim", "-o", "HEADLESS-1", "-t", "ppm", "-"], timeout=4)
+    header, w, h, maximum, data = ppm.split(None, 4)
+    assert (header, w, h, maximum) == (b"P6", b"1100", b"760", b"255")
+    assert len(data) == 1100 * 760 * 3
+    # The fixture has a blue band every 128 remote pixels. Measure the on-screen
+    # interval and locate the white pointer marker without a screenshot baseline.
+    intervals = []
+    for x in (160, 340, 700, 900):
+        bands = []
+        last = False
+        for y in range(35, 745):
+            i = (1100 * y + x) * 3
+            blue = data[i:i+3] == bytes((20, 40, 80))
+            if blue and not last:
+                bands.append(y)
+            last = blue
+        intervals += [b - a for a, b in zip(bands, bands[1:]) if b - a > 120]
+    first = data.find(b"\xff" * 24, 1100 * 45 * 3)
+    marker = None
+    if first != -1:
+        y, x = divmod(first // 3, 1100)
+        marker = x, y
+    return (statistics.median(intervals) if intervals else 0, marker)
+
+
+def check(label, predicate):
+    deadline = time.monotonic() + 8
+    while True:
+        step, marker = capture()
+        if predicate(step, marker):
+            print(label, "PASS", "band spacing", step, "marker", marker, flush=True)
+            return
+        if time.monotonic() > deadline:
+            raise AssertionError(f"{label} failed with spacing {step} and marker {marker}")
+
+
+def near(point, x, y, tolerance=16):
+    return point is not None and abs(point[0]-x) < tolerance and abs(point[1]-y) < tolerance
+
+
+def exercise():
+    check("initial fit", lambda step, _: 133 <= step <= 138)
+    move(550, 330)
+    check("pointer at fit", lambda _, p: near(p, 550, 330))
+    click(215, 13)  # +
+    check("2x zoom", lambda step, p: 267 <= step <= 274 and near(p, 550, 266))
+    move(420, 430)
+    cursor("press", "button1")
+    move(441, 449)
+    move(500, 490)
+    cursor("release", "button1")
+    check("local pan without remote input", lambda step, p: step > 250 and near(p, 630, 326, 20))
+    click(134, 13)  # Done
+    move(460, 240)
+    check("remote pointer at 2x after pan", lambda step, p: step > 250 and near(p, 460, 240))
+    click(290, 13)  # Fit
+    check("back to fit", lambda step, _: 133 <= step <= 138)
+
+
+def main():
+    home = Path.home()
+    runtime = home / "run"
+    if not (os.environ.get("WLR_BACKENDS") == "headless" and Path(os.environ["XDG_RUNTIME_DIR"]) == runtime
+            and Path(os.environ["SWAYSOCK"]).parent == runtime and home.name.startswith("gui.")):
+        raise SystemExit("Requires a disposable private compositor")
+    assert [o["name"] for o in sway("-t", "get_outputs")] == ["HEADLESS-1"]
+    package = Path(sys.argv[1])
+    with subprocess.Popen([package / "libexec/remote-zen-test-screen", "90"],
+                          stdout=subprocess.PIPE, text=True) as server:
+        try:
+            label, port = server.stdout.readline().split()
+            assert label == "PORT" and 0 < int(port) <= 65535
+            with subprocess.Popen([package / "bin/remote-zen", "--connect", f"127.0.0.1:{port}"]) as client:
+                try:
+                    exercise()
+                finally:
+                    client.terminate()
+        finally:
+            server.terminate()
+
+
+if __name__ == "__main__":
+    main()
