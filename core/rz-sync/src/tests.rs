@@ -359,6 +359,20 @@ fn transport_fixture_uses_the_same_authenticated_slots() {
         path.file_name().unwrap(),
         "371be7dc759602c366e8af954a4d686faccdb151f188eed118c2e6a7ba118205.rz"
     );
+    let pair = phone::Pairing {
+        version: 2,
+        phone_key: hex::encode(Sha256::digest(b"phone")),
+        relay_key: hex::encode(Sha256::digest(b"relay")),
+        phone_node: "phone-node".into(),
+        phone_ip: "100.100.1.6".parse().unwrap(),
+        hub_ip: "100.100.1.1".parse().unwrap(),
+    };
+    r.fingerprint = pair.fingerprint(&group).unwrap();
+    let path = r.path(&group.members[0].scope(), 0, COUNT).0;
+    assert_eq!(
+        path.file_name().unwrap(),
+        "de988cfe6cf478c233f8d2756beca4696f5432454979626f8b38fa160ac69fb5.rz"
+    );
 }
 
 struct Paired {
@@ -447,20 +461,20 @@ fn five_desktops_and_one_phone_converge_through_a_blind_relay() {
     let previous = fleet.open(0).path(&fleet.scope, 0, 0).0;
     let previous_bytes = fs::read(&previous).unwrap();
     let scopes: Vec<_> = fleet.open(0).members().iter().map(Member::scope).collect();
-    for scope in scopes {
-        fleet.scope = scope;
+    for scope in &scopes {
+        fleet.scope = scope.clone();
         fleet.refresh(0, Some("v1"));
     }
     let pair = Paired::new(fleet);
     let f = &pair.fleet;
-    for scope in f.open(0).members().iter().map(Member::scope) {
+    for scope in &scopes {
         f.open(0)
-            .sync(&scope, Some(login("v1")), Action::Refresh)
+            .sync(scope, Some(login("v1")), Action::Refresh)
             .unwrap();
     }
     assert_eq!(fs::read(previous).unwrap(), previous_bytes);
     assert_eq!(pair.exchange().received, 5);
-    for scope in f.open(COUNT).members().iter().map(Member::scope) {
+    for scope in scopes {
         let applied = f
             .open(COUNT)
             .sync(&scope, None, Action::Refresh)

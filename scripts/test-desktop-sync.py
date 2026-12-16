@@ -90,6 +90,59 @@ class Transport(unittest.TestCase):
                 transport.write(link, b"replaced", replace=True)
             self.assertEqual(file.read_bytes(), b"original")
 
+    def phone(self):
+        return dict(version=2, phone_key=hashlib.sha256(b"phone").hexdigest(),
+                    relay_key=hashlib.sha256(b"relay").hexdigest(), phone_node="phone-node",
+                    phone_ip="100.100.1.6", hub_ip="100.100.1.1")
+
+    def test_phone_only_widens_the_exact_paired_slots(self):
+        m, phone = self.members, self.phone()
+        hub = transport.allowlist(m, m[0], phone).decode().splitlines()
+        leaf = transport.allowlist(m, m[2], phone).decode().splitlines()
+        self.assertEqual(len(set(hub)), 256)
+        self.assertEqual(len(set(leaf)), 96)
+        self.assertEqual(leaf[-1], "**")
+        self.assertIn("!/de988cfe6cf478c233f8d2756beca4696f5432454979626f8b38fa160ac69fb5.rz", hub)
+        self.assertNotIn("!/de988cfe6cf478c233f8d2756beca4696f5432454979626f8b38fa160ac69fb5.rz", leaf)
+        self.assertTrue(set(transport.allowlist(m, m[2]).decode().splitlines()).issubset(leaf))
+        for edit in [dict(phone_ip="0.0.0.0"), dict(phone_ip="::ffff:100.64.0.2"),
+                     dict(phone_key=m[1]["public_key"]), dict(relay_key=phone["phone_key"]),
+                     dict(hub_ip=m[2]["ip"]), dict(phone_node=m[0]["node_id"]), dict(version=1)]:
+            with self.assertRaises(SystemExit):
+                transport.allowlist(m, m[2], {**phone, **edit})
+
+    def test_staged_pairing_checks_the_old_roster_and_refuses_substitution(self):
+        m, phone = self.members, self.phone()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            transfer, exchange = root / "transport", root / "exchange"
+            for path in [transfer, exchange]:
+                path.mkdir(mode=0o700)
+            original = transport.allowlist(m, m[1])
+            (exchange / ".stignore").write_bytes(original)
+            (root / "device.pub").write_text(m[1]["public_key"])
+            (root / "status.json").write_text('{"checked":5,"errors":0,"conflicts":0}')
+            public = [{k: v for k, v in member.items() if k not in ("ip", "sync_id")} for member in m]
+            (root / "group.json").write_text(json.dumps({"version": 1, "members": public}))
+            (transfer / "roster.sha256").write_text(hashlib.sha256(json.dumps(m, sort_keys=True).encode()).hexdigest())
+
+            def pair(active, values):
+                data = json.dumps({"version": 1, "members": m, "phone": values})
+                with patch("sys.stdin", io.StringIO(data)):
+                    transport.pair_phone(active)
+
+            with patch.multiple(transport, ROOT=root, TRANSPORT=transfer, EXCHANGE=exchange), \
+                    patch.object(transport, "identity", return_value=m[1]["sync_id"]):
+                with self.assertRaises(SystemExit):
+                    pair(True, phone)
+                pair(False, phone)
+                self.assertFalse((root / "paired-phone.json").exists())
+                self.assertEqual((transfer / "desktop-only.stignore").read_bytes(), original)
+                with self.assertRaises(SystemExit):
+                    pair(True, {**phone, "phone_ip": "100.100.1.9"})
+                pair(True, phone)
+                self.assertEqual(json.loads((root / "paired-phone.json").read_text()), phone)
+
 
 if __name__ == "__main__":
     unittest.main()

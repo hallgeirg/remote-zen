@@ -82,9 +82,10 @@ def prepare():
     print(json.dumps({"sync_id": sync_id, "public_key": public}))
 
 
-def roster():
+def roster(group=None):
     try:
-        group = json.load(sys.stdin)
+        if group is None:
+            group = json.load(sys.stdin)
         members = group["members"]
         require(group["version"] == 1 and len(members) == 5, "Exactly five devices required")
         fields = {"name", "dns", "public_key", "node_id", "method", "sync_id", "ip"}
@@ -152,24 +153,91 @@ def configure(tree, members, me, folder_path):
     return ET.tostring(tree, encoding="utf-8", xml_declaration=True)
 
 
-def allowlist(members, me):
+def phone_fingerprint(original, phone, members):
+    fields = {"version", "phone_key", "relay_key", "phone_node", "phone_ip", "hub_ip"}
+    require(isinstance(phone, dict) and set(phone) == fields and phone["version"] == 2,
+            "Expected one paired phone")
+    keys = [m["public_key"] for m in members] + [phone["phone_key"], phone["relay_key"]]
+    require(all(isinstance(key, str) and re.fullmatch("[0-9a-f]{64}", key) and int(key, 16) for key in keys)
+            and len(set(keys)) == 7, "Expected separate device and transport identities")
+    require(isinstance(phone["phone_node"], str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", phone["phone_node"])
+            and phone["phone_node"] not in {m["node_id"] for m in members}, "Invalid mobile identity")
+    try:
+        require(isinstance(phone["phone_ip"], str) and
+                ipaddress.ip_address(phone["phone_ip"]) in ipaddress.ip_network("100.64.0.0/10")
+                and phone["hub_ip"] == members[0]["ip"]
+                and phone["phone_ip"] not in {m["ip"] for m in members}, "Unexpected relay or phone address")
+    except ValueError:
+        raise SystemExit("Invalid phone address") from None
+    context = ":".join(["v2", original, phone["phone_key"], phone["relay_key"], phone["phone_node"],
+                        phone["phone_ip"], phone["hub_ip"]])
+    return hashlib.sha256(context.encode()).hexdigest()
+
+
+def allowlist(members, me, phone=None):
     # Field order matches the Rust Group / Member serialization. List only
     # the exact slots used by this device. The hub forwards all envelopes.
     public = [{k: m[k] for k in ("name", "dns", "node_id", "public_key", "method")} for m in members]
     group = json.dumps({"version": 1, "members": public}, separators=(",", ":"))
     digest = hashlib.sha256(group.encode()).hexdigest()
     slots = []
+    participants = members
+    if phone is not None:
+        # Keep the complete original group intact for a local rollback.
+        slots = allowlist(members, me).decode().splitlines()[:-1]
+        digest = phone_fingerprint(digest, phone, members)
+        participants = [*members, phone]
     for m in members:
         scope = hashlib.sha256(("node:" + m["node_id"] + ":5900").encode()).hexdigest()
-        for src, sender in enumerate(members):
-            for dst, recipient in enumerate(members):
+        for src, sender in enumerate(participants):
+            for dst, recipient in enumerate(participants):
                 if sender == recipient or me not in (members[0], sender, recipient):
                     continue
                 aad = f"v1:{digest}:exchange:{scope}:{src}:{dst}"
                 slots.append("!/" + hashlib.sha256(aad.encode()).hexdigest() + ".rz")
         # Reserved for a one-time, random, non-credential transfer check.
-        slots.append("!/probe-" + m["name"] + ".rz")
+        if phone is None:
+            slots.append("!/probe-" + m["name"] + ".rz")
     return ("\n".join(slots) + "\n**\n").encode()
+
+
+def pair_phone(activate):
+    for directory in (ROOT, EXCHANGE, TRANSPORT):
+        private_dir(directory)
+    try:
+        data = json.load(sys.stdin)
+        phone = data.pop("phone")
+        require(set(data) == {"version", "members"}, "Unexpected pairing input")
+        members, me = roster(data)
+        pin = hashlib.sha256(json.dumps(members, sort_keys=True).encode()).hexdigest().encode()
+        require((TRANSPORT / "roster.sha256").read_bytes() == pin, "Desktop group mismatch")
+        expected = [{k: v for k, v in m.items() if k not in {"ip", "sync_id"}} for m in members]
+        require(json.loads((ROOT / "group.json").read_text()) == {"version": 1, "members": expected},
+                "The original desktop group must remain unchanged")
+        old = allowlist(members, me)
+        new = allowlist(members, me, phone)
+        if me == members[0]:
+            relay = TRANSPORT.parent / "mobile-relay"
+            require((relay / "transport.pub").read_text() == phone["relay_key"], "Unrecognized relay")
+        rules = EXCHANGE / ".stignore"
+        require(not rules.is_symlink() and rules.read_bytes() in (old, new), "Review existing transfer rules first")
+        public = json.dumps(phone, sort_keys=True).encode()
+        staged = TRANSPORT / "phone-public.json"
+        if not activate:
+            if not (ROOT / "paired-phone.json").exists():
+                health = json.loads((ROOT / "status.json").read_text())
+                require(health["checked"] > 0 and not health["errors"] and not health["conflicts"],
+                        "Check existing desktop sync errors or conflicts before enrollment")
+            write(staged, public)
+            write(TRANSPORT / "desktop-only.stignore", old)
+            write(rules, new, replace=True)
+            print("Prepared paired transport slots")
+            return
+        require(staged.read_bytes() == public and rules.read_bytes() == new, "Stage mobile transport first")
+        write(ROOT / "paired-phone.json", public)
+        print("Activated the pinned phone on this desktop")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        raise SystemExit("Invalid or incomplete phone setup") from None
 
 
 def service():
@@ -233,9 +301,11 @@ def pair_or_activate(activate):
 
 if __name__ == "__main__":
     os.umask(0o077)
-    require(len(sys.argv) == 2 and sys.argv[1] in ("prepare", "pair", "activate"),
-            "Usage: desktop-sync.py prepare | pair | activate")
+    require(len(sys.argv) == 2 and sys.argv[1] in ("prepare", "pair", "activate", "stage-phone", "activate-phone"),
+            "Usage: desktop-sync.py prepare | pair | activate | stage-phone | activate-phone")
     if sys.argv[1] == "prepare":
         prepare()
+    elif sys.argv[1] in ("stage-phone", "activate-phone"):
+        pair_phone(sys.argv[1] == "activate-phone")
     else:
         pair_or_activate(sys.argv[1] == "activate")
