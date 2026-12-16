@@ -44,6 +44,7 @@ final class DesktopViewportTests: XCTestCase {
     }
 
     func testNoFrameAndInvalidGesturesAreHarmless() {
+        viewport.adjust(by: 4, from: CGPoint(x: CGFloat.nan, y: 0), to: middle, in: phone, remote: remote)
         for factor in [CGFloat.nan, .infinity, -1, 0] {
             viewport.adjust(by: factor, from: middle, to: middle, in: phone, remote: remote)
         }
@@ -51,5 +52,13 @@ final class DesktopViewportTests: XCTestCase {
         viewport.adjust(by: 2, from: middle, to: middle, in: phone, remote: .zero)
         XCTAssertEqual(viewport.scale, 1)
         XCTAssertNil(viewport.crop(in: phone, remote: remote))
+    }
+
+    func testZoomStaysInsideAnOffsetMacDisplay() {
+        let display = CGRect(x: 1920, y: 360, width: 2400, height: 1080)
+        viewport.adjust(by: 2, from: middle, to: middle, in: phone, remote: display.size)
+        XCTAssertEqual(viewport.crop(in: phone, within: display), CGRect(x: 2520, y: 360, width: 1200, height: 1080))
+        viewport.adjust(by: 8, from: middle, to: CGPoint(x: -5000, y: -5000), in: phone, remote: display.size)
+        XCTAssertTrue(display.contains(viewport.crop(in: phone, within: display)))
     }
 }

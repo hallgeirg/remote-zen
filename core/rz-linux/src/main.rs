@@ -15,6 +15,7 @@
 mod credentials;
 mod devices;
 mod tailscale;
+mod viewport;
 
 use eframe::egui;
 use rz_common::TrustStore;
@@ -104,6 +105,8 @@ struct App {
     store: Arc<TrustStore>,
     texture: Option<egui::TextureHandle>,
     texture_generation: u64,
+    viewport: viewport::Viewport,
+    zoom_step: f32,
     drawn_frames: u32,
     last_pointer: Option<(u16, u16, u8)>,
     held_keys: HashSet<u16>,
@@ -133,6 +136,8 @@ impl App {
             store: Arc::new(open_trust_store()),
             texture: None,
             texture_generation: 0,
+            viewport: viewport::Viewport::default(),
+            zoom_step: 1.0,
             drawn_frames: 0,
             last_pointer: None,
             held_keys: HashSet::new(),
@@ -192,6 +197,9 @@ impl App {
         {
             match result {
                 Ok(c) => {
+                    self.viewport = viewport::Viewport::default();
+                    self.zoom_step = 1.0;
+                    self.last_pointer = None;
                     self.login.connected(c.session.info.password_method);
                     self.status = format!("Connected to {} ({}): {}", c.endpoint.socket_addr(), c.server_name(), c.security());
                     self.phase = Phase::Connected(c);
@@ -424,16 +432,52 @@ impl App {
         }
         let Some(tex) = &self.texture else { return };
         let size = tex.resolution_vec2();
-        // Fit the whole remote screen in the space, keeping its shape.
-        let avail = ui.available_size();
-        let scale = (avail.x / size.x).min(avail.y / size.y).min(1.0).max(0.05);
-        let shown = size * scale;
-        let resp = ui.add(egui::Image::new(egui::load::SizedTexture::new(tex.id(), shown)).sense(egui::Sense::click_and_drag()));
+        let bounds = ui.available_rect_before_wrap();
+        if !bounds.is_positive() { return; }
+        let before = self.viewport.image(bounds, size);
+        let resp = ui.allocate_rect(bounds.intersect(before), egui::Sense::click_and_drag());
+        let (zoom, touch, pointer, wheel) = ui.input(|i| {
+            (i.zoom_delta(), i.multi_touch(), i.pointer.hover_pos(), i.raw_scroll_delta)
+        });
+        let middle = bounds.center();
+        let step = std::mem::replace(&mut self.zoom_step, 1.0);
+        let mut local = self.viewport.editing;
+        if step != 1.0 {
+            self.viewport.adjust(bounds, size, step, middle, middle);
+            local = true;
+        } else if let Some(t) = touch.filter(|t| bounds.contains(t.center_pos)) {
+            self.viewport.adjust(bounds, size, t.zoom_delta, t.center_pos - t.translation_delta, t.center_pos);
+            local = true;
+        } else if zoom != 1.0 && let Some(p) = pointer.filter(|p| bounds.contains(*p)) {
+            self.viewport.adjust(bounds, size, zoom, p, p);
+            local = true;
+        } else if self.viewport.editing {
+            let delta = if resp.dragged() { resp.drag_delta() }
+                else if resp.hovered() { wheel } else { egui::Vec2::ZERO };
+            self.viewport.adjust(bounds, size, 1.0, middle, middle + delta);
+        }
+        let image = self.viewport.image(bounds, size);
+        let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+        ui.painter().with_clip_rect(bounds.intersect(ui.clip_rect()))
+            .image(tex.id(), image, uv, egui::Color32::WHITE);
         self.drawn_frames = self.drawn_frames.saturating_add(1);
-        self.forward_input(ui, &resp, size, scale);
+        if local {
+            if resp.hovered() || resp.dragged() {
+                ui.ctx().set_cursor_icon(if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+            }
+            // Never leave a remote drag or modifier pressed when local gestures take over.
+            if let Some((x, y, b)) = self.last_pointer.take() && b != 0 {
+                let _ = c.session.pointer(x, y, 0);
+            }
+            for k in self.held_keys.drain() {
+                let _ = c.session.key(k, None, false);
+            }
+        } else {
+            self.forward_input(ui, &resp, size, image);
+        }
     }
 
-    fn forward_input(&mut self, ui: &mut egui::Ui, resp: &egui::Response, size: egui::Vec2, scale: f32) {
+    fn forward_input(&mut self, ui: &mut egui::Ui, resp: &egui::Response, size: egui::Vec2, image: egui::Rect) {
         let Phase::Connected(c) = &self.phase else { return };
         let (focused, events, pointer, buttons, scroll) = ui.input(|i| {
             let mut b = 0u8;
@@ -467,9 +511,7 @@ impl App {
         if let Some(p) = pointer
             && (resp.hovered() || resp.dragged())
         {
-            let local = (p - resp.rect.min) / scale;
-            let x = local.x.clamp(0.0, size.x - 1.0) as u16;
-            let y = local.y.clamp(0.0, size.y - 1.0) as u16;
+            let (x, y) = viewport::pixel(p, image, size);
             if self.last_pointer != Some((x, y, buttons)) {
                 let _ = c.session.pointer(x, y, buttons);
                 self.last_pointer = Some((x, y, buttons));
@@ -635,12 +677,30 @@ impl eframe::App for App {
                 egui::Panel::top("bar").show(ui, |ui| {
                     ui.horizontal(|ui| {
                         if ui.button("Disconnect").clicked() { self.disconnect(); }
+                        ui.separator();
+                        let edit = self.viewport.editing;
+                        if ui.selectable_label(edit, if edit { "Done" } else { "Zoom" })
+                            .on_hover_text("Pinch or Ctrl+scroll to zoom. In Zoom mode, drag to pan.").clicked() {
+                            self.viewport.editing = !edit;
+                        }
+                        for (label, step, enabled) in [("−", 0.5, self.viewport.zoom > 1.0), ("+", 2.0, self.viewport.zoom < 8.0)] {
+                            if ui.add_enabled(enabled, egui::Button::new(label).min_size(egui::vec2(26.0, 22.0))).clicked() {
+                                self.zoom_step = step;
+                                self.viewport.editing = true;
+                            }
+                        }
+                        ui.monospace(format!("{:.1}×", self.viewport.zoom));
+                        if ui.button("Fit").on_hover_text("Show the whole desktop and resume control").clicked() {
+                            self.viewport = viewport::Viewport::default();
+                        }
+                        ui.separator();
                         if let Some(warning) = self.login.warning {
                             ui.colored_label(ui.visuals().warn_fg_color, warning);
                         } else if let Some(message) = self.login.progress() {
                             ui.label(message);
                         }
-                        ui.add(egui::Label::new(&self.status).truncate()).on_hover_text(&self.status);
+                        let hint = if self.viewport.editing { "Drag to pan · Done to resume control" } else { &self.status };
+                        ui.add(egui::Label::new(hint).truncate()).on_hover_text(&self.status);
                     });
                 });
                 egui::CentralPanel::default().show(ui, |ui| self.desktop(ui));

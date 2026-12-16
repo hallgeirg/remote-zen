@@ -24,6 +24,9 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
     #if os(iOS)
     /// Belongs to the session even when SwiftUI replaces the Metal view.
     var viewport = DesktopViewport()
+    var onPinchFinished: (() -> Void)?
+    #else
+    let zoom = MacDesktopZoom()
     #endif
 
     private let device = MTLCreateSystemDefaultDevice()!
@@ -258,7 +261,7 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
 
     /// The part of the remote picture (pixels) a view shows: its own (a Separate
     /// Windows window), else `primaryCrop`, else all of it.
-    func crop(for v: AnyObject?) -> CGRect {
+    func baseCrop(for v: AnyObject?) -> CGRect {
         let full = CGRect(origin: .zero, size: remoteSize)
         var c = primaryCrop
         #if os(macOS)
@@ -267,6 +270,16 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
         guard let c else { return full }
         let r = c.intersection(full)
         return r.isNull || r.isEmpty ? full : r
+    }
+
+    func crop(for v: AnyObject?) -> CGRect {
+        let base = baseCrop(for: v)
+        #if os(macOS)
+        if let m = v as? DesktopMTKView {
+            return m.zoom.viewport.crop(in: m.bounds.size, within: base)
+        }
+        #endif
+        return base
     }
 
     /// Where the remote picture (or the `crop` of it) sits inside a view of `size`, aspect-fit.
@@ -402,6 +415,29 @@ final class DesktopMTKView: MTKView {
     /// A Separate Windows window: the part of the remote picture (pixels) it shows.
     var ownCrop: CGRect?
     private var tracking: NSTrackingArea?
+    private let separateZoom = MacDesktopZoom()
+    var zoom: MacDesktopZoom {
+        if ownCrop == nil, let controller { return controller.zoom }
+        return separateZoom
+    }
+
+    func changeZoom(_ factor: CGFloat, at p: CGPoint, move: CGPoint = .zero) {
+        guard let c = controller, c.buttons == 0 else { return }
+        let end = CGPoint(x: p.x + move.x, y: p.y + move.y)
+        zoom.viewport.adjust(by: factor, from: p, to: end, in: bounds.size, remote: c.baseCrop(for: self).size)
+        needsDisplay = true
+    }
+
+    override func magnify(with event: NSEvent) {
+        guard controller?.buttons == 0 else { return }
+        if ownCrop == nil { zoom.editing = true }
+        changeZoom(max(0.01, 1 + event.magnification), at: convert(event.locationInWindow, from: nil))
+    }
+
+    override func smartMagnify(with event: NSEvent) {
+        changeZoom(zoom.viewport.scale > 1 ? 1 / zoom.viewport.scale : 2, at: convert(event.locationInWindow, from: nil))
+        zoom.editing = ownCrop == nil && zoom.viewport.scale > 1
+    }
 
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { true } // origin top-left, like the remote screen
@@ -429,16 +465,21 @@ final class DesktopMTKView: MTKView {
     }
 
     private func send(_ e: NSEvent) {
+        guard !zoom.editing else { return }
         controller?.pointer(at: convert(e.locationInWindow, from: nil), in: bounds.size, from: self)
     }
     private func press(_ bit: UInt8, _ down: Bool, _ e: NSEvent) {
-        guard let c = controller else { return }
+        guard let c = controller, !zoom.editing else { return }
         if down { c.buttons |= bit } else { c.buttons &= ~bit }
         send(e)
     }
 
     override func mouseMoved(with e: NSEvent) { send(e) }
-    override func mouseDragged(with e: NSEvent) { send(e) }
+    override func mouseDragged(with e: NSEvent) {
+        if zoom.editing {
+            changeZoom(1, at: .zero, move: CGPoint(x: e.deltaX, y: e.deltaY))
+        } else { send(e) }
+    }
     override func rightMouseDragged(with e: NSEvent) { send(e) }
     override func otherMouseDragged(with e: NSEvent) { send(e) }
     override func mouseDown(with e: NSEvent) { window?.makeFirstResponder(self); press(Buttons.left, true, e) }
@@ -451,6 +492,15 @@ final class DesktopMTKView: MTKView {
     private var scrollY: CGFloat = 0, scrollX: CGFloat = 0
     override func scrollWheel(with e: NSEvent) {
         let p = convert(e.locationInWindow, from: nil)
+        if e.modifierFlags.contains(.control) {
+            changeZoom(pow(1.01, e.scrollingDeltaY * (e.hasPreciseScrollingDeltas ? 1 : 10)), at: p)
+            return
+        }
+        if zoom.editing || (ownCrop != nil && zoom.viewport.scale > 1 && e.modifierFlags.contains(.option)) {
+            let scale: CGFloat = e.hasPreciseScrollingDeltas ? 1 : 32
+            changeZoom(1, at: p, move: CGPoint(x: e.scrollingDeltaX * scale, y: e.scrollingDeltaY * scale))
+            return
+        }
         let step: CGFloat = e.hasPreciseScrollingDeltas ? 30 : 1
         scrollY += e.scrollingDeltaY; scrollX += e.scrollingDeltaX
         while abs(scrollY) >= step {
@@ -692,7 +742,14 @@ final class DesktopMTKView: MTKView, UIKeyInput {
 
     func setUp() {
         isMultipleTouchEnabled = true
-        if trackpad { setUpTrackpad() }
+        if trackpad {
+            setUpTrackpad()
+            isAccessibilityElement = true
+            accessibilityLabel = "Desktop picture"
+            accessibilityHint = "Pinch to zoom or move one finger to control the pointer"
+            accessibilityIdentifier = "Desktop picture"
+            addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(quickPinch(_:))))
+        }
         let twoFingerTap = UITapGestureRecognizer(target: self, action: #selector(rightClick(_:)))
         twoFingerTap.numberOfTouchesRequired = 2
         addGestureRecognizer(twoFingerTap)
@@ -705,6 +762,22 @@ final class DesktopMTKView: MTKView, UIKeyInput {
         drop.targeted = { [weak self] t in self?.controller?.onDropTargeted?(t) }
         drop.dropped = { [weak self] urls in self?.controller?.onDropFiles?(urls, true) }
         addInteraction(UIDropInteraction(delegate: drop))
+    }
+
+    /// On the phone a pinch can begin directly on the trackpad. A parallel
+    /// two-finger swipe still belongs to the scroll recognizer.
+    @objc private func quickPinch(_ g: UIPinchGestureRecognizer) {
+        switch g.state {
+        case .began, .changed:
+            scroller.stop()
+            let p = g.location(in: self)
+            adjustZoom(by: g.scale, from: p, to: p)
+            g.scale = 1
+            placeCursor()
+        case .ended:
+            if let controller, controller.viewport.scale > 1 { controller.onPinchFinished?() }
+        default: break
+        }
     }
 
     // One finger (or a trackpad/mouse click): left button at that spot.

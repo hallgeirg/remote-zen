@@ -15,6 +15,22 @@ final class DesktopZoomUITests: XCTestCase {
     }
 
     @MainActor
+    func testPhonePinchesDirectlyAndTwoFingerTapStaysInControlMode() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone)
+        let app = openDesktop()
+        let area = app.otherElements["Zoom Area"]
+        let picture = app.otherElements["Desktop picture"]
+        XCTAssertTrue(picture.waitForExistence(timeout: 5))
+        picture.twoFingerTap()
+        XCTAssertFalse(area.exists)
+        picture.pinch(withScale: 2.2, velocity: 3)
+        XCTAssertTrue(area.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Zoom Out"].isEnabled)
+        app.buttons["Done"].tap()
+        XCTAssertFalse(area.exists)
+    }
+
+    @MainActor
     func testPinchPanResumeAndFit() throws {
         let app = openDesktop()
         let zoom = app.buttons["Zoom Desktop"]

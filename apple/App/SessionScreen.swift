@@ -367,6 +367,9 @@ final class SessionModel: ObservableObject {
                     adjustingZoom = false
                     #endif
                     let c = DesktopController()
+                    #if os(iOS)
+                    c.onPinchFinished = { [weak self] in self?.adjustingZoom = true }
+                    #endif
                     c.onClosed = { [weak self] r in
                         guard let self else { return }
                         self.endSeparate()
@@ -834,6 +837,9 @@ private struct SessionBody: View {
                 #else
                 DesktopHostView(controller: c, active: active)
                     .ignoresSafeArea(edges: [.bottom, .trailing])
+                    .overlay(alignment: .topTrailing) {
+                        MacZoomBar(controller: c, zoom: c.zoom).padding(10)
+                    }
                 #endif
             }
                 .ignoresSafeArea(edges: .bottom)
