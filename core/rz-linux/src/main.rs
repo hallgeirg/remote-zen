@@ -50,7 +50,7 @@ fn parse_args() -> Result<Args, String> {
                 a.smoke_timeout = Duration::from_secs(s.parse().map_err(|_| format!("not a number of seconds: {s}"))?);
             }
             "--version" | "-V" => {
-                println!("remote-zen {} (rz-linux, Tailscale + VNC + keyring)", env!("CARGO_PKG_VERSION"));
+                println!("remote-zen {} (Mobilzoom 1.1, Tailscale + VNC + zoom + keyring)", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
             "--help" | "-h" => {
@@ -271,7 +271,7 @@ impl App {
     fn connection_form(&mut self, ui: &mut egui::Ui, compact: bool) {
         use egui::{Atom, Button, Color32, RichText, TextEdit};
         ui.spacing_mut().item_spacing.y = if compact { 4.0 } else { 8.0 };
-        ui.label(RichText::new("Remote Zen").size(15.0).strong().color(ui.visuals().hyperlink_color));
+        ui.label(RichText::new("Mobilzoom").size(15.0).strong().color(ui.visuals().hyperlink_color));
         ui.label(RichText::new("Connect to a desktop").size(26.0).strong());
         if let Some(device) = self.devices.selected(&self.host) {
             ui.label(format!("{}  ·  {}  ·  {}", device.name, device.os, device.ip));
@@ -392,7 +392,7 @@ impl App {
         ui.heading("First connection to this server");
         ui.label(format!("{endpoint} presented a certificate with this fingerprint:"));
         ui.monospace(&fingerprint);
-        ui.label("Compare it with the server's own fingerprint before you trust it. Remote Zen remembers it and refuses the server if it ever changes.");
+        ui.label("Compare it with the server's own fingerprint before you trust it. Mobilzoom remembers it and refuses the server if it ever changes.");
         ui.horizontal(|ui| {
             if ui.button("Trust and connect").clicked() {
                 match session::trust(&self.store, &endpoint, &fingerprint) {
@@ -733,11 +733,11 @@ fn main() {
     let exit = Arc::new(AtomicI32::new(0));
     let exit_for_app = exit.clone();
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("Remote Zen").with_app_id(APP_ID).with_inner_size([1100.0, 760.0]).with_min_inner_size([620.0, 444.0]),
+        viewport: egui::ViewportBuilder::default().with_title("Mobilzoom").with_app_id(APP_ID).with_inner_size([1100.0, 760.0]).with_min_inner_size([620.0, 444.0]),
         ..Default::default()
     };
     let result = eframe::run_native(
-        "Remote Zen",
+        "Mobilzoom",
         options,
         Box::new(move |cc| {
             let mut app = App::new(args, exit_for_app);

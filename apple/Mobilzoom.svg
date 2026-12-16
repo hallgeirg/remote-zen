@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="night" x1="0%" x2="85%" y1="0%" y2="100%">
+      <stop stop-color="#16436B"/><stop offset="1" stop-color="#091832"/>
+    </linearGradient>
+    <linearGradient id="glass" x1="5%" x2="70%" y1="0%" y2="100%">
+      <stop stop-color="#6EFFF0"/><stop offset="1" stop-color="#31BDE8"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#night)"/>
+  <g stroke="#F0F9FF" stroke-width="55" stroke-linecap="round" fill="none">
+    <path d="M735 319V275Q735 220 680 220H215Q160 220 160 275V578Q160 633 215 633H357"/>
+    <path d="M365 649L330 754H263M331 754H430"/>
+  </g>
+  <g fill="none" stroke="url(#glass)" stroke-width="62">
+    <circle cx="614" cy="550" r="176"/>
+  </g>
+  <path d="M742 678L864 800" fill="none" stroke="#39C4E7" stroke-width="85" stroke-linecap="round"/>
+  <path d="M548 550H680M614 484V616" fill="none" stroke="#F0F9FF" stroke-width="38" stroke-linecap="round"/>
+</svg>

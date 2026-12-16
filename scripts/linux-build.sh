@@ -28,11 +28,13 @@ mkdir -p "$STAGE/$NAME/bin" "$STAGE/$NAME/share/applications" "$STAGE/$NAME/libe
 install -m 755 "$TARGET/release/remote-zen" "$STAGE/$NAME/bin/remote-zen"
 install -m 755 "$TARGET/release/examples/test_screen" "$STAGE/$NAME/libexec/remote-zen-test-screen"
 strip "$STAGE/$NAME/bin/remote-zen" "$STAGE/$NAME/libexec/remote-zen-test-screen"
+install -Dm644 apple/Mobilzoom.svg "$STAGE/$NAME/share/icons/hicolor/scalable/apps/mobilzoom.svg"
 cp LICENSE "$STAGE/$NAME/LICENSE"
 cat > "$STAGE/$NAME/share/applications/remote-zen.desktop" <<EOF
 [Desktop Entry]
 Type=Application
-Name=Remote Zen
+Name=Mobilzoom
+Icon=mobilzoom
 Comment=Connect to VNC desktops on your Tailscale network
 Exec=remote-zen
 Terminal=false

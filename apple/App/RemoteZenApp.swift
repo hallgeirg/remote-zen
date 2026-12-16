@@ -102,7 +102,7 @@ struct ContentView: View {
                 }
                 TailnetSection(peers: myPeers, onAdded: { h in selection = h.id; editing = h }, onEdit: { editing = $0 })
             }
-            .navigationTitle("Remote Zen")
+            .navigationTitle("Mobilzoom")
             .toolbar {
                 ToolbarItem {
                     Menu {
@@ -508,7 +508,7 @@ struct HostDetail: View {
                     .font(.callout).foregroundStyle(.secondary)
             }
             if !host.sshEnabled && host.desktop == .none {
-                Text("Nothing answers on \(host.name.isEmpty ? host.address : host.name) yet. Turn on Remote Login (SSH), Screen Sharing (VNC) or Remote Desktop (RDP) there; Remote Zen checks again every few minutes.")
+                Text("Nothing answers on \(host.name.isEmpty ? host.address : host.name) yet. Turn on Remote Login (SSH), Screen Sharing (VNC) or Remote Desktop (RDP) there; Mobilzoom checks again every few minutes.")
                     .multilineTextAlignment(.center).foregroundStyle(.secondary).frame(maxWidth: 420)
                 if host.tailnet { Button("Check Again") { model.checkAgain(host) } }
             }
