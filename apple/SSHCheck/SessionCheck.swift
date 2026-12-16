@@ -22,6 +22,9 @@ final class SessionCheck: XCTestCase {
         // A reconnection check can start alongside one known, connected terminal.
         // Never close it, activate a different tab or type in a terminal.
         let keepFirst = env["MZ_CHECK_KEEP_FIRST"] == "1"
+        let parked = try env["MZ_CHECK_PARKED"].flatMap { Data(base64Encoded: $0) }
+            .map { try JSONDecoder().decode([String].self, from: $0) } ?? []
+        guard Set(parked).isDisjoint(with: targets.map(\.name)) else { return XCTFail("Ambiguous tab") }
         let original = targets[0].name + " — Terminal"
         if keepFirst && app.state == .notRunning { return XCTFail("Existing client no longer running") }
         app.activate()
@@ -44,6 +47,24 @@ final class SessionCheck: XCTestCase {
             if onList() { return true }
             if keepFirst {
                 guard originalActive() else { return false }
+            } else if disconnect.exists {
+                // Back from a known, already open tab only. It belongs to a
+                // separate host, so it can never match the test's close guard.
+                let bar = app.navigationBars.firstMatch
+                guard !parked.isEmpty, bar.exists, !app.alerts.firstMatch.exists,
+                      !app.sheets.firstMatch.exists, !app.secureTextFields.firstMatch.exists else {
+                    print("MZ_STATE protected=true")
+                    return false
+                }
+                let title = bar.identifier
+                guard parked.contains(where: { name in
+                    ["Terminal", "Desktop"].contains { kind in
+                        title == name + " — " + kind || title.hasPrefix(name + " — " + kind + " ")
+                    }
+                }) else {
+                    print("MZ_STATE unrecognized=true")
+                    return false
+                }
             } else {
                 guard !disconnect.exists, !app.secureTextFields.firstMatch.exists,
                       app.buttons["Edit Host…"].exists || app.staticTexts["Pick a host"].exists else { return false }
@@ -127,6 +148,11 @@ final class SessionCheck: XCTestCase {
             guard XCTWaiter.wait(for: [closed], timeout: 5) == .completed else { return XCTFail("Session still active") }
             if keepFirst {
                 guard current.waitForExistence(timeout: 5), originalActive() else { return XCTFail("Original tab not visible") }
+            } else if i + 1 < targets.count {
+                let settled = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                    !disconnect.exists && (edit.exists || onList())
+                }, object: nil)
+                _ = XCTWaiter.wait(for: [settled], timeout: 3)
             }
         }
         print("MZ_CHECK completed")
