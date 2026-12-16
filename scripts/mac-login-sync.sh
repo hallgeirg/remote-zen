@@ -42,7 +42,7 @@ xcodebuild -create-xcframework -library "$CARGO_TARGET_DIR/release/librz_core.a"
       -destination 'platform=macOS,arch=arm64' -derivedDataPath "$work/Derived" \
       -clonedSourcePackagesDirPath "$HOME/.cache/remote-zen/swift-packages" \
       -jobs "$CARGO_BUILD_JOBS" ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGN_IDENTITY=- \
-      CODE_SIGNING_ALLOWED=YES CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= build
+      CODE_SIGNING_ALLOWED=YES CODE_SIGN_STYLE=Manual CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO DEVELOPMENT_TEAM= build
 )
 app="$work/Derived/Build/Products/Release/RemoteZen.app"
 codesign --verify --deep --strict "$app"
