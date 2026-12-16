@@ -607,3 +607,52 @@ fn relay_refuses_unknown_devices_and_oversized_or_unauthenticated_frames() {
         0
     );
 }
+
+#[test]
+fn a_valid_upload_cannot_be_replayed_into_a_new_mobile_connection() {
+    use std::io::{self, Cursor, Read, Write};
+    // Keep the two byte streams independent. Reusing a Cursor for both
+    // directions would let the first reply overwrite the incoming nonce.
+    struct Transcript {
+        input: Cursor<Vec<u8>>,
+        output: Vec<u8>,
+    }
+    impl Read for Transcript {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+    impl Write for Transcript {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.output.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let pair = Paired::new(Fleet::new());
+    let f = &pair.fleet;
+    f.refresh(COUNT, Some("fixture-only"));
+    let mut recording = Transcript {
+        input: Cursor::new(vec![42; 32]),
+        output: vec![],
+    };
+    assert!(matches!(
+        pair.client().exchange(&mut recording),
+        Err(Error::Io)
+    ));
+    assert!(recording.output.len() > 32 + 4 * (COUNT * COUNT + 1) + COUNT * 48);
+    let mut replay = Transcript {
+        input: Cursor::new(recording.output),
+        output: vec![],
+    };
+    assert!(matches!(
+        pair.relay().exchange(&mut replay, pair.phone_ip),
+        Err(Error::Crypto)
+    ));
+    assert_eq!(replay.output.len(), 32);
+    let hub = f.roots[0].path().join("exchange");
+    assert_eq!(fs::read_dir(&hub).unwrap().count(), 0);
+    assert_eq!(pair.exchange().sent, COUNT);
+    assert_eq!(fs::read_dir(hub).unwrap().count(), COUNT);
+}
