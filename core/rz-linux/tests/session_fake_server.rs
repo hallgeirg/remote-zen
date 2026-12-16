@@ -147,3 +147,27 @@ fn trust_store_asks_first_and_refuses_a_changed_certificate() {
     let e: ConnectError = rz_vnc::VncError::from(store.check(&key, "BB", NewKeyPolicy::AskFirst).unwrap_err()).into();
     assert!(matches!(e, ConnectError::Changed { ref pinned, ref presented, .. } if pinned == "AA" && presented == "BB"), "{e:?}");
 }
+
+#[test]
+fn cancelling_and_timing_out_close_a_stalled_handshake() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    for timeout in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = Endpoint::parse(&listener.local_addr().unwrap().to_string()).unwrap();
+        let pending = session::Pending::start(target, String::new(), String::new(), temp_store("cancel"), Arc::new(|| {})).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        peer.write_all(b"RFB 003.008\n").unwrap();
+        let mut reply = [0; 12];
+        peer.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"RFB 003.008\n");
+        assert!(pending.poll(Instant::now()).is_none());
+        if timeout {
+            let result = pending.poll(Instant::now() + Duration::from_secs(21));
+            assert!(matches!(result, Some(Err(ConnectError::Other(m))) if m.contains("20 seconds")));
+        }
+        drop(pending);
+        assert_eq!(peer.read(&mut reply).unwrap(), 0);
+    }
+}

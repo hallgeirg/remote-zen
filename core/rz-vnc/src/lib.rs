@@ -318,6 +318,11 @@ fn handshake(socket: Socket, creds: &Credentials, pin: Option<&TlsPin>, quality:
     if sec != SEC_NONE || minor >= 8 {
         let result = read_u32(s)?;
         if result != 0 {
+            // Apple's 003.889 can leave the socket open after SecurityResult
+            // without the reason string required by RFB 3.8.
+            if minor == 889 {
+                return Err(VncError::AuthFailed("The Mac declined the login. Check the account, password and Screen Sharing access.".into()));
+            }
             let reason = if minor >= 8 {
                 read_u32(s).ok().and_then(|n| read_vec(s, n as usize).ok()).map(|v| String::from_utf8_lossy(&v).to_string())
             } else {
@@ -894,6 +899,24 @@ mod security_choice_tests {
 
     fn creds(user: &str) -> Credentials {
         Credentials { username: user.into(), password: "pw".into() }
+    }
+
+    #[test]
+    fn apple_rejection_ends_at_the_result_but_rfb38_reads_the_reason() {
+        use std::os::unix::net::UnixStream;
+        for (banner, expected) in [
+            ("RFB 003.889\n", "Screen Sharing"),
+            ("RFB 003.008\n", "server message"),
+        ] {
+            let (client, mut server) = UnixStream::pair().unwrap();
+            // A rejected Apple login can leave the stream open without a reason.
+            // A sentinel after SecurityResult makes an extra read observable without a timer.
+            server.write_all(banner.as_bytes()).unwrap();
+            server.write_all(&[1, SEC_NONE, 0, 0, 0, 1]).unwrap();
+            server.write_all(b"\0\0\0\x0eserver message").unwrap();
+            let result = handshake(Socket::Unix(client), &creds(""), None, Quality::default());
+            assert!(matches!(result, Err(VncError::AuthFailed(ref m)) if m.contains(expected)));
+        }
     }
 
     #[test]

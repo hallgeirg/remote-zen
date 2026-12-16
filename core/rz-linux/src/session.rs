@@ -11,7 +11,8 @@ use rz_common::{FrameSink, NewKeyPolicy, Socket, TrustError, TrustStore};
 use rz_vnc::{Credentials, Quality, TlsPin, VncError, VncSession};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_PORT: u16 = 5900;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -231,15 +232,86 @@ impl Connection {
 }
 
 /// Connects to one server. Blocking: call it off the UI thread.
-/// `username` is only for Macs (Apple login); empty otherwise.
 pub fn connect(endpoint: &Endpoint, username: &str, password: &str, store: Arc<TrustStore>, repaint: Repaint) -> Result<Connection, ConnectError> {
-    let socket = Socket::connect_tcp(&endpoint.socket_addr(), CONNECT_TIMEOUT).map_err(|e| ConnectError::Other(format!("Could not reach {}: {e}", endpoint.socket_addr())))?;
     let creds = Credentials { username: username.to_string(), password: password.to_string() };
+    login(dial(endpoint)?, endpoint, creds, store, repaint)
+}
+
+fn dial(endpoint: &Endpoint) -> Result<Socket, ConnectError> {
+    Socket::connect_tcp(&endpoint.socket_addr(), CONNECT_TIMEOUT)
+        .map_err(|e| ConnectError::Other(format!("Could not reach {}: {e}", endpoint.socket_addr())))
+}
+
+fn login(socket: Socket, endpoint: &Endpoint, creds: Credentials, store: Arc<TrustStore>, repaint: Repaint) -> Result<Connection, ConnectError> {
     let pin = TlsPin { host: endpoint.host.clone(), port: endpoint.port, policy: NewKeyPolicy::AskFirst, store };
     let screen = Arc::new(Mutex::new(Screen::default()));
     let sink = Arc::new(Sink { screen: screen.clone(), repaint });
     let session = VncSession::connect_with(socket, &creds, Some(&pin), Quality::default(), sink)?;
     Ok(Connection { endpoint: endpoint.clone(), session, screen })
+}
+
+#[derive(Default)]
+struct Handshake {
+    socket: Option<Socket>,
+    cancelled: bool,
+}
+
+/// Dropping a pending login closes the handshake socket. A late DNS or TCP
+/// completion must also stop before sending credentials.
+pub struct Pending {
+    result: Receiver<Result<Connection, ConnectError>>,
+    deadline: Instant,
+    interrupt: Arc<Mutex<Handshake>>,
+}
+
+impl Pending {
+    pub fn start(endpoint: Endpoint, username: String, password: String, store: Arc<TrustStore>, repaint: Repaint) -> Result<Self, ConnectError> {
+        let (tx, result) = channel();
+        let interrupt = Arc::new(Mutex::new(Handshake::default()));
+        let pending = Self { result, deadline: Instant::now() + Duration::from_secs(20), interrupt };
+        let watch = pending.interrupt.clone();
+        std::thread::Builder::new().name("rz-connect".into()).spawn(move || {
+            let attempt = dial(&endpoint).and_then(|socket| {
+                let copy = socket.try_clone().map_err(|e| ConnectError::Other(e.to_string()))?;
+                {
+                    let mut handshake = watch.lock().unwrap();
+                    if handshake.cancelled {
+                        return Err(ConnectError::Other("Cancelled".into()));
+                    }
+                    handshake.socket = Some(copy);
+                }
+                login(socket, &endpoint, Credentials { username, password }, store, repaint.clone())
+            });
+            let _ = tx.send(attempt);
+            repaint();
+        }).map_err(|e| ConnectError::Other(e.to_string()))?;
+        Ok(pending)
+    }
+
+    pub fn poll(&self, now: Instant) -> Option<Result<Connection, ConnectError>> {
+        match self.result.try_recv() {
+            Ok(result) => {
+                // The established session now owns the socket, with no idle timeout.
+                self.interrupt.lock().unwrap().socket.take();
+                Some(result)
+            }
+            Err(TryRecvError::Empty) if now < self.deadline => None,
+            Err(TryRecvError::Empty) => Some(Err(ConnectError::Other(
+                "No response within 20 seconds. Check that the computer is awake and screen sharing is enabled.".into()
+            ))),
+            Err(TryRecvError::Disconnected) => Some(Err(ConnectError::Other("Connection worker stopped.".into()))),
+        }
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let mut handshake = self.interrupt.lock().unwrap();
+        handshake.cancelled = true;
+        if let Some(socket) = handshake.socket.take() {
+            socket.shutdown();
+        }
+    }
 }
 
 /// Pins a certificate the person accepted after seeing its fingerprint.

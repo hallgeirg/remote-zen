@@ -1,6 +1,6 @@
 //! Remote Zen for Linux: one VNC desktop at a time, on the shared Rust core.
 //!
-//!   remote-zen                          open the window, type a host, Connect
+//!   remote-zen                          pick a Tailscale device or type a VNC host
 //!   remote-zen --connect HOST[:PORT]    fill in the host and connect right away
 //!   remote-zen --username NAME          for Macs (Apple login) and wayvnc
 //!   remote-zen --version
@@ -12,13 +12,15 @@
 //! Passwords are typed in the window only, kept in memory for the session and
 //! never written anywhere.
 
+mod devices;
+mod tailscale;
+
 use eframe::egui;
 use rz_common::TrustStore;
 use rz_linux::session::{self, ConnectError, Connection, Endpoint};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -46,7 +48,7 @@ fn parse_args() -> Result<Args, String> {
                 a.smoke_timeout = Duration::from_secs(s.parse().map_err(|_| format!("not a number of seconds: {s}"))?);
             }
             "--version" | "-V" => {
-                println!("remote-zen {} (rz-linux, VNC)", env!("CARGO_PKG_VERSION"));
+                println!("remote-zen {} (rz-linux, Tailscale + VNC)", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
             "--help" | "-h" => {
@@ -75,7 +77,7 @@ fn open_trust_store() -> TrustStore {
 
 enum Phase {
     Idle,
-    Connecting(Receiver<Result<Connection, ConnectError>>),
+    Connecting(session::Pending),
     /// A TLS server we have not seen: its fingerprint, waiting for the person.
     AskTrust { endpoint: String, fingerprint: String },
     Connected(Connection),
@@ -91,6 +93,7 @@ struct Smoke {
 }
 
 struct App {
+    devices: devices::Sidebar,
     host: String,
     username: String,
     password: String,
@@ -119,6 +122,7 @@ impl App {
             exit,
         });
         App {
+            devices: devices::Sidebar::default(),
             host: args.connect.clone().unwrap_or_default(),
             username: args.username,
             password: String::new(),
@@ -144,20 +148,15 @@ impl App {
                 return;
             }
         };
-        let (tx, rx) = channel();
-        let (store, user, pass) = (self.store.clone(), self.username.clone(), self.password.clone());
         let repaint_ctx = ctx.clone();
-        let wake = ctx.clone();
-        std::thread::Builder::new()
-            .name("rz-connect".into())
-            .spawn(move || {
-                let repaint: session::Repaint = Arc::new(move || repaint_ctx.request_repaint());
-                let _ = tx.send(session::connect(&endpoint, &user, &pass, store, repaint));
-                wake.request_repaint();
-            })
-            .expect("spawn connect thread");
-        self.status = format!("Connecting to {}…", self.host.trim());
-        self.phase = Phase::Connecting(rx);
+        let repaint: session::Repaint = Arc::new(move || repaint_ctx.request_repaint());
+        match session::Pending::start(endpoint, self.username.clone(), self.password.clone(), self.store.clone(), repaint) {
+            Ok(pending) => {
+                self.status = format!("Connecting to {}…", self.host.trim());
+                self.phase = Phase::Connecting(pending);
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
     }
 
     fn disconnect(&mut self) {
@@ -184,22 +183,24 @@ impl App {
 
     /// Moves state forward: connect results and the session ending.
     fn poll(&mut self) {
-        if let Phase::Connecting(rx) = &self.phase {
-            match rx.try_recv() {
-                Ok(Ok(c)) => {
+        if let Phase::Connecting(pending) = &self.phase
+            && let Some(result) = pending.poll(Instant::now())
+        {
+            match result {
+                Ok(c) => {
+                    self.password.clear();
                     self.status = format!("Connected to {} ({}): {}", c.endpoint.socket_addr(), c.server_name(), c.security());
                     self.phase = Phase::Connected(c);
                 }
-                Ok(Err(ConnectError::Untrusted { endpoint, fingerprint })) => {
+                Err(ConnectError::Untrusted { endpoint, fingerprint }) => {
                     self.status = "Waiting for you to check the server's certificate".into();
                     self.phase = Phase::AskTrust { endpoint, fingerprint };
                 }
-                Ok(Err(e)) => {
+                Err(e) => {
                     self.error = Some(e.to_string());
                     self.status = "Not connected".into();
                     self.phase = Phase::Idle;
                 }
-                Err(_) => {}
             }
         }
         let closed = match &self.phase {
@@ -221,39 +222,105 @@ impl App {
         }
     }
 
-    fn top_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            let busy = !matches!(self.phase, Phase::Idle);
-            ui.add_enabled_ui(!busy, |ui| {
-                ui.label("Host");
-                ui.add(egui::TextEdit::singleline(&mut self.host).hint_text("host or host:port").desired_width(200.0));
-                ui.label("User");
-                ui.add(egui::TextEdit::singleline(&mut self.username).hint_text("Mac or wayvnc only").desired_width(120.0));
-                ui.label("Password");
-                ui.add(egui::TextEdit::singleline(&mut self.password).password(true).desired_width(120.0));
+    fn home(&mut self, ui: &mut egui::Ui) {
+        let style = ui.style_mut();
+        style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(15.0));
+        style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
+        if style.visuals.dark_mode {
+            style.visuals.override_text_color = Some(egui::Color32::from_rgb(204, 213, 224));
+            style.visuals.weak_text_color = Some(egui::Color32::from_rgb(151, 163, 179));
+            style.visuals.panel_fill = egui::Color32::from_rgb(28, 33, 41);
+            style.visuals.window_fill = egui::Color32::from_rgb(20, 24, 31);
+        }
+        if let Some(host) = self.devices.show(ui, &self.host)
+            && self.host != host
+        {
+            self.host = host;
+            self.password.clear();
+            self.username.clear();
+            self.error = None;
+        }
+
+        let compact = ui.available_height() < 520.0;
+        let margin = if compact { 12 } else { 24 };
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().inner_margin(margin).fill(ui.visuals().window_fill()))
+            .show(ui, |ui| {
+                let top = ((ui.available_height() - 430.0) / 2.0).max(0.0);
+                egui::ScrollArea::vertical().id_salt("login").show(ui, |ui| {
+                    ui.add_space(top);
+                    ui.vertical_centered(|ui| {
+                        ui.set_max_width(ui.available_width().min(436.0));
+                        ui.vertical(|ui| self.connection_form(ui, compact));
+                    });
+                });
             });
-            match self.phase {
-                Phase::Idle => {
-                    if ui.button("Connect").clicked() {
-                        let ctx = ui.ctx().clone();
-                        self.connect(&ctx);
-                    }
-                }
-                Phase::Connecting(_) => {
-                    ui.spinner();
-                }
-                Phase::AskTrust { .. } => {}
-                Phase::Connected(_) => {
-                    if ui.button("Disconnect").clicked() {
-                        self.disconnect();
-                    }
-                }
+    }
+
+    fn connection_form(&mut self, ui: &mut egui::Ui, compact: bool) {
+        use egui::{Atom, Button, Color32, RichText, TextEdit};
+        ui.spacing_mut().item_spacing.y = if compact { 4.0 } else { 8.0 };
+        ui.label(RichText::new("Remote Zen").size(15.0).strong().color(ui.visuals().hyperlink_color));
+        ui.label(RichText::new("Connect to a desktop").size(26.0).strong());
+        if let Some(device) = self.devices.selected(&self.host) {
+            ui.label(format!("{}  ·  {}  ·  {}", device.name, device.os, device.ip));
+            if !device.online {
+                ui.colored_label(ui.visuals().warn_fg_color, "This device is offline in Tailscale.");
             }
+        } else {
+            ui.label("Choose a Tailscale computer or enter a VNC address.");
+        }
+        ui.add_space(if compact { 2.0 } else { 10.0 });
+        ui.label(RichText::new("Host").strong());
+        let host = ui.add(TextEdit::singleline(&mut self.host).desired_width(f32::INFINITY)
+            .margin(9.0).hint_text("Hostname or IP, optionally with a port"));
+        if host.changed() {
+            self.password.clear();
+            self.error = None;
+        }
+        let mac = self.devices.selected(&self.host).is_some_and(|d| d.os.eq_ignore_ascii_case("macos"));
+        ui.label(RichText::new("Username").strong());
+        let user = ui.add(TextEdit::singleline(&mut self.username).desired_width(f32::INFINITY)
+            .margin(9.0).hint_text(if mac { "Mac account name" } else { "For macOS or wayvnc" }));
+        ui.label(RichText::new("Password").strong());
+        let pass = ui.add(TextEdit::singleline(&mut self.password).id_salt("desktop-password").desired_width(f32::INFINITY)
+            .margin(9.0).password(true).hint_text("Desktop password"));
+        // Don't let Undo restore another machine's password after a switch.
+        if let Some(mut state) = TextEdit::load_state(ui.ctx(), pass.id) {
+            state.clear_undoer();
+            TextEdit::store_state(ui.ctx(), pass.id, state);
+        }
+        if user.changed() || pass.changed() { self.error = None; }
+        ui.label(if mac {
+            "Use the Mac account allowed in Screen Sharing."
+        } else {
+            "Use the remote computer’s VNC credentials here."
         });
-        ui.horizontal(|ui| {
-            ui.label(&self.status);
-            if let Some(e) = &self.error {
-                ui.colored_label(egui::Color32::from_rgb(220, 70, 60), e);
+        if let Some(error) = &self.error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        ui.add_space(6.0);
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if enter && host.lost_focus() { user.request_focus(); }
+        if enter && user.lost_focus() { pass.request_focus(); }
+        let submit = enter && pass.lost_focus();
+        let label = RichText::new("Connect").size(16.0).strong().color(Color32::WHITE);
+        let connect = Button::new((Atom::grow(), label, Atom::grow()))
+            .min_size(egui::vec2(ui.available_width(), 40.0)).corner_radius(8)
+            .fill(Color32::from_rgb(36, 100, 202));
+        if ui.add_enabled(!self.host.trim().is_empty(), connect).clicked() || submit {
+            self.connect(ui.ctx());
+        }
+    }
+
+    fn connecting(&mut self, ui: &mut egui::Ui) {
+        ui.add_space((ui.available_height() / 2.0 - 60.0).max(0.0));
+        ui.vertical_centered(|ui| {
+            ui.spacing_mut().item_spacing.y = 14.0;
+            ui.spinner();
+            ui.heading(&self.status);
+            if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.disconnect();
             }
         });
     }
@@ -503,19 +570,25 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll();
-        if matches!(self.phase, Phase::Connecting(_)) {
-            ctx.request_repaint_after(Duration::from_millis(100));
-        }
-        egui::Panel::top("bar").show(ui, |ui| self.top_bar(ui));
-        egui::CentralPanel::no_frame().show(ui, |ui| {
-            match self.phase {
-                Phase::AskTrust { .. } => self.trust_prompt(ui),
-                Phase::Connected(_) => self.desktop(ui),
-                _ => {
-                    ui.centered_and_justified(|ui| ui.label("Type a host and press Connect. VNC only for now."));
-                }
+        match self.phase {
+            Phase::Idle => self.home(ui),
+            Phase::Connecting(_) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+                egui::CentralPanel::default().show(ui, |ui| self.connecting(ui));
             }
-        });
+            Phase::AskTrust { .. } => {
+                egui::CentralPanel::default().show(ui, |ui| self.trust_prompt(ui));
+            }
+            Phase::Connected(_) => {
+                egui::Panel::top("bar").show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button("Disconnect").clicked() { self.disconnect(); }
+                        ui.label(&self.status);
+                    });
+                });
+                egui::CentralPanel::default().show(ui, |ui| self.desktop(ui));
+            }
+        }
         self.run_smoke(&ctx);
     }
 }
@@ -532,7 +605,7 @@ fn main() {
     let exit = Arc::new(AtomicI32::new(0));
     let exit_for_app = exit.clone();
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("Remote Zen").with_app_id(APP_ID).with_inner_size([1100.0, 760.0]),
+        viewport: egui::ViewportBuilder::default().with_title("Remote Zen").with_app_id(APP_ID).with_inner_size([1100.0, 760.0]).with_min_inner_size([620.0, 444.0]),
         ..Default::default()
     };
     let result = eframe::run_native(

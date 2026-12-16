@@ -33,7 +33,7 @@ cat > "$STAGE/$NAME/share/applications/remote-zen.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Remote Zen
-Comment=VNC desktop viewer
+Comment=Connect to VNC desktops on your Tailscale network
 Exec=remote-zen
 Terminal=false
 Categories=Network;RemoteAccess;
@@ -46,6 +46,18 @@ Run:            bin/remote-zen
 Connect now:    bin/remote-zen --connect HOST[:PORT]  (port 5900 if none)
 Test screen:    libexec/remote-zen-test-screen 120    (prints PORT n, 127.0.0.1 only)
                 bin/remote-zen --connect 127.0.0.1:n
+
+For automatic discovery, install the Tailscale CLI and start tailscaled on
+Linux. Remote Zen reads this computer's Tailscale session every 20 seconds
+while the device list is open. Choose All devices to include shared computers,
+phones and Remote Zen nodes. Online indicates network presence only.
+
+Sign in to Tailscale opens the system browser via xdg-open. If Linux requires
+administrator permission, run sudo tailscale up in a terminal and click Refresh.
+Discovery uses the coreutils timeout command. Manual VNC works without Tailscale.
+
+Select a computer and use its own Screen Sharing or VNC account. Changing
+the host clears the password. Cancel or press Escape to stop a connection.
 
 Passwords are typed in the window and kept in memory only. TLS (VeNCrypt) server
 certificates are pinned in \$XDG_DATA_HOME/remote-zen/trust.txt after you accept
