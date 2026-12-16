@@ -1,0 +1,29 @@
+# Standalone on-device check. It never builds or installs the app under test.
+name: SSHCheck
+options:
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  SSHCheck:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [SessionCheck.swift]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: no.hallgeirg.test.sshcheck
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_STYLE: Manual
+        ENABLE_TESTABILITY: NO
+schemes:
+  SSHCheck:
+    build:
+      targets:
+        SSHCheck: [test]
+    test:
+      targets:
+        - SSHCheck
+      gatherCoverageData: false
+      testPlans:
+        - path: SSHCheck.xctestplan
+          defaultPlan: true
