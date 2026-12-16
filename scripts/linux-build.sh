@@ -32,6 +32,8 @@ install -m 755 "$TARGET/release/examples/test_screen" "$STAGE/$NAME/libexec/remo
 install -m 755 "$TARGET/release/mobile-relay" "$STAGE/$NAME/libexec/mobile-relay"
 strip "$STAGE/$NAME/libexec/mobile-relay" "$STAGE/$NAME/bin/remote-zen" "$STAGE/$NAME/libexec/remote-zen-test-screen"
 install -Dm644 apple/Mobilzoom.svg "$STAGE/$NAME/share/icons/hicolor/scalable/apps/mobilzoom.svg"
+install -Dm644 scripts/mobilzoom-relay.service "$STAGE/$NAME/share/systemd/user/mobilzoom-relay.service"
+install -Dm644 docs/DESKTOP-SYNC.md "$STAGE/$NAME/share/doc/mobilzoom/DESKTOP-SYNC.md"
 cp LICENSE "$STAGE/$NAME/LICENSE"
 cat > "$STAGE/$NAME/share/applications/remote-zen.desktop" <<EOF
 [Desktop Entry]
@@ -45,7 +47,12 @@ Categories=Network;RemoteAccess;
 StartupWMClass=remote-zen
 EOF
 cat > "$STAGE/$NAME/README.txt" <<EOF
-Remote Zen for Linux $VERSION (commit $COMMIT): a VNC desktop viewer on the Remote Zen Rust core.
+Mobilzoom 1.1 for Linux (Remote Zen core $VERSION, commit $COMMIT)
+
+Spread two fingers over the desktop to zoom on supported Wayland touchpads.
+Ctrl+scroll or + and - also zoom, up to 8x. Click Zoom to drag the view.
+Done keeps the current view and resumes remote control. Fit shows the entire
+desktop. The remote computer keeps its original screen resolution.
 
 Run:            bin/remote-zen
 Connect now:    bin/remote-zen --connect HOST[:PORT]  (port 5900 if none)
@@ -53,7 +60,7 @@ Test screen:    libexec/remote-zen-test-screen 120    (prints PORT n, 127.0.0.1 
                 bin/remote-zen --connect 127.0.0.1:n
 
 For automatic discovery, install the Tailscale CLI and start tailscaled on
-Linux. Remote Zen reads this computer's Tailscale session every 20 seconds
+Linux. Mobilzoom reads this computer's Tailscale session every 20 seconds
 while the device list is open. Choose All devices to include shared computers,
 phones and Remote Zen nodes. Online indicates network presence only.
 
@@ -71,8 +78,9 @@ Type a new password to replace it on success. Forget removes that login.
 Uncheck Remember login to enter a login without saving or using a stored one.
 Your keyring belongs to this Linux account. If it is locked or unavailable,
 you can still enter credentials manually. Desktop sync is off by default.
-For an enrolled desktop, Remote Zen shares an encrypted copy with each
-enrolled computer. Forget here pauses sync locally until you save again.
+For an enrolled desktop, Mobilzoom shares an encrypted copy with each
+enrolled computer and the optional paired iPhone. Forget here pauses sync
+locally until you save again. See share/doc/mobilzoom/DESKTOP-SYNC.md.
 Command-line autoconnect does not fetch a password.
 
 The app needs libdbus-1. For login storage use a desktop Secret Service provider

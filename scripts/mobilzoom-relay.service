@@ -1,0 +1,19 @@
+[Unit]
+Description=Mobilzoom encrypted transfer for the paired iPhone
+ConditionPathExists=%h/.local/share/remote-zen/sync-v1/paired-phone.json
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/mobilzoom-relay
+Restart=on-failure
+RestartSec=20s
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_INET
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+
+[Install]
+WantedBy=default.target

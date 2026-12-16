@@ -119,6 +119,22 @@ def headless_seat(home):
             seat.stdin.close()
 
 
+def run_client(binary, port, seat, home):
+    # In the disposable session only, verify that the release actually binds
+    # the touchpad protocol before we test the click and drag fallback.
+    with (home / "fixture-wayland.log").open("w+b") as trace:
+        with subprocess.Popen([binary, "--connect", f"127.0.0.1:{port}"], stderr=trace,
+                              env={**os.environ, "WAYLAND_DEBUG": "client"}) as client:
+            try:
+                exercise(seat)
+            finally:
+                client.terminate()
+        trace.seek(0)
+        if not any(b"get_pinch_gesture(" in line for line in trace):
+            raise AssertionError("Packaged client did not bind Wayland pinch gestures")
+        print("Wayland touchpad protocol bound PASS")
+
+
 def main():
     home = Path.home()
     runtime = home / "run"
@@ -132,11 +148,7 @@ def main():
         try:
             label, port = server.stdout.readline().split()
             assert label == "PORT" and 0 < int(port) <= 65535
-            with subprocess.Popen([package / "bin/remote-zen", "--connect", f"127.0.0.1:{port}"]) as client:
-                try:
-                    exercise(seat)
-                finally:
-                    client.terminate()
+            run_client(package / "bin/remote-zen", port, seat, home)
         finally:
             server.terminate()
 

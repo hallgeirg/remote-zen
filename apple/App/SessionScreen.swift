@@ -764,7 +764,7 @@ private struct SessionBody: View {
                     Text("\(session.host.name)'s screen is locked. Log in over SSH to unlock it")
                 } footer: {
                     if let error { Text(error).foregroundStyle(.red) }
-                    else { Text("Your account on \(session.host.address). With Remember on, Remote Zen unlocks it by itself next time.") }
+                    else { Text("Your account on \(session.host.address). With Remember on, Mobilzoom unlocks it automatically next time.") }
                 }
                 Button("Unlock and Connect") { session.unlockAndConnect(user: user, password: password, remember: remember) }
                     .keyboardShortcut(.defaultAction)

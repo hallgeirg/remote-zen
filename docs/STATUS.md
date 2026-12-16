@@ -1,4 +1,25 @@
-# Status: M1–M3 (2026‑12‑06)
+# Mobilzoom 1.1
+
+This private build brings together the Tailscale machine list, local desktop
+zoom and [optional VNC login sync](DESKTOP-SYNC.md). The original project
+notes below also describe parts of the official app's release process.
+Use `scripts/unified-apple.sh all` and `scripts/linux-build.sh` for the
+private clients. Neither command installs or distributes an app. The Apple
+build keeps the existing private Mac sandbox and updates only the separately
+signed Mobilzoom application on iPhone. Never distribute the compatibility
+Mac build or use the upstream TestFlight workflow for it.
+
+| Device | Zoom and pan |
+|---|---|
+| iPhone | Spread two fingers directly on the desktop. Drag the enlarged view. A parallel swipe in control mode scrolls the remote screen. |
+| iPad | Tap the magnifying glass, then pinch or drag. |
+| Mac | Pinch the trackpad, use Control+scroll or open the magnifying glass. Drag or scroll the enlarged view in zoom mode. For a separate display, use Option+scroll to pan. |
+| Linux | Pinch on a Wayland touchpad when the compositor supports pointer gestures. Use Ctrl+scroll or the toolbar on any desktop. Drag in Zoom mode. |
+
+**Done** keeps the zoom level and gives control back to the remote desktop.
+**Fit** restores the whole picture. Zoom is local to each session, up to 8×.
+
+## Upstream project notes (2026‑12‑06)
 
 M1 (terminal), M2 (VNC) and M3 (RDP) are built in the Rust core and wired into one SwiftUI app for Mac, iPhone and iPad. What follows is what has been run, what hasn't, and what is waiting on you.
 
@@ -37,7 +58,7 @@ M1 (terminal), M2 (VNC) and M3 (RDP) are built in the Rust core and wired into o
 - **Each host has two big buttons: Terminal and Desktop.**
   - Terminal uses SwiftTerm (1.11). Its output passes through `KittyKeyFilter`, which drops the kitty keyboard protocol's `CSI <>=? … u` sequences: SwiftTerm 1.11 took them for "restore cursor" and scrambled the screen (seen with Claude Code's installer; replayed headlessly and fixed). SwiftTerm 1.99 handles them itself, but it's a large rewrite. Copy and paste use this device's shortcuts: Cmd+C copies the selection, Cmd+V pastes, Cmd+A selects all (Mac, and iPad with a keyboard); Ctrl+C still goes to the shell. Mac also has a right-click menu; touch uses SwiftTerm's own menu. Links (OSC 8) open in the default browser with a plain click or tap (http, https and mailto only); SwiftTerm alone needed Cmd+click. The pointer shows what a click does: on the Mac a pointing hand over a link, the text beam over text and the arrow over anything on top of the terminal (SwiftTerm's own cursor rect gives the text beam everywhere and can't be overridden, so a tracking area of our own sets the cursor, using a hit test to tell the terminal from overlays); on iPad with a trackpad a highlight around the link and a text beam elsewhere (`UIPointerInteraction`). Programs on the remote side that want to open a browser (`gh auth login`, `gcloud auth login`, Python's `webbrowser`) get one: on connect the core writes a small helper to `~/.cache/remote-zen/browser` over an exec channel and starts the login shell with `BROWSER` pointing at it (`exec sh -c '… exec "$SHELL" -l'`; plain shell where `sh` is missing, e.g. Windows). The helper sends the link back as OSC 7701 (wrapped for tmux), `OpenLinkFilter` takes it out of the output, and a banner offers **Open** (http/https only; never opened without a click). Trade-off: sshd's "Last login" line no longer shows, as with `ssh host -t cmd`.
   - Desktop uses a Metal view, with mouse, scroll, keyboard and modifier keys on the Mac, and touch, gestures and a keyboard toggle on iPad and iPhone.
-  - **Zoom Desktop** on iPhone and iPad: tap the magnifying glass in the side bar (or the toolbar if the bar is hidden). Spread two fingers to zoom in, pinch to zoom out, and drag to pan. The + and − buttons zoom around the centre. **Done** keeps the view and returns to remote control. **Fit** restores the whole desktop and returns to control. Zoom is local to each session, up to 8×. Two-finger scrolling works as usual outside zoom mode.
+  - In this fork, **Zoom Desktop** is also available from the side bar or the toolbar if the bar is hidden. The + and − buttons zoom around the centre.
 - **Login prompt.**
   - Passwords are kept in the Keychain if you tick Remember.
   - A wrong password sends you back to the prompt, and the saved password is deleted.

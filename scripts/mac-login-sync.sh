@@ -21,9 +21,10 @@ echo "Building native macOS client at $sha"
 (cd third_party/libtailscale && GOOS=darwin GOARCH=arm64 CGO_ENABLED=1 CC="clang -arch arm64" \
     CGO_CFLAGS="-mmacos-version-min=13.0" CGO_LDFLAGS="-mmacos-version-min=13.0" \
     go build -buildmode=c-archive -o libtailscale_macos13.0_arm64.a)
-git archive HEAD apple/App apple/project.yml | tar -xf - -C "$work"
+git archive HEAD apple/App apple/ZoomTests apple/project.yml apple/Mobilzoom.svg | tar -xf - -C "$work"
 apple="$work/apple"
 mkdir -p "$apple/Generated" "$work/headers"
+swift scripts/mobilzoom-icons.swift "$apple"
 (
   cd core
   cargo test --locked --release -p rz-sync -p rz-net -p rz-vnc -p rz-common
