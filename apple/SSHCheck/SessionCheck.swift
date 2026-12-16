@@ -19,12 +19,20 @@ final class SessionCheck: XCTestCase {
         }
 
         let app = XCUIApplication(bundleIdentifier: "no.hallgeirg.mobilzoom")
-        guard app.state == .notRunning else { return XCTFail("Session already running") }
+        // activate() preserves an existing process. Don't interact with any open session.
         app.activate()
-        guard app.wait(for: .runningForeground, timeout: 12),
-              app.navigationBars["Mobilzoom"].waitForExistence(timeout: 12) else {
-            return XCTFail("Host list unavailable")
+        guard app.wait(for: .runningForeground, timeout: 12) else { return XCTFail("Not foreground") }
+        let list = app.navigationBars["Mobilzoom"]
+        func restoreList() -> Bool {
+            if list.waitForExistence(timeout: 2) { return true }
+            guard !app.buttons["Disconnect"].exists, !app.secureTextFields.firstMatch.exists,
+                  app.buttons["Edit Host…"].exists || app.staticTexts["Pick a host"].exists else { return false }
+            let back = app.navigationBars.buttons.element(boundBy: 0)
+            guard back.exists, back.isHittable, back.frame.midX < app.frame.width / 3 else { return false }
+            back.tap()
+            return list.waitForExistence(timeout: 6)
         }
+        guard list.waitForExistence(timeout: 4) || restoreList() else { return XCTFail("Host list unavailable") }
         // Give the app's own Tailscale session a chance to load, without tapping any login controls.
         _ = app.staticTexts.matching(NSPredicate(format: "label ==[c] %@", "My devices")).firstMatch
             .waitForExistence(timeout: 6)
@@ -81,15 +89,9 @@ final class SessionCheck: XCTestCase {
                 return XCTFail("Session controls unavailable")
             }
             disconnect.tap()
-            guard subtitle.waitForExistence(timeout: 6) else { return XCTFail("Detail not restored") }
-            let back = app.navigationBars.buttons.element(boundBy: 0)
-            guard back.exists, back.isHittable, back.frame.midX < app.frame.width / 3 else {
-                return XCTFail("Back control unavailable")
-            }
-            back.tap()
-            guard app.navigationBars["Mobilzoom"].waitForExistence(timeout: 6) else {
-                return XCTFail("List not restored")
-            }
+            let closed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: disconnect)
+            guard XCTWaiter.wait(for: [closed], timeout: 5) == .completed else { return XCTFail("Session still active") }
+            guard restoreList() else { return XCTFail("List not restored") }
         }
         print("MZ_CHECK completed")
     }
