@@ -19,6 +19,8 @@ final class SessionModel: ObservableObject {
     }
 
     @Published var phase: Phase = .connecting
+    @Published private(set) var sshApproval: URL?
+    private var connectingTerminal: UUID?
     #if os(iOS)
     @Published var adjustingZoom = false
     #endif
@@ -292,12 +294,15 @@ final class SessionModel: ObservableObject {
     /// The password the desktop connected with (on a Mac, its macOS account).
     private var desktopPassword: String?
     private var remember = true
+    private let tailnetSSHNode: String?
+    var usesTailscaleSSH: Bool { tailnetSSHNode != nil }
 
     init(host: Host, kind: SessionKind, model: AppModel) {
         self.host = host
         self.kind = kind
         self.model = model
         core = model.core
+        tailnetSSHNode = kind == .terminal ? model.tailscaleSSHNode(for: host) : nil
     }
 
     private var usesDesktopSync: Bool {
@@ -316,6 +321,10 @@ final class SessionModel: ObservableObject {
     private var mayNeedNoPassword: Bool { kind == .desktop && host.desktop == .vnc && host.desktopUser.isEmpty }
 
     func start() {
+        if usesTailscaleSSH {
+            if host.sshUser.isEmpty { phase = .needsLogin(nil) } else { connect(password: nil) }
+            return
+        }
         if usesDesktopSync {
             connect(password: nil)
             return
@@ -332,6 +341,10 @@ final class SessionModel: ObservableObject {
         if user != self.user {
             self.user = user
             if !usesDesktopSync { model.save(host) }
+        }
+        if usesTailscaleSSH {
+            connect(password: nil)
+            return
         }
         typedPassword = password
         self.remember = remember
@@ -352,14 +365,32 @@ final class SessionModel: ObservableObject {
             do {
                 switch kind {
                 case .terminal:
+                    let attempt = UUID()
+                    connectingTerminal = attempt
+                    let node = tailnetSSHNode
+                    sshApproval = nil
+                    defer {
+                        if connectingTerminal == attempt {
+                            connectingTerminal = nil
+                            sshApproval = nil
+                        }
+                    }
                     let c = TerminalController()
+                    c.onSSHApproval = { [weak self] url in
+                        guard self?.connectingTerminal == attempt else { return }
+                        self?.sshApproval = url
+                    }
                     c.onClosed = { [weak self] r in self?.phase = .ended(r) }
                     c.onOpenLink = { [weak self] url in self?.linkRequest = url }
                     c.onDropTargeted = { [weak self] t in self?.dropTargeted = t }
                     c.onDropFiles = { [weak self] urls, temporary in self?.upload(urls, temporary: temporary) }
                     let s = try await Task.detached {
-                        try core.openTerminal(host: host, password: password, privateKey: nil, cols: 100, rows: 30, view: c)
+                        if let node {
+                            return try core.openTailnetTerminal(host: host, nodeId: node, cols: 100, rows: 30, view: c)
+                        }
+                        return try core.openTerminal(host: host, password: password, privateKey: nil, cols: 100, rows: 30, view: c)
                     }.value
+                    guard connectingTerminal == attempt else { s.close(); return }
                     c.session = s
                     phase = .terminal(c)
                 case .desktop:
@@ -425,7 +456,7 @@ final class SessionModel: ObservableObject {
                 case .IdentityChanged(let endpoint, let pinned, let presented):
                     phase = .trust(endpoint: endpoint, fingerprint: presented, changedFrom: pinned)
                 case .AuthFailed(let m):
-                    if !synced { Keychain.delete(keychainKey) }
+                    if !synced && !usesTailscaleSSH { Keychain.delete(keychainKey) }
                     phase = .needsLogin(m)
                 case .Connection(let m):
                     phase = .failed(m)
@@ -556,6 +587,8 @@ final class SessionModel: ObservableObject {
     }
 
     func close() {
+        connectingTerminal = nil
+        sshApproval = nil
         switch phase {
         case .terminal(let c): c.session?.close()
         case .desktop(let c): c.stopClipboardSync(); endSeparate(); c.session?.close()
@@ -725,6 +758,12 @@ private struct SessionBody: View {
             VStack(spacing: 12) {
                 ProgressView()
                 Text("Connecting to \(session.host.address)…").foregroundStyle(.secondary)
+                if let approval = session.sshApproval {
+                    Text("Tailscale needs your approval to open this terminal.")
+                        .multilineTextAlignment(.center)
+                    Link("Approve in Tailscale", destination: approval)
+                        .buttonStyle(.borderedProminent)
+                }
             }
         case .needsLogin(let error):
             Form {
@@ -733,8 +772,13 @@ private struct SessionBody: View {
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
                         #endif
-                    SecureField("Password", text: $password)
-                    Toggle("Remember in Keychain", isOn: $remember)
+                    if session.usesTailscaleSSH {
+                        Text("Tailscale verifies your identity. Enter your username on this computer.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    } else {
+                        SecureField("Password", text: $password)
+                        Toggle("Remember in Keychain", isOn: $remember)
+                    }
                 } header: {
                     Text(session.kind == .terminal ? "Log in to \(session.host.address) (SSH)" :
                             session.host.desktop == .rdp ? "Log in to \(session.host.address) (RDP)" :

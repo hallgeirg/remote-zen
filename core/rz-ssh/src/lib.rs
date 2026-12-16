@@ -11,17 +11,25 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
+#[cfg(test)]
+mod tailnet_tests;
+
 /// Receives terminal output. Called from a background thread.
 pub trait TerminalSink: Send + Sync {
     fn on_data(&self, data: Vec<u8>);
     fn on_closed(&self, reason: Option<String>);
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum SshAuth {
     Password(String),
     /// OpenSSH private key text (Ed25519 or ECDSA).
     Key { pem: String, passphrase: Option<String> },
+    /// Only for the embedded tailnet transport with a control-plane verified host key.
+    Tailscale {
+        host_keys: Vec<String>,
+        approval: Arc<dyn Fn(String) + Send + Sync>,
+    },
 }
 
 pub struct SshOptions {
@@ -116,6 +124,29 @@ struct Handler {
     policy: NewKeyPolicy,
     store: Arc<TrustStore>,
     result: Arc<Mutex<Option<Result<TrustOutcome, TrustError>>>>,
+    expected_keys: Option<Vec<String>>,
+    approval: Option<Arc<dyn Fn(String) + Send + Sync>>,
+}
+
+/// The SSH banner is remote input. Never open it directly or include it in logs.
+fn approval_url(banner: &str) -> Option<&str> {
+    banner.split_ascii_whitespace().find(|s| {
+        let Some(path) = s.strip_prefix("https://login.tailscale.com/a/") else { return false };
+        (1..=512).contains(&path.len()) && path.split('/').all(|part| {
+            !part.is_empty() && part.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        })
+    })
+}
+
+fn tailnet_fingerprints(keys: &[String]) -> Result<Vec<String>, SshError> {
+    let pins: Vec<_> = keys.iter()
+        .filter_map(|k| russh::keys::PublicKey::from_openssh(k).ok())
+        .map(|k| k.fingerprint(HashAlg::Sha256).to_string())
+        .collect();
+    if pins.is_empty() {
+        return Err(SshError::Other("No verified Tailscale SSH host keys.".into()));
+    }
+    Ok(pins)
 }
 
 /// OpenSSH-style fingerprint (`SHA256:base64`), so people can compare it with `ssh-keygen -lf`.
@@ -130,8 +161,19 @@ pub fn host_key_fingerprint(k: &PublicKeyOrCertificate) -> String {
 impl client::Handler for Handler {
     type Error = russh::Error;
 
+    async fn auth_banner(&mut self, banner: &str, _: &mut client::Session) -> Result<(), Self::Error> {
+        if let (Some(show), Some(url)) = (&self.approval, approval_url(banner)) {
+            show(url.to_owned());
+        }
+        Ok(())
+    }
+
     async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
         let fp = host_key_fingerprint(key);
+        if self.expected_keys.as_ref().is_some_and(|keys| !keys.contains(&fp)) {
+            // Do not add a mismatched key to local trust or offer a trust override.
+            return Ok(false);
+        }
         let r = self.store.check(&format!("ssh:{}", self.endpoint), &fp, self.policy);
         let ok = r.is_ok();
         *self.result.lock().unwrap() = Some(r);
@@ -281,7 +323,11 @@ async fn login(
     store: Arc<TrustStore>,
 ) -> Result<(client::Handle<Handler>, TrustOutcome), SshError> {
     let result = Arc::new(Mutex::new(None));
-    let handler = Handler { endpoint: endpoint.to_string(), policy, store, result: result.clone() };
+    let (expected_keys, approval) = match auth {
+        SshAuth::Tailscale { host_keys, approval } => (Some(tailnet_fingerprints(host_keys)?), Some(approval.clone())),
+        _ => (None, None),
+    };
+    let handler = Handler { endpoint: endpoint.to_string(), policy, store, result: result.clone(), expected_keys, approval };
     let config = Arc::new(client::Config {
         keepalive_interval: Some(Duration::from_secs(30)),
         ..Default::default()
@@ -348,6 +394,12 @@ pub fn exec(
 
 async fn authenticate(handle: &mut client::Handle<Handler>, user: &str, auth: &SshAuth) -> Result<(), SshError> {
     match auth {
+        SshAuth::Tailscale { .. } => {
+            // Tailscale authenticates the peer over WireGuard and evaluates its SSH policy.
+            let reply = tokio::time::timeout(Duration::from_secs(180), handle.authenticate_none(user))
+                .await.map_err(|_| SshError::Other("Tailscale SSH approval timed out.".into()))??;
+            if reply.success() { Ok(()) } else { Err(SshError::AuthFailed(user.into())) }
+        }
         SshAuth::Key { pem, passphrase } => {
             let key = decode_secret_key(pem, passphrase.as_deref()).map_err(|e| SshError::Other(format!("private key: {e}")))?;
             let r = handle.authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), None)).await?;

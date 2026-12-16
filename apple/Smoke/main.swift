@@ -18,6 +18,7 @@ final class Desk: DesktopOutput, @unchecked Sendable {
 }
 
 final class Term: TerminalOutput, @unchecked Sendable {
+    func sshApproval(url: String) {}
     let lock = NSLock()
     var text = "", closedReason: String??
     func output(data: Data) { lock.withLock { text += String(decoding: data, as: UTF8.self) } }

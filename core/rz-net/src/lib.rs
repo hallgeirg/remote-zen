@@ -36,6 +36,8 @@ pub struct Peer {
     pub ips: Vec<String>,
     /// Owned by the same Tailscale account as this node.
     pub mine: bool,
+    /// Public host keys published by a Tailscale SSH server in the netmap.
+    pub ssh_host_keys: Vec<String>,
     /// The owning account's display name (or login), e.g. for devices shared with us.
     pub owner: String,
 }
@@ -134,6 +136,9 @@ fn peer(v: &Value, me: Option<i64>, users: &Value) -> Peer {
             .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
             .unwrap_or_default(),
         mine: me.is_some() && uid == me,
+        ssh_host_keys: v["sshHostKeys"].as_array().into_iter().flatten()
+            .filter_map(|k| k.as_str().filter(|s| !s.is_empty()).map(str::to_owned))
+            .collect(),
         owner,
     }
 }
@@ -150,6 +155,9 @@ mod tests {
         });
         let mine = peer(&serde_json::json!({"HostName": "nas", "UserID": 1, "ID": "stable-nas"}), Some(1), &users);
         assert!(mine.mine);
+        assert!(mine.ssh_host_keys.is_empty());
+        let ssh = peer(&serde_json::json!({"UserID": 1, "sshHostKeys": [null, "", "ssh-ed25519 example"]}), Some(1), &users);
+        assert_eq!(ssh.ssh_host_keys, ["ssh-ed25519 example"]);
         assert_eq!(mine.node_id, "stable-nas");
         assert_eq!(mine.owner, "Me");
         let shared = peer(&serde_json::json!({"HostName": "pi", "UserID": 2}), Some(1), &users);

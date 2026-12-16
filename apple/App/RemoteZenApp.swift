@@ -500,7 +500,8 @@ struct HostDetail: View {
             }
             HStack(spacing: 16) {
                 if host.sshEnabled {
-                    BigButton(title: "Terminal", subtitle: "SSH\(host.sshUser.isEmpty ? "" : " as \(host.sshUser)")", icon: "terminal") { onOpen(.terminal) }
+                    let method = model.tailscaleSSHNode(for: host) == nil ? "SSH" : "Tailscale SSH"
+                    BigButton(title: "Terminal", subtitle: method + (host.sshUser.isEmpty ? "" : " as \(host.sshUser)"), icon: "terminal") { onOpen(.terminal) }
                 }
                 if host.desktop != .none {
                     BigButton(title: "Desktop", subtitle: host.desktop == .rdp ? "RDP" : "VNC", icon: "display") { onOpen(.desktop) }

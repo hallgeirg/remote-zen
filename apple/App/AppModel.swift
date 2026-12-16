@@ -189,6 +189,14 @@ final class AppModel: ObservableObject {
     /// The saved host for a tailnet device, if any.
     func host(for p: TailnetPeer) -> Host? { hosts.first { p.matches($0) } }
 
+    func tailscaleSSHNode(for host: Host) -> String? {
+        guard host.tailnet, host.sshEnabled, host.sshPort == 22 else { return nil }
+        return peers.first {
+            $0.mine && $0.tailscaleSsh && !$0.nodeId.isEmpty &&
+            $0.dnsName.caseInsensitiveCompare(host.address) == .orderedSame
+        }?.nodeId
+    }
+
     // MARK: my own devices: set up by themselves
 
     /// Own devices being checked right now (by MagicDNS name).

@@ -125,7 +125,11 @@ Builds the core, archives, signs, uploads with the App Store Connect API key and
   - 1.19 and later also add a build plugin that Xcode asks you to approve.
   - Once you install the toolchain, we can move up to 1.18.
 - **No RSA keys in SSH.** russh's RSA feature conflicts with IronRDP's crypto crates. ed25519 and ECDSA work. This should be revisited when the crates align.
-- **The app logs in with passwords only for SSH.** The core supports private keys (the smoke test uses one), but there is no key-import UI yet.
+- **SSH in the private Apple client.** On your own Tailscale SSH hosts, open
+  Terminal with the computer's username. If your tailnet requires confirmation,
+  tap **Approve in Tailscale** and return to Mobilzoom. The app checks the node
+  ID, server key and previous pin before login. This mode never sends a password.
+  Ordinary SSH uses its own Keychain entry, independent of desktop login sync.
 - **Generated files are not committed.** `apple/Generated`, `RzCore.xcframework` and the `.xcodeproj` are rebuilt by the scripts.
 
 ## Waiting on you

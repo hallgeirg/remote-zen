@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 final class TerminalController: NSObject, TerminalOutput, TerminalViewDelegate, @unchecked Sendable {
     var session: Terminal?
     var onClosed: ((String?) -> Void)?
+    var onSSHApproval: ((URL) -> Void)?
     /// Files dropped on the terminal (main thread). `temporary`: our own copies, delete after use.
     var onDropFiles: ((_ urls: [URL], _ temporary: Bool) -> Void)?
     /// A file drag entered (true) or left (false) the terminal.
@@ -41,6 +42,13 @@ final class TerminalController: NSObject, TerminalOutput, TerminalViewDelegate, 
     }
 
     // MARK: TerminalOutput (background thread)
+
+    func sshApproval(url: String) {
+        guard let address = URL(string: url), address.scheme == "https",
+              address.host == "login.tailscale.com", address.path.hasPrefix("/a/"),
+              address.user == nil, address.password == nil, address.port == nil else { return }
+        DispatchQueue.main.async { [weak self] in self?.onSSHApproval?(address) }
+    }
 
     func output(data: Data) {
         DispatchQueue.main.async { [weak self] in

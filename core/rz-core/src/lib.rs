@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod desktop_sync;
+mod tailnet_terminal;
 pub use desktop_sync::{DesktopChoice, DesktopSyncStatus};
 
 uniffi::setup_scaffolding!();
@@ -89,6 +90,9 @@ pub struct TailnetStatus {
 
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct TailnetPeer {
+    /// Stable identity from the control plane, independent of the display name.
+    pub node_id: String,
+    pub tailscale_ssh: bool,
     /// Display name: the device's host name, or its MagicDNS label when the
     /// device reports something useless ("localhost" on iOS).
     pub name: String,
@@ -116,6 +120,7 @@ pub struct Services {
 pub trait TerminalOutput: Send + Sync {
     fn output(&self, data: Vec<u8>);
     fn closed(&self, reason: Option<String>);
+    fn ssh_approval(&self, url: String);
 }
 
 /// Remote desktop pictures go here. Called from a background thread.
@@ -313,6 +318,8 @@ impl Core {
             .map(|p| {
                 let label = p.dns.split('.').next().unwrap_or("").to_string();
                 TailnetPeer {
+                    node_id: p.node_id,
+                    tailscale_ssh: !p.ssh_host_keys.is_empty(),
                     name: if p.name.is_empty() || p.name == "localhost" { label } else { p.name },
                     dns_name: p.dns,
                     os: p.os,
