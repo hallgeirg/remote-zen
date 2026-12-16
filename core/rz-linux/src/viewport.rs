@@ -1,6 +1,7 @@
 //! The visible picture and its inverse pointer transform share a single rect.
 use eframe::egui::{Pos2, Rect, Vec2};
 
+#[derive(Clone, Copy, PartialEq)]
 pub struct Viewport {
     pub zoom: f32,
     pub editing: bool,

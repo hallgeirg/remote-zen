@@ -16,6 +16,7 @@ mod credentials;
 mod devices;
 mod tailscale;
 mod viewport;
+mod wayland_pinch;
 
 use eframe::egui;
 use rz_common::TrustStore;
@@ -106,6 +107,8 @@ struct App {
     texture: Option<egui::TextureHandle>,
     texture_generation: u64,
     viewport: viewport::Viewport,
+    touchpad: Option<wayland_pinch::Touchpad>,
+    pinch: wayland_pinch::Gesture,
     zoom_step: f32,
     drawn_frames: u32,
     last_pointer: Option<(u16, u16, u8)>,
@@ -137,6 +140,8 @@ impl App {
             texture: None,
             texture_generation: 0,
             viewport: viewport::Viewport::default(),
+            touchpad: None,
+            pinch: wayland_pinch::Gesture::default(),
             zoom_step: 1.0,
             drawn_frames: 0,
             last_pointer: None,
@@ -198,6 +203,7 @@ impl App {
             match result {
                 Ok(c) => {
                     self.viewport = viewport::Viewport::default();
+                    self.pinch = wayland_pinch::Gesture::default();
                     self.zoom_step = 1.0;
                     self.last_pointer = None;
                     self.login.connected(c.session.info.password_method);
@@ -442,7 +448,12 @@ impl App {
         let middle = bounds.center();
         let step = std::mem::replace(&mut self.zoom_step, 1.0);
         let mut local = self.viewport.editing;
-        if step != 1.0 {
+        let native = self.touchpad.as_mut().is_some_and(|pad| {
+            self.pinch.apply(pad.take(), &mut self.viewport, bounds, size, pointer)
+        });
+        if native {
+            local = true;
+        } else if step != 1.0 {
             self.viewport.adjust(bounds, size, step, middle, middle);
             local = true;
         } else if let Some(t) = touch.filter(|t| bounds.contains(t.center_pos)) {
@@ -664,6 +675,9 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll();
+        if let Some(pad) = &mut self.touchpad {
+            pad.poll(&ctx, matches!(self.phase, Phase::Connected(_)));
+        }
         match self.phase {
             Phase::Idle => self.home(ui),
             Phase::Connecting(_) => {
@@ -741,6 +755,7 @@ fn main() {
         options,
         Box::new(move |cc| {
             let mut app = App::new(args, exit_for_app);
+            app.touchpad = wayland_pinch::Touchpad::new(cc);
             if autoconnect {
                 app.connect(&cc.egui_ctx);
             }

@@ -17,6 +17,9 @@ path = "src/lib.rs"
 rz-sync = { path = "../rz-sync" }
 eframe = { version = "0.38.0", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
 png = "0.17"
+raw-window-handle = "0.6"
+wayland-client = { version = "0.31", features = ["system", "dlopen"] }
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 serde_json = "1"
 dbus-secret-service = { version = "4.1", features = ["crypto-rust"] }
 sha2 = "0.10"
