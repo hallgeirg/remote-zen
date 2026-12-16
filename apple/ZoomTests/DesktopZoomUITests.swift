@@ -19,15 +19,19 @@ final class DesktopZoomUITests: XCTestCase {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone)
         let app = openDesktop()
         let area = app.otherElements["Zoom Area"]
-        let picture = app.otherElements["Desktop picture"]
+        // UIKeyInput makes iOS expose the Metal surface as a TextView.
+        // Identify the unique picture independent of its accessibility role.
+        let picture = app.descendants(matching: .any).matching(identifier: "Desktop picture").element
         XCTAssertTrue(picture.waitForExistence(timeout: 5))
         picture.twoFingerTap()
         XCTAssertFalse(area.exists)
         picture.pinch(withScale: 2.2, velocity: 3)
         XCTAssertTrue(area.waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["Zoom Out"].isEnabled)
+        capture("Direct pinch on the desktop")
         app.buttons["Done"].tap()
         XCTAssertFalse(area.exists)
+        XCTAssertTrue(picture.isHittable)
     }
 
     @MainActor
