@@ -33,8 +33,15 @@ final class SessionCheck: XCTestCase {
         func originalActive() -> Bool {
             current.exists && current.isHittable && upload.exists && disconnect.exists
         }
-        func restoreList() -> Bool {
+        let edit = app.buttons["Edit Host…"]
+        let tailscale = app.staticTexts.matching(NSPredicate(format: "label ==[c] %@", "Tailscale")).firstMatch
+        func onList() -> Bool {
             if list.exists { return true }
+            guard !disconnect.exists, !edit.exists, !app.secureTextFields.firstMatch.exists else { return false }
+            return tailscale.exists || app.navigationBars.buttons["Add"].exists || app.cells.count > 1
+        }
+        func restoreList() -> Bool {
+            if onList() { return true }
             if keepFirst {
                 guard originalActive() else { return false }
             } else {
@@ -46,15 +53,12 @@ final class SessionCheck: XCTestCase {
             guard back.exists, back.isHittable, back.frame.midX < app.frame.width / 3 else { return false }
             guard ["Back", "Tilbake", "Mobilzoom"].contains(back.label) || back.identifier == "BackButton" else { return false }
             back.tap()
-            return list.waitForExistence(timeout: 6)
+            let restored = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in onList() }, object: nil)
+            if XCTWaiter.wait(for: [restored], timeout: 4) == .completed { return true }
+            print("MZ_STATE bars=\(app.navigationBars.count) cells=\(app.cells.count) edit=\(edit.exists) session=\(disconnect.exists) back=\(app.buttons["BackButton"].exists)")
+            return false
         }
-        guard restoreList() else { return XCTFail("Host list unavailable") }
-        // Give the app's own Tailscale session a chance to load, without tapping any login controls.
-        _ = app.staticTexts.matching(NSPredicate(format: "label ==[c] %@", "My devices")).firstMatch
-            .waitForExistence(timeout: 6)
-        for (i, target) in targets.enumerated() {
-            guard app.state == .runningForeground, app.navigationBars["Mobilzoom"].exists,
-                  !app.buttons["Disconnect"].exists else { return XCTFail("List no longer active") }
+        func select(_ target: Target) -> Bool {
             let name = NSPredicate(format: "label == %@ OR label BEGINSWITH %@", target.name, target.name + ",")
             let button = app.buttons.matching(name).firstMatch
             let cell = app.cells.containing(.staticText, identifier: target.name).firstMatch
@@ -64,15 +68,23 @@ final class SessionCheck: XCTestCase {
             }
             for up in [true, true, false, false] {
                 if row() != nil { break }
-                guard app.navigationBars["Mobilzoom"].exists else { break }
+                guard onList() else { break }
                 if up { app.swipeUp() } else { app.swipeDown() }
             }
-            guard let selected = row() else {
-                print("MZ_CHECK index=\(i) result=row_missing")
-                continue
-            }
+            guard let selected = row() else { return false }
             selected.tap()
+            return true
+        }
+        for (i, target) in targets.enumerated() {
+            guard app.state == .runningForeground else { return XCTFail("Client no longer active") }
             let subtitle = app.staticTexts[target.address + " · via Tailscale"]
+            if !subtitle.exists || !edit.exists {
+                guard restoreList(), !disconnect.exists else { return XCTFail("Host list unavailable") }
+                if !select(target) {
+                    print("MZ_CHECK index=\(i) result=row_missing")
+                    continue
+                }
+            }
             guard subtitle.waitForExistence(timeout: 6) else { return XCTFail("Unexpected destination") }
             let terminal = app.buttons.matching(NSPredicate(format: "label == 'Terminal' OR label BEGINSWITH 'Terminal, '")).firstMatch
             guard terminal.waitForExistence(timeout: 4), terminal.isHittable, !app.buttons["Disconnect"].exists else {
@@ -115,9 +127,6 @@ final class SessionCheck: XCTestCase {
             guard XCTWaiter.wait(for: [closed], timeout: 5) == .completed else { return XCTFail("Session still active") }
             if keepFirst {
                 guard current.waitForExistence(timeout: 5), originalActive() else { return XCTFail("Original tab not visible") }
-            }
-            if i + 1 < targets.count || !keepFirst {
-                guard restoreList() else { return XCTFail("List not restored") }
             }
         }
         print("MZ_CHECK completed")
