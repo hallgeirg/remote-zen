@@ -68,8 +68,11 @@ def exercise(seat):
 
     def click(x, y):
         move(x, y)
+        capture()
         send("down")
+        capture()
         send("up")
+        capture()
 
     check("initial fit", lambda step, _: 133 <= step <= 138)
     move(550, 330)
@@ -84,6 +87,7 @@ def exercise(seat):
     move(500, 490)
     check("local pan without remote input", lambda step, p: step > 250 and near(p, 620, 317, 20))
     send("up")
+    capture()
     click(134, 13)  # Done
     move(460, 240)
     check("remote pointer at 2x after pan", lambda step, p: step > 250 and near(p, 460, 240))
