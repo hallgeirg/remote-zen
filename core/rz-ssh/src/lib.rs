@@ -1,6 +1,8 @@
 //! Terminal control: an interactive SSH shell over a `Socket` (direct or via
 //! the tailnet), with host keys checked against the shared trust store.
 
+pub mod unlock;
+
 use rz_common::{NewKeyPolicy, Socket, TrustError, TrustOutcome, TrustStore};
 use russh::client::{self, KeyboardInteractiveAuthResponse};
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key};
