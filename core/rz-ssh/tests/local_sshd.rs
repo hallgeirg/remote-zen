@@ -1,5 +1,6 @@
 //! End-to-end against a throwaway sshd started by `scripts/test-sshd.sh`.
-//! Skipped (passes trivially) when RZ_TEST_SSH_ADDR is not set.
+//! Skipped (passes trivially) when RZ_TEST_SSH_ADDR is not set, unless
+//! RZ_REQUIRE_SSH_TEST=1 (as in CI): then a missing server fails the test.
 
 use rz_common::{NewKeyPolicy, Socket, TrustError, TrustOutcome, TrustStore};
 use rz_ssh::{SshAuth, SshError, SshOptions, TerminalSink, connect, exec};
@@ -17,7 +18,18 @@ impl TerminalSink for Collect {
     }
 }
 
+/// The server from `scripts/test-sshd.sh`, or None to skip. With RZ_REQUIRE_SSH_TEST=1
+/// a missing server is a failure, so CI can't pass without running these tests.
 fn env() -> Option<(String, String, String)> {
+    let found = server();
+    assert!(
+        found.is_some() || std::env::var_os("RZ_REQUIRE_SSH_TEST").is_none_or(|v| v != "1"),
+        "RZ_REQUIRE_SSH_TEST=1 but RZ_TEST_SSH_ADDR/USER/KEY are not set (start scripts/test-sshd.sh)"
+    );
+    found
+}
+
+fn server() -> Option<(String, String, String)> {
     Some((
         std::env::var("RZ_TEST_SSH_ADDR").ok()?,
         std::env::var("RZ_TEST_SSH_USER").ok()?,

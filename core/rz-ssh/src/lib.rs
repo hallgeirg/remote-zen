@@ -330,11 +330,7 @@ pub fn exec(
                 match msg {
                     ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => out.extend_from_slice(&data),
                     ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
-                    ChannelMsg::Eof | ChannelMsg::Close => {
-                        if status.is_some() {
-                            break;
-                        }
-                    }
+                    ChannelMsg::Eof | ChannelMsg::Close if status.is_some() => break,
                     _ => {}
                 }
             }
@@ -513,11 +509,7 @@ async fn run(
         match msg {
             ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => out.extend_from_slice(&data),
             ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
-            ChannelMsg::Eof | ChannelMsg::Close => {
-                if status.is_some() {
-                    break;
-                }
-            }
+            ChannelMsg::Eof | ChannelMsg::Close if status.is_some() => break,
             _ => {}
         }
     }

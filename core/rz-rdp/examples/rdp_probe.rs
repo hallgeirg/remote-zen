@@ -221,7 +221,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(r) = &p.closed {
         println!("session ended: {r:?}");
     }
-    let rgba: Vec<u8> = p.px.chunks_exact(4).flat_map(|c| [c[2], c[1], c[0], 255]).collect();
+    let rgba: Vec<u8> = p.px.as_chunks::<4>().0.iter().flat_map(|c| [c[2], c[1], c[0], 255]).collect();
     let img: image::RgbaImage = image::ImageBuffer::from_raw(p.size.0, p.size.1, rgba).context("bad image")?;
     img.save("s2-frame.png")?;
     println!("saved s2-frame.png{}", if p.rects == 0 { " (no pictures arrived: it will be black)" } else { "" });

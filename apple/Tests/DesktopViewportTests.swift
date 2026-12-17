@@ -1,4 +1,5 @@
 import XCTest
+@testable import RemoteZen
 
 final class DesktopViewportTests: XCTestCase {
     // A very wide monitor seen in portrait, with space above and below.
