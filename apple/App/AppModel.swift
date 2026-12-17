@@ -116,16 +116,16 @@ final class AppModel: ObservableObject {
         let core = self.core
         poll = Task { [weak self] in
             while !Task.isCancelled {
-                let (st, ps) = await Task.detached { (core.tailnetStatus(), core.tailnetPeers()) }.value
+                let (st, view) = await Task.detached {
+                    core.setLocalDevice(device: ThisDevice.current())
+                    return (core.tailnetStatus(), core.tailnetView())
+                }.value
                 guard let self else { return }
                 if st.state == "Running" && self.tailnet.state != "Running" { self.backUp() }
                 self.tailnet = st
-                // The computer this app runs on is no place to log in to: leave it out.
-                let me = ThisDevice.current()
-                self.thisDevice = ps.first(where: me.isThis)
-                // Nor are iPhones, iPads and Apple TVs: they run no SSH, VNC or RDP server.
-                self.hiddenPeers = ps.filter { me.isThis($0) || $0.isAppleMobile }
-                self.peers = ps.filter { !me.isThis($0) && !$0.isAppleMobile }
+                self.thisDevice = view.thisDevice
+                self.hiddenPeers = view.hidden
+                self.peers = view.peers
                 if st.state == "Running" { self.setUpOwnDevices() }
                 try? await Task.sleep(for: .seconds(st.state == "Running" ? 5 : 1))
             }
@@ -228,15 +228,8 @@ final class OpenSession: Identifiable {
 }
 
 extension TailnetPeer {
-    /// An iPhone, iPad or Apple TV: nothing on it can be logged in to remotely.
-    var isAppleMobile: Bool { ["ios", "ipados", "tvos"].contains(os.lowercased()) }
-
     /// Whether a saved host points at this device (by MagicDNS name, short name or IP).
-    func matches(_ h: Host) -> Bool {
-        let a = h.address.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        let d = dnsName.lowercased()
-        return !a.isEmpty && (a == d || a == d.split(separator: ".").first.map(String.init) || a == ip)
-    }
+    func matches(_ h: Host) -> Bool { peerMatchesHost(peer: self, host: h) }
 }
 
 func newBlankHost() -> Host {
@@ -324,16 +317,11 @@ enum DataBackup {
     }
 }
 
-/// Recognizes this computer among the Tailscale devices: by the addresses of its own
-/// network interfaces (the system Tailscale app's address is one of them while it's
-/// connected), or by its host name. The app's own Tailscale node is in-process and
+/// Collects this computer's raw network addresses and host names for `rz-core` to
+/// match against Tailscale peers. The app's own Tailscale node is in-process and
 /// has no interface, and is already left out by the core.
-struct ThisDevice {
-    let addresses: Set<String>
-    /// Names this computer goes by, normalised with `slug` (Mac only; iOS hides them).
-    let names: Set<String>
-
-    static func current() -> ThisDevice {
+enum ThisDevice {
+    static func current() -> LocalDevice {
         var set = Set<String>()
         var list: UnsafeMutablePointer<ifaddrs>?
         if getifaddrs(&list) == 0, let first = list {
@@ -350,7 +338,7 @@ struct ThisDevice {
             }
             freeifaddrs(first)
         }
-        var names = Set<String>()
+        var names: [String] = []
         #if os(macOS)
         // Tailscale on a Mac names the device after the computer name ("Erling's
         // MacBook Pro"); its MagicDNS label is that name lowercased with dashes.
@@ -359,38 +347,8 @@ struct ThisDevice {
             SCDynamicStoreCopyComputerName(nil, nil) as String?,
             SCDynamicStoreCopyLocalHostName(nil) as String?,
         ]
-        for n in raw.compactMap({ $0 }) {
-            let s = slug(n)
-            if !s.isEmpty && s != "localhost" { names.insert(s) }
-        }
+        names = raw.compactMap { $0 }
         #endif
-        return ThisDevice(addresses: set, names: names)
-    }
-
-    /// "Erling’s MacBook Pro 16\" M1" → "erlings-macbook-pro-16-m1", as Tailscale does it.
-    static func slug(_ s: String) -> String {
-        var out = "", dash = false
-        for ch in s.lowercased() {
-            if "'’‘\"“”".contains(ch) { continue }
-            if ch.isASCII && (ch.isLetter || ch.isNumber) {
-                if dash && !out.isEmpty { out.append("-") }
-                out.append(ch); dash = false
-            } else { dash = true }
-        }
-        return out
-    }
-
-    func isThis(_ p: TailnetPeer) -> Bool {
-        guard p.mine else { return false }
-        if let ip = p.ip, addresses.contains(ip) { return true }
-        if names.isEmpty { return false }
-        if names.contains(Self.slug(p.name)) { return true }
-        guard let label = p.dnsName.split(separator: ".").first.map({ Self.slug(String($0)) }) else { return false }
-        if names.contains(label) { return true }
-        // A name clash on the tailnet gets a number appended ("erlings-mac-mini-1").
-        if let r = label.range(of: "-[0-9]+$", options: .regularExpression) {
-            return names.contains(String(label[..<r.lowerBound]))
-        }
-        return false
+        return LocalDevice(addresses: Array(set), names: names)
     }
 }
