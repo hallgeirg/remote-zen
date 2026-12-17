@@ -19,6 +19,9 @@ final class SessionModel: ObservableObject {
     }
 
     @Published var phase: Phase = .connecting
+    #if os(iOS)
+    @Published var adjustingZoom = false
+    #endif
     /// A name given in the sidebar (Rename…), instead of "host — Terminal 2".
     @Published var customName: String?
 
@@ -347,6 +350,9 @@ final class SessionModel: ObservableObject {
                     c.session = s
                     phase = .terminal(c)
                 case .desktop:
+                    #if os(iOS)
+                    adjustingZoom = false
+                    #endif
                     let c = DesktopController()
                     c.onClosed = { [weak self] r in
                         guard let self else { return }
@@ -620,6 +626,13 @@ private struct SessionBody: View {
                     }
                     #if os(iOS)
                     if case .desktop(let c) = session.phase {
+                        if !showSideKeys {
+                            ToolbarItem {
+                                Button { session.adjustingZoom.toggle() } label: {
+                                    Label("Zoom Desktop", systemImage: "plus.magnifyingglass")
+                                }
+                            }
+                        }
                         ToolbarItem {
                             Button { toggleKeyboard(c) } label: { Label("Keyboard", systemImage: "keyboard") }
                         }
@@ -793,8 +806,12 @@ private struct SessionBody: View {
         case .desktop(let c):
             HStack(spacing: 0) {
                 if showSideKeys || immersive { SideKeys(controller: c, session: session, immersive: immersive, onShowControls: showControls) }
+                #if os(iOS)
+                ZoomableDesktop(controller: c, active: active, immersive: immersive, adjustingZoom: $session.adjustingZoom)
+                #else
                 DesktopHostView(controller: c, active: active)
-                    .ignoresSafeArea(edges: immersive ? .all : [.bottom, .trailing])
+                    .ignoresSafeArea(edges: [.bottom, .trailing])
+                #endif
             }
                 .ignoresSafeArea(edges: .bottom)
                 .background { Color.black.ignoresSafeArea() }
@@ -946,11 +963,25 @@ private struct SideKeys: View {
     var onShowControls: (() -> Void)? = nil
 
     var body: some View {
+        #if os(iOS)
+        ViewThatFits(in: .vertical) {
+            keys.fixedSize()
+            ScrollView { keys }.scrollIndicators(.hidden).frame(width: 64)
+        }
+        .frame(maxHeight: .infinity)
+        #else
+        keys.frame(maxHeight: .infinity)
+        #endif
+    }
+
+    private var keys: some View {
         VStack(spacing: 6) {
             #if os(iOS)
             if immersive, let onShowControls {
                 key("Show Controls", "arrow.down.right.and.arrow.up.left", action: onShowControls)
             }
+            key(session.adjustingZoom ? "Resume Control" : "Zoom Desktop",
+                session.adjustingZoom ? "hand.tap" : "plus.magnifyingglass") { session.adjustingZoom.toggle() }
             key("Keyboard", "keyboard") { toggleKeyboard(controller) }
             Divider().frame(width: 28)
             #endif
@@ -987,7 +1018,6 @@ private struct SideKeys: View {
         .padding(.horizontal, 6)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
         .padding(6)
-        .frame(maxHeight: .infinity)
     }
 
     private func key(_ title: String, _ icon: String, action: @escaping () -> Void) -> some View {
