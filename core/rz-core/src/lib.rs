@@ -199,10 +199,7 @@ impl rz_ssh::TerminalSink for TermAdapter {
         self.0.output(d)
     }
     fn on_closed(&self, r: Option<String>) {
-        self.0.closed(DisconnectReason::Ended { message: r })
-    }
-    fn on_ended(&self, end: rz_common::SessionEnd) {
-        self.0.closed(end.into())
+        self.0.closed(r)
     }
 }
 
