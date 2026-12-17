@@ -6,7 +6,7 @@ import SwiftUI
 /// aspect-fit in the view. Also turns mouse/touch/keyboard into core input.
 final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchecked Sendable {
     var session: Desktop?
-    var onClosed: ((String?) -> Void)?
+    var onClosed: ((DisconnectReason) -> Void)?
     /// Files dropped on the remote picture (main thread). `temporary`: our own copies, delete after use.
     var onDropFiles: ((_ urls: [URL], _ temporary: Bool) -> Void)?
     /// A drag with files is over the picture (true) or has left it (false).
@@ -95,7 +95,7 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
         }
     }
 
-    func closed(reason: String?) {
+    func closed(reason: DisconnectReason) {
         DispatchQueue.main.async { [weak self] in
             self?.stopClipboardSync()
             self?.onClosed?(reason)
