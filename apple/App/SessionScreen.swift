@@ -363,9 +363,10 @@ final class SessionModel: ObservableObject {
                     let s = try await Task.detached {
                         try core.openTerminal(host: host, password: password, privateKey: nil, cols: 100, rows: 30, view: c)
                     }.value
-                    // The tab was closed while connecting: nobody would close this
-                    // session, and it and its controller would keep each other alive.
-                    guard !closed else { s.close(); return }
+                    // The tab was closed, or a newer connect replaced this one, while
+                    // connecting: nobody would close this session, and it and its
+                    // controller would keep each other alive.
+                    guard !closed, !Task.isCancelled else { s.close(); return }
                     c.session = s
                     phase = .terminal(c)
                 case .desktop:
@@ -392,7 +393,7 @@ final class SessionModel: ObservableObject {
                     let s = try await Task.detached {
                         try core.openDesktop(host: host, password: password, sshPassword: sshPassword, width: 1920, height: 1080, quality: quality, view: c)
                     }.value
-                    guard !closed else { s.close(); return }
+                    guard !closed, !Task.isCancelled else { s.close(); return }
                     c.session = s
                     isMac = s.isMac()
                     c.commandIsControl = remoteOS == .linux
@@ -415,8 +416,9 @@ final class SessionModel: ObservableObject {
                 }
                 if let pw = typedPassword, remember { Keychain.set(pw, for: keychainKey) }
             } catch let e as CoreError {
-                // A closed tab shows nothing and keeps the saved password.
-                guard !closed else { return }
+                // A closed tab, or a connect a newer one replaced, shows nothing
+                // and keeps the saved password.
+                guard !closed, !Task.isCancelled else { return }
                 switch e {
                 case .UnknownIdentity(let endpoint, let fp):
                     phase = .trust(endpoint: endpoint, fingerprint: fp, changedFrom: nil)
@@ -429,7 +431,7 @@ final class SessionModel: ObservableObject {
                     phase = .failed(m)
                 }
             } catch {
-                guard !closed else { return }
+                guard !closed, !Task.isCancelled else { return }
                 phase = .failed("\(error)")
             }
         }
@@ -445,15 +447,15 @@ final class SessionModel: ObservableObject {
         connecting = Task {
             do {
                 try await Task.detached { try core.unlockDesktop(host: host, sshPassword: password) }.value
+                guard !closed, !Task.isCancelled else { return }
                 if remember { Keychain.set(password, for: host.id + ".ssh") }
-                guard !closed else { return }
                 connect(password: typedPassword ?? Keychain.get(keychainKey))
             } catch CoreError.AuthFailed(let m) {
-                if !closed { phase = .needsUnlock(m) }
+                if !closed, !Task.isCancelled { phase = .needsUnlock(m) }
             } catch CoreError.Connection(let m) {
-                if !closed { phase = .needsUnlock(m) }
+                if !closed, !Task.isCancelled { phase = .needsUnlock(m) }
             } catch {
-                if !closed { phase = .needsUnlock("\(error)") }
+                if !closed, !Task.isCancelled { phase = .needsUnlock("\(error)") }
             }
         }
     }
