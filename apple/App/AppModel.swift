@@ -161,9 +161,6 @@ final class AppModel: ObservableObject {
                 self.hiddenPeers = ps.filter { me.isThis($0) || $0.isAppleMobile }
                 self.peers = ps.filter { !me.isThis($0) && !$0.isAppleMobile }
                 if st.state == "Running" {
-                    #if os(iOS)
-                    self.prepareDeviceSSH()
-                    #endif
                     self.setUpOwnDevices()
                     self.refreshDesktopLogins()
                 }
@@ -191,42 +188,6 @@ final class AppModel: ObservableObject {
 
     /// The saved host for a tailnet device, if any.
     func host(for p: TailnetPeer) -> Host? { hosts.first { p.matches($0) } }
-
-    #if os(iOS)
-    private var checkedSSHSetup = false
-
-    /// Only a one-time request in the paired app's container can provision a key.
-    private func prepareDeviceSSH() {
-        guard !checkedSSHSetup else { return }
-        checkedSSHSetup = true
-        var dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("RemoteZen/ssh-v1", isDirectory: true)
-        guard FileManager.default.fileExists(atPath: dir.path) else { return }
-        let core = self.core
-        Task {
-            do {
-                var flags = URLResourceValues()
-                flags.isExcludedFromBackup = true
-                try dir.setResourceValues(flags)
-                try await Task.detached { try core.prepareDeviceSsh() }.value
-            } catch {
-                errorMessage = "Could not finish SSH setup. Check the enrolled hosts and reopen Mobilzoom while unlocked."
-            }
-        }
-    }
-    #endif
-
-    func terminalLabel(for host: Host) -> String {
-        do {
-            if let account = try core.terminalAccount(host: host) {
-                return (account.deviceKey ? "SSH key" : "Tailscale SSH") + " as " + account.user
-            }
-        } catch {
-            return "Check SSH setup"
-        }
-        let method = tailscaleSSHNode(for: host) == nil ? "SSH" : "Tailscale SSH"
-        return method + (host.sshUser.isEmpty ? "" : " as " + host.sshUser)
-    }
 
     func tailscaleSSHNode(for host: Host) -> String? {
         guard host.tailnet, host.sshEnabled, host.sshPort == 22 else { return nil }

@@ -19,17 +19,6 @@ Mac build or use the upstream TestFlight workflow for it.
 **Done** keeps the zoom level and gives control back to the remote desktop.
 **Fit** restores the whole picture. Zoom is local to each session, up to 8×.
 
-## SSH in this build
-
-On your own Tailscale SSH hosts, tap **Terminal** and enter the computer's
-username. If the tailnet requires confirmation, tap **Approve in Tailscale**
-and return to Mobilzoom. The app checks the device ID, advertised SSH host
-key and previous pin. The server still applies its own Tailscale policy.
-
-The private iOS client can also use an [enrolled device key](DEVICE-SSH.md)
-for an ordinary OpenSSH computer. Other hosts keep their existing SSH login
-form. Desktop login sync never supplies SSH passwords or signing keys.
-
 ## Upstream project notes (2026‑12‑06)
 
 M1 (terminal), M2 (VNC) and M3 (RDP) are built in the Rust core and wired into one SwiftUI app for Mac, iPhone and iPad. What follows is what has been run, what hasn't, and what is waiting on you.
@@ -136,6 +125,11 @@ Builds the core, archives, signs, uploads with the App Store Connect API key and
   - 1.19 and later also add a build plugin that Xcode asks you to approve.
   - Once you install the toolchain, we can move up to 1.18.
 - **No RSA keys in SSH.** russh's RSA feature conflicts with IronRDP's crypto crates. ed25519 and ECDSA work. This should be revisited when the crates align.
+- **SSH in the private Apple client.** On your own Tailscale SSH hosts, open
+  Terminal with the computer's username. If your tailnet requires confirmation,
+  tap **Approve in Tailscale** and return to Mobilzoom. The app checks the node
+  ID, server key and previous pin before login. This mode never sends a password.
+  Ordinary SSH uses its own Keychain entry, independent of desktop login sync.
 - **Generated files are not committed.** `apple/Generated`, `RzCore.xcframework` and the `.xcodeproj` are rebuilt by the scripts.
 
 ## Waiting on you

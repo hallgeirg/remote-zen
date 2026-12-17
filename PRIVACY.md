@@ -15,12 +15,6 @@ and no account with us, and it sends nothing to its developer.
   update times and device addresses can be visible to the transport. Local diagnostics contain
   aggregate counts. SSH and RDP credentials, private device keys, Tailscale
   credentials and certificates are excluded. See [setup and limits](docs/DESKTOP-SYNC.md).
-- **Optional SSH setup in Mobilzoom** stores a separate signing key for
-  each enrolled OpenSSH account in the unlocked device's local iOS Keychain.
-  The paired Mac can collect the corresponding public keys to register on
-  the selected computers. Neither SSH passwords nor private keys are part
-  of enrollment or desktop sync. Tailscale SSH can request an approval in
-  your browser. See [setup and removal](docs/DEVICE-SSH.md).
 - **Connections you make:** the app connects only to the computers you choose,
   over SSH, VNC or RDP, directly or through your Tailscale network. What you do
   in those sessions goes between your device and your computer.

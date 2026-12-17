@@ -78,10 +78,6 @@ assert all(e.get(k) is True for k in ("com.apple.security.app-sandbox","com.appl
 assert not e.get("com.apple.security.get-task-allow", False)'
 echo "Verified sandboxed Mac application"
 if [ "$mode" != release ]; then
-    # Compile once before starting a cold simulator. Compiling during the first
-    # boot competes for memory with the simulator on smaller development Macs.
-    xcodebuild "${flags[@]}" -scheme DesktopZoomTests -configuration Debug \
-        -destination "generic/platform=iOS Simulator" ARCHS=arm64 build-for-testing
     runtime=$(xcrun simctl list runtimes --json | python3 -c 'import json,sys;print([r["identifier"] for r in json.load(sys.stdin)["runtimes"] if "iOS" in r["identifier"] and r["isAvailable"]][-1])')
     for model in ${MOBILZOOM_SIMULATORS:-iPhone-17 iPad-mini-A17-Pro}; do
         case "$model" in iPhone-17|iPad-mini-A17-Pro|iPhone-SE-3rd-generation) ;; *) exit 2;; esac
@@ -91,7 +87,7 @@ if [ "$mode" != release ]; then
         xcrun simctl bootstatus "$sim" -b
         bundle="$out/$model-$(date +%s).xcresult"
         xcodebuild "${flags[@]}" -scheme DesktopZoomTests -configuration Debug -destination "platform=iOS Simulator,id=$sim" \
-            -parallel-testing-enabled NO -resultBundlePath "$bundle" test-without-building
+            -parallel-testing-enabled NO -resultBundlePath "$bundle" test
         cleanup_sim
     done
 fi

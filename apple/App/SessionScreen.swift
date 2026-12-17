@@ -294,15 +294,15 @@ final class SessionModel: ObservableObject {
     /// The password the desktop connected with (on a Mac, its macOS account).
     private var desktopPassword: String?
     private var remember = true
-    private var tailnetSSHNode: String?
-    private var configuredSSH = false
-    var usesTailnetLogin: Bool { tailnetSSHNode != nil }
+    private let tailnetSSHNode: String?
+    var usesTailscaleSSH: Bool { tailnetSSHNode != nil }
 
     init(host: Host, kind: SessionKind, model: AppModel) {
         self.host = host
         self.kind = kind
         self.model = model
         core = model.core
+        tailnetSSHNode = kind == .terminal ? model.tailscaleSSHNode(for: host) : nil
     }
 
     private var usesDesktopSync: Bool {
@@ -321,21 +321,7 @@ final class SessionModel: ObservableObject {
     private var mayNeedNoPassword: Bool { kind == .desktop && host.desktop == .vnc && host.desktopUser.isEmpty }
 
     func start() {
-        if kind == .terminal {
-            do {
-                if let login = try core.terminalAccount(host: host) {
-                    configuredSSH = true
-                    host.sshUser = login.user
-                    tailnetSSHNode = login.nodeId
-                } else if tailnetSSHNode == nil {
-                    tailnetSSHNode = model.tailscaleSSHNode(for: host)
-                }
-            } catch {
-                phase = .failed("Check this host's SSH setup before connecting.")
-                return
-            }
-        }
-        if usesTailnetLogin {
+        if usesTailscaleSSH {
             if host.sshUser.isEmpty { phase = .needsLogin(nil) } else { connect(password: nil) }
             return
         }
@@ -356,7 +342,7 @@ final class SessionModel: ObservableObject {
             self.user = user
             if !usesDesktopSync { model.save(host) }
         }
-        if usesTailnetLogin {
+        if usesTailscaleSSH {
             connect(password: nil)
             return
         }
@@ -470,8 +456,8 @@ final class SessionModel: ObservableObject {
                 case .IdentityChanged(let endpoint, let pinned, let presented):
                     phase = .trust(endpoint: endpoint, fingerprint: presented, changedFrom: pinned)
                 case .AuthFailed(let m):
-                    if !synced && !usesTailnetLogin { Keychain.delete(keychainKey) }
-                    phase = configuredSSH ? .failed(m) : .needsLogin(m)
+                    if !synced && !usesTailscaleSSH { Keychain.delete(keychainKey) }
+                    phase = .needsLogin(m)
                 case .Connection(let m):
                     phase = .failed(m)
                 }
@@ -786,7 +772,7 @@ private struct SessionBody: View {
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
                         #endif
-                    if session.usesTailnetLogin {
+                    if session.usesTailscaleSSH {
                         Text("Tailscale verifies your identity. Enter your username on this computer.")
                             .font(.callout).foregroundStyle(.secondary)
                     } else {
