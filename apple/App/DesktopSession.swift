@@ -2,9 +2,11 @@ import MetalKit
 import UniformTypeIdentifiers
 import SwiftUI
 
-/// Receives the remote picture from the core and draws it with Metal,
-/// aspect-fit in the view. Also turns mouse/touch/keyboard into core input.
-final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchecked Sendable {
+/// Coordinates a remote desktop session (input, keyboard, clipboard, and
+/// `DesktopOutput` callbacks), delegating Metal rendering to `MetalSurfaceRenderer`
+/// and coordinate geometry to `DesktopViewport`.
+final class DesktopController: DesktopOutput, @unchecked Sendable {
+    let renderer: MetalSurfaceRenderer
     var session: Desktop?
     var onClosed: ((String?) -> Void)?
     /// Files dropped on the remote picture (main thread). `temporary`: our own copies, delete after use.
@@ -16,69 +18,37 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
     /// Cmd+Option+← / → over the picture: show the previous / next display.
     var onSwitchDisplay: ((Int) -> Void)?
     /// The session's own view (keyboard focus on iPad); Separate Windows adds more.
-    weak var view: MTKView?
-    private let views = NSHashTable<MTKView>.weakObjects()
+    var view: MTKView? { renderer.primaryView }
     /// Pixels shown by the session's own view (Separate Windows on Mac, zoom on
     /// iOS). Other windows carry their own crop. Nil shows the whole desktop.
-    var primaryCrop: CGRect? { didSet { redraw() } }
+    var primaryCrop: CGRect? {
+        get { renderer.primaryCrop }
+        set { renderer.primaryCrop = newValue }
+    }
     #if os(iOS)
     /// Belongs to the session even when SwiftUI replaces the Metal view.
     var viewport = DesktopViewport()
     #endif
 
-    private let device = MTLCreateSystemDefaultDevice()!
-    private lazy var queue = device.makeCommandQueue()!
-    private lazy var pipeline: MTLRenderPipelineState = makePipeline()
-    private let lock = NSLock()
-    private var texture: MTLTexture?
-    private(set) var remoteSize = CGSize(width: 0, height: 0)
+    var remoteSize: CGSize { renderer.remoteSize }
     var buttons: UInt8 = 0
+
+    init(renderer: MetalSurfaceRenderer = MetalSurfaceRenderer()) {
+        self.renderer = renderer
+    }
 
     // MARK: DesktopOutput (background thread)
 
     func resized(width: UInt32, height: UInt32) {
-        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: Int(width), height: Int(height), mipmapped: false)
-        d.usage = [.shaderRead]
-        #if os(macOS)
-        d.storageMode = .managed
-        #else
-        d.storageMode = .shared
-        #endif
-        let t = device.makeTexture(descriptor: d)
-        lock.lock(); texture = t; remoteSize = CGSize(width: Int(width), height: Int(height)); lock.unlock()
-        redraw()
-        // The iPhone's pointer is placed from the picture's size.
-        DispatchQueue.main.async { [weak self] in
-            for v in self?.views.allObjects ?? [] {
-                #if os(iOS)
-                v.setNeedsLayout()
-                #endif
-            }
-        }
+        renderer.resized(width: width, height: height)
     }
 
     func frame(x: UInt32, y: UInt32, w: UInt32, h: UInt32, bgra: Data) {
-        lock.lock()
-        if let t = texture, Int(x + w) <= t.width, Int(y + h) <= t.height {
-            bgra.withUnsafeBytes { p in
-                t.replace(region: MTLRegionMake2D(Int(x), Int(y), Int(w), Int(h)), mipmapLevel: 0,
-                          withBytes: p.baseAddress!, bytesPerRow: Int(w) * 4)
-            }
-        }
-        lock.unlock()
-        redraw()
+        renderer.frame(x: x, y: y, w: w, h: h, bgra: bgra)
     }
 
     func frameInPlace(x: UInt32, y: UInt32, w: UInt32, h: UInt32, address: UInt64, stride: UInt32) {
-        // The core's own picture memory, valid only during this call: straight into the texture.
-        guard let p = UnsafeRawPointer(bitPattern: UInt(address)) else { return }
-        lock.lock()
-        if let t = texture, Int(x + w) <= t.width, Int(y + h) <= t.height {
-            t.replace(region: MTLRegionMake2D(Int(x), Int(y), Int(w), Int(h)), mipmapLevel: 0,
-                      withBytes: p, bytesPerRow: Int(stride))
-        }
-        lock.unlock()
-        redraw()
+        renderer.frameInPlace(x: x, y: y, w: w, h: h, address: address, stride: stride)
     }
 
     /// Text copied on the remote desktop: put it on this device's clipboard.
@@ -171,23 +141,6 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
         for k in keys { process(k.hid, text: k.text, down: k.down) }
     }
 
-    private var redrawQueued = false
-    private func redraw() {
-        lock.lock(); let queued = redrawQueued; redrawQueued = true; lock.unlock()
-        if queued { return }
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.lock.lock(); self.redrawQueued = false; self.lock.unlock()
-            for v in self.views.allObjects {
-                #if os(macOS)
-                v.needsDisplay = true
-                #else
-                v.setNeedsDisplay()
-                #endif
-            }
-        }
-    }
-
     // MARK: keyboard
 
     /// Linux desktops: the Mac's Command key works as Control (Cmd+C copies, Cmd+V
@@ -259,11 +212,7 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
     /// The part of the remote picture (pixels) a view shows: its own (a Separate
     /// Windows window), else `primaryCrop`, else all of it.
     func crop(for v: AnyObject?) -> CGRect {
-        DesktopViewport.effectiveCrop(
-            remoteSize: remoteSize,
-            overrideCrop: (v as? DesktopCropProviding)?.ownCrop,
-            primaryCrop: primaryCrop
-        )
+        renderer.effectiveCrop(for: v)
     }
 
     /// Where the remote picture (or the `crop` of it) sits inside a view of `size`, aspect-fit.
@@ -309,65 +258,11 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
         }
     }
 
-    // MARK: Metal
-
-    private func makePipeline() -> MTLRenderPipelineState {
-        let src = """
-        #include <metal_stdlib>
-        using namespace metal;
-        struct V { float4 pos [[position]]; float2 uv; };
-        vertex V vmain(uint vid [[vertex_id]], constant float4 &r [[buffer(0)]], constant float4 &u [[buffer(1)]]) {
-            float2 q = float2(vid & 1, vid >> 1);
-            V o; o.pos = float4(r.x + q.x * r.z, r.y + q.y * r.w, 0, 1);
-            o.uv = float2(u.x + q.x * u.z, u.y + (1 - q.y) * u.w); return o;
-        }
-        fragment float4 fmain(V in [[stage_in]], texture2d<float> t [[texture(0)]]) {
-            constexpr sampler s(filter::linear);
-            return float4(t.sample(s, in.uv).rgb, 1);
-        }
-        """
-        let lib = try! device.makeLibrary(source: src, options: nil)
-        let d = MTLRenderPipelineDescriptor()
-        d.vertexFunction = lib.makeFunction(name: "vmain")
-        d.fragmentFunction = lib.makeFunction(name: "fmain")
-        d.colorAttachments[0].pixelFormat = .bgra8Unorm
-        return try! device.makeRenderPipelineState(descriptor: d)
-    }
+    // MARK: View configuration
 
     /// `primary`: the session's own view (not a Separate Windows window).
     func configure(_ v: MTKView, primary: Bool = true) {
-        v.device = device
-        v.colorPixelFormat = .bgra8Unorm
-        v.clearColor = MTLClearColor(red: 0.08, green: 0.08, blue: 0.09, alpha: 1)
-        v.isPaused = true
-        v.enableSetNeedsDisplay = true
-        v.delegate = self
-        views.add(v)
-        if primary { view = v }
-    }
-
-    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
-
-    func draw(in view: MTKView) {
-        guard let pass = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
-              let cb = queue.makeCommandBuffer(), let enc = cb.makeRenderCommandEncoder(descriptor: pass) else { return }
-        lock.lock(); let tex = texture; lock.unlock()
-        if let tex {
-            let c = crop(for: view)
-            let textureSize = CGSize(width: tex.width, height: tex.height)
-            if let projection = DesktopViewport.projection(crop: c, textureSize: textureSize, drawableSize: view.drawableSize) {
-                var r = projection.ndcRect
-                var u = projection.uvRect
-                enc.setRenderPipelineState(pipeline)
-                enc.setVertexBytes(&r, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
-                enc.setVertexBytes(&u, length: MemoryLayout<SIMD4<Float>>.size, index: 1)
-                enc.setFragmentTexture(tex, index: 0)
-                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-            }
-        }
-        enc.endEncoding()
-        cb.present(drawable)
-        cb.commit()
+        renderer.configure(v, primary: primary)
     }
 }
 
