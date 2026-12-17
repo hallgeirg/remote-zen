@@ -1,0 +1,25 @@
+# CONTRIBUTING.md: the maintainer can't merge a pull request whose description lacks
+# the Contributor Agreement sentence. This check fails until the description has it.
+name: CLA
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  cla:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Contributor Agreement sentence in the description
+        env:
+          BODY: ${{ github.event.pull_request.body }}
+        run: |
+          sentence='I have read and agree to the Contributor Agreement in CONTRIBUTING.md.'
+          if printf '%s' "$BODY" | grep -qF "$sentence"; then
+            echo "Found: $sentence"
+          else
+            echo "::error::The pull request description must contain: \"$sentence\" (see CONTRIBUTING.md)."
+            exit 1
+          fi

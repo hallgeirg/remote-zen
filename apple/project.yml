@@ -64,12 +64,26 @@ targets:
         ENABLE_HARDENED_RUNTIME: YES
         "OTHER_LDFLAGS[sdk=macosx*]": [-lresolv, -lz, -framework, IOKit]
 
+  # Unit tests for the app's plain Swift logic (filters, key codes, viewport geometry),
+  # run in the app on the iOS Simulator with @testable import RemoteZen.
+  RemoteZenTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - Tests
+    dependencies:
+      - target: RemoteZen
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.0"
+        PRODUCT_BUNDLE_IDENTIFIER: no.erlingowe.remotezen.tests
+
   DesktopZoomTests:
     type: bundle.ui-testing
     platform: iOS
     sources:
       - ZoomTests
-      - App/DesktopViewport.swift
     dependencies:
       - target: RemoteZen
     settings:
@@ -84,6 +98,10 @@ schemes:
     build:
       targets:
         RemoteZen: all
+        RemoteZenTests: [test]
+    test:
+      targets:
+        - RemoteZenTests
   DesktopZoomTests:
     build:
       targets:

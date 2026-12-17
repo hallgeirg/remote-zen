@@ -1,0 +1,100 @@
+# Guardrails for every pull request (issue #19; the CLA check is in cla.yml):
+#   rust   cargo test (with the SSH tests against a throwaway sshd) and clippy, on Linux
+#   apple  the app's unit tests (RemoteZenTests) on the iOS Simulator, when apple/ or
+#          the Rust core changed
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+      - name: Throwaway sshd for rz-ssh's tests
+        working-directory: .
+        run: |
+          [ -x /usr/sbin/sshd ] || (sudo apt-get update -q && sudo apt-get install -yq openssh-server)
+          sudo mkdir -p /run/sshd
+          scripts/test-sshd.sh "$RUNNER_TEMP/sshd" | sed 's/^export //' | tr ' ' '\n' >> "$GITHUB_ENV"
+      # RZ_REQUIRE_SSH_TEST: the SSH tests fail instead of skipping without a server.
+      - name: cargo test
+        env:
+          RZ_REQUIRE_SSH_TEST: "1"
+        run: cargo test --workspace --locked
+      - name: clippy (no warnings in the protocol crates)
+        run: cargo clippy -p rz-common -p rz-net -p rz-rdp -p rz-ssh --all-targets --locked --no-deps -- -D warnings
+      # rz-vnc and rz-core still have warnings; clippy's errors fail the build there.
+      - name: clippy (workspace)
+        run: cargo clippy --workspace --all-targets --locked
+
+  changes:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      apple: ${{ steps.filter.outputs.apple }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            apple:
+              - 'apple/**'
+              - 'core/**'
+              - 'scripts/build-core.sh'
+              - 'third_party/**'
+              - '.github/workflows/ci.yml'
+
+  apple:
+    needs: changes
+    if: needs.changes.outputs.apple == 'true'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: third_party/libtailscale/go.mod
+          cache-dependency-path: third_party/libtailscale/go.sum
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+      - name: Rust core (apple/RzCore.xcframework)
+        run: scripts/build-core.sh debug
+      - name: Generate the Xcode project
+        run: |
+          brew install xcodegen
+          cd apple && xcodegen
+      - name: RemoteZenTests on the iOS Simulator
+        run: |
+          udid=$(xcrun simctl list devices available -j |
+            jq -r '[.devices | to_entries[] | select(.key | contains("iOS")) | .value[] | select(.name | startswith("iPhone"))][0].udid')
+          test -n "$udid" && test "$udid" != null
+          xcodebuild test -project apple/RemoteZen.xcodeproj -scheme RemoteZen \
+            -destination "id=$udid" -only-testing:RemoteZenTests

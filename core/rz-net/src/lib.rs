@@ -7,6 +7,7 @@ use std::ffi::{CStr, CString, c_char, c_int};
 use std::os::fd::FromRawFd;
 use std::os::unix::net::UnixStream;
 
+#[cfg(not(rz_no_tailscale))]
 unsafe extern "C" {
     fn tailscale_new() -> c_int;
     fn tailscale_start(sd: c_int) -> c_int;
@@ -19,7 +20,64 @@ unsafe extern "C" {
     fn tailscale_dial(sd: c_int, network: *const c_char, addr: *const c_char, out: *mut c_int) -> c_int;
     fn tailscale_status_json(sd: c_int, out: *mut *mut c_char) -> c_int;
     fn tailscale_errmsg(sd: c_int, buf: *mut c_char, len: usize) -> c_int;
+}
+
+unsafe extern "C" {
     fn free(p: *mut std::ffi::c_void);
+}
+
+#[cfg(rz_no_tailscale)]
+use no_tailscale::*;
+
+/// Stands in for libtailscale on a non-Apple build where it wasn't made (see build.rs):
+/// every call fails, and the error names what's missing.
+#[cfg(rz_no_tailscale)]
+mod no_tailscale {
+    use std::ffi::{c_char, c_int};
+
+    const MSG: &[u8] = b"built without libtailscale (make libtailscale.a in third_party/libtailscale)\0";
+
+    pub unsafe fn tailscale_new() -> c_int {
+        -1
+    }
+    pub unsafe fn tailscale_start(_: c_int) -> c_int {
+        -1
+    }
+    pub unsafe fn tailscale_close(_: c_int) -> c_int {
+        -1
+    }
+    pub unsafe fn tailscale_set_dir(_: c_int, _: *const c_char) -> c_int {
+        -1
+    }
+    pub unsafe fn tailscale_set_hostname(_: c_int, _: *const c_char) -> c_int {
+        -1
+    }
+    pub unsafe fn tailscale_set_authkey(_: c_int, _: *const c_char) -> c_int {
+        -1
+    }
+    pub unsafe fn tailscale_set_ephemeral(_: c_int, _: c_int) -> c_int {
+        -1
+    }
+    pub unsafe fn tailscale_set_logfd(_: c_int, _: c_int) -> c_int {
+        -1
+    }
+    pub unsafe fn tailscale_dial(_: c_int, _: *const c_char, _: *const c_char, _: *mut c_int) -> c_int {
+        -1
+    }
+    pub unsafe fn tailscale_status_json(_: c_int, _: *mut *mut c_char) -> c_int {
+        -1
+    }
+    /// Writes the reason into `buf` (NUL-terminated, cut to `len`).
+    pub unsafe fn tailscale_errmsg(_: c_int, buf: *mut c_char, len: usize) -> c_int {
+        let n = MSG.len().min(len);
+        if n > 0 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(MSG.as_ptr().cast(), buf, n);
+                *buf.add(n - 1) = 0;
+            }
+        }
+        0
+    }
 }
 
 pub struct Node {
@@ -139,6 +197,17 @@ fn peer(v: &Value, me: Option<i64>, users: &Value) -> Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without libtailscale (a Linux build where it wasn't made), the crate still
+    /// builds and its tests run; a node then fails with a reason instead of linking.
+    #[cfg(rz_no_tailscale)]
+    #[test]
+    fn without_libtailscale_a_node_fails_with_a_reason() {
+        let Err(err) = Node::new("/nonexistent", "test", true, None) else {
+            panic!("expected no node without libtailscale");
+        };
+        assert!(err.to_string().contains("libtailscale"), "{err}");
+    }
 
     #[test]
     fn owner_and_mine() {

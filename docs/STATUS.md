@@ -55,10 +55,12 @@ cd apple && xcodegen && open RemoteZen.xcodeproj
 ```
 
 ```bash
-cd core && cargo test                 # unit + fake-server tests
-eval "$(scripts/test-sshd.sh)" && (cd core && cargo test -p rz-ssh)   # SSH against a throwaway sshd
+cd core && cargo test                 # unit + fake-server tests (also on Linux: no libtailscale needed)
+eval "$(scripts/test-sshd.sh)" && (cd core && RZ_REQUIRE_SSH_TEST=1 cargo test -p rz-ssh)   # SSH against a throwaway sshd
 scripts/smoke-ffi.sh                  # Swift ↔ Rust, headless
-# After generating the project, use an available iPhone simulator for viewport and gesture tests.
+# After generating the project, use an available iPhone simulator. Unit tests (filters, viewport):
+xcodebuild test -project apple/RemoteZen.xcodeproj -scheme RemoteZen -only-testing:RemoteZenTests -destination 'platform=iOS Simulator,name=iPhone 17'
+# Gesture UI tests:
 xcodebuild test -project apple/RemoteZen.xcodeproj -scheme DesktopZoomTests -destination 'platform=iOS Simulator,name=iPhone 17'
 ```
 
