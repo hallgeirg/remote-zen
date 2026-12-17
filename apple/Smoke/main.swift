@@ -33,6 +33,14 @@ func wait(_ what: String, _ seconds: Double = 5, _ ok: () -> Bool) {
 let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rz-smoke-\(getpid())")
 let core = Core(dataDir: dir.path)
 
+// Tailnet view & peer matching across FFI (before tailnet starts: empty view, pure matcher works).
+core.setLocalDevice(device: LocalDevice(addresses: ["100.64.0.1"], names: ["My Mac"]))
+let initialView = core.tailnetView()
+wait("empty tailnet view before start") { initialView.peers.isEmpty && initialView.thisDevice == nil && initialView.hidden.isEmpty }
+let samplePeer = TailnetPeer(name: "studio", dnsName: "studio.tail123.ts.net", os: "macOS", online: true, ip: "100.64.0.2", mine: true, owner: "")
+let sampleHost = Host(id: newHostId(), name: "Studio", address: "studio", tailnet: true, sshEnabled: true, sshPort: 22, sshUser: "", desktop: .vnc, desktopPort: 5900, desktopUser: "")
+wait("peerMatchesHost works across FFI") { peerMatchesHost(peer: samplePeer, host: sampleHost) && core.peerForHost(host: sampleHost) == nil }
+
 // Desktop over VNC, against the built-in test server.
 let port = try startTestVncServer(port: 0)
 let vncHost = Host(id: newHostId(), name: "Test screen", address: "127.0.0.1", tailnet: false, sshEnabled: false,

@@ -10,6 +10,9 @@ use std::time::Duration;
 
 uniffi::setup_scaffolding!();
 
+mod tailnet_view;
+pub use tailnet_view::{LocalDevice, TailnetView, peer_matches_host};
+
 // ------------------------------------------------------------------ errors
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -84,7 +87,7 @@ pub struct TailnetStatus {
     pub self_name: Option<String>,
 }
 
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct TailnetPeer {
     /// Display name: the device's host name, or its MagicDNS label when the
     /// device reports something useless ("localhost" on iOS).
@@ -216,6 +219,7 @@ pub struct Core {
     trust: Arc<TrustStore>,
     rt: tokio::runtime::Runtime,
     tailnet: Mutex<Option<Arc<rz_net::Node>>>,
+    local_device: Mutex<LocalDevice>,
 }
 
 #[uniffi::export]
@@ -235,6 +239,7 @@ impl Core {
             hosts: Mutex::new(hosts),
             rt: tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime"),
             tailnet: Mutex::new(None),
+            local_device: Mutex::new(LocalDevice::default()),
             dir,
         })
     }
@@ -320,6 +325,19 @@ impl Core {
                 }
             })
             .collect()
+    }
+
+    pub fn set_local_device(&self, device: LocalDevice) {
+        *self.local_device.lock().unwrap() = device;
+    }
+
+    pub fn tailnet_view(&self) -> TailnetView {
+        let local = self.local_device.lock().unwrap().clone();
+        tailnet_view::build_tailnet_view(self.tailnet_peers(), &local)
+    }
+
+    pub fn peer_for_host(&self, host: Host) -> Option<TailnetPeer> {
+        tailnet_view::peer_for_host_in_view(&self.tailnet_view(), &host)
     }
 
     /// Which of SSH (22), RDP (3389), VNC (5900) answer on a tailnet machine. Takes up to 3 s.
