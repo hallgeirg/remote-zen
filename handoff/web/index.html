@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="nb">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Oppdragsvisning</title>
+  <link rel="stylesheet" href="view.css">
+  <script src="view.js" defer></script>
+</head>
+<body>
+  <header class="mast">
+    <div class="brand">
+      <svg width="28" height="28" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+        <path d="M1 6Q1 3 4 3H15V19Q15 22 12 22H1Z" fill="currentColor"/>
+        <path d="M13 9Q13 6 16 6H27V22Q27 25 24 25H13Z" fill="currentColor" opacity=".5"/>
+        <path d="M7 12H20M16 8L20 12L16 16" stroke="var(--paper)" stroke-width="2"/>
+      </svg>
+      Oppdragsvisning
+    </div>
+    <a id="back" hidden target="_blank" rel="noopener noreferrer">Til oppdraget ↗</a>
+  </header>
+  <div id="notice" role="status">
+    <p id="message">Henter riktig versjon …</p>
+    <button id="retry" hidden>Prøv på nytt</button>
+  </div>
+  <main id="review" hidden>
+    <section class="intro" aria-labelledby="title">
+      <h1 id="title"></h1>
+      <p id="question"></p>
+    </section>
+    <div class="workspace">
+      <section aria-label="Resultat" class="viewer">
+        <div id="steps" class="steps" role="group" aria-label="Steg i forsøket"></div>
+        <div id="modes" role="group" aria-label="Visningsmåte">
+          <button value="A">A</button>
+          <button value="B">B</button>
+          <button value="both">Begge</button>
+          <button value="slide">Dra mellom</button>
+        </div>
+        <div id="panels"></div>
+        <div id="compare" hidden>
+          <div class="compare-head"><span id="a-name"></span><span id="b-name"></span></div>
+          <div class="layers">
+            <img id="after" alt="">
+            <img id="before" alt="">
+            <div class="divider" aria-hidden="true"><span>‹ ›</span></div>
+            <input type="range" min="0" max="100" value="50" aria-label="Hvor mye av A skal vises">
+          </div>
+          <p class="hint">Dra skillet mot høyre for å se mer av A. Velg A eller B for å åpne én versjon.</p>
+        </div>
+        <p class="sr" id="reading" aria-live="polite"></p>
+      </section>
+      <aside>
+        <div class="decision">
+          <h2>Din vurdering</h2>
+          <div id="choices" role="group" aria-label="Hvilken variant foretrekker du?">
+            <button value="A" aria-pressed="false">Velg A</button>
+            <button value="B" aria-pressed="false">Velg B</button>
+          </div>
+          <label for="comment">Kommentar</label>
+          <textarea id="comment" rows="3" maxlength="1200" placeholder="Hva ville du endret?"></textarea>
+          <div id="pin-note" hidden><span></span><button>Fjern</button></div>
+          <button class="primary" id="copy" disabled>Kopier svar</button>
+          <p class="hint" id="feedback" role="status">Lim inn svaret i oppdraget. Ingenting sendes herfra.</p>
+          <textarea id="fallback" aria-label="Velg og kopier svaret" readonly hidden></textarea>
+        </div>
+        <details>
+          <summary>Versjon og testgrunnlag</summary>
+          <dl id="sources"></dl>
+          <button id="share">Kopier lenke til dette steget</button>
+          <p class="hint" id="share-status" role="status"></p>
+        </details>
+        <p id="expires" class="hint"></p>
+      </aside>
+    </div>
+  </main>
+  <template id="panel">
+    <article>
+      <div class="panel-head"><span class="badge"></span><h2></h2></div>
+      <div class="shot">
+        <button class="expand"><img alt=""><span class="pin" hidden></span></button>
+      </div>
+      <div class="tools">
+        <button class="try">Prøv selv</button>
+        <button class="mark" aria-pressed="false">Marker punkt</button>
+        <button class="zoom">Forstørr</button>
+      </div>
+    </article>
+  </template>
+  <dialog aria-labelledby="overlay-title">
+    <div class="dialog-head">
+      <h2 id="overlay-title"></h2>
+      <button id="close" autofocus>Lukk ✕</button>
+    </div>
+    <p id="overlay-info" class="hint"></p>
+    <div id="content"></div>
+  </dialog>
+  <noscript>Slå på JavaScript for å kontrollere og vise resultatet.</noscript>
+</body>
+</html>
