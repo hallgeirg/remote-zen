@@ -500,18 +500,6 @@ impl Core {
     }
 }
 
-/// Unlocks the SSH user's own locked graphical sessions (systemd-logind). A
-/// no-op where nothing is locked or there is no loginctl.
-const UNLOCK_SCRIPT: &str = r#"command -v loginctl >/dev/null || exit 0
-n=0
-for s in $(loginctl list-sessions --no-legend | awk -v u="$(id -un)" '$3 == u { print $1 }'); do
-  if [ "$(loginctl show-session "$s" -p LockedHint --value 2>/dev/null)" = yes ]; then
-    loginctl unlock-session "$s" && n=$((n + 1))
-  fi
-done
-echo "unlocked $n"
-"#;
-
 impl Core {
     fn run_unlock(&self, host: &Host, password: String) -> Result<(), CoreError> {
         let (socket, policy) = self.dial(host, host.ssh_port)?;
@@ -523,7 +511,7 @@ impl Core {
             &rz_ssh::SshAuth::Password(password),
             policy,
             self.trust.clone(),
-            UNLOCK_SCRIPT,
+            rz_ssh::unlock::SCRIPT,
             Duration::from_secs(10),
         )
         .map_err(|e| match e {
@@ -531,11 +519,8 @@ impl Core {
             rz_ssh::SshError::AuthFailed(u) => CoreError::AuthFailed { message: format!("wrong SSH password for {u}") },
             e => conn(e),
         })?;
-        if status != 0 {
-            return Err(conn(format!("exit {status}: {}", out.trim())));
-        }
         // GNOME Shell drops the lock screen asynchronously; give it a moment.
-        if !out.contains("unlocked 0") {
+        if rz_ssh::unlock::outcome(status, &out).map_err(conn)? > 0 {
             std::thread::sleep(Duration::from_millis(1500));
         }
         Ok(())

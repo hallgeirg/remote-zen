@@ -289,6 +289,8 @@ final class SessionModel: ObservableObject {
     private let core: Core
     private let model: AppModel
     private var typedPassword: String?
+    /// Set by `unlockAndConnect` for the connection that follows it.
+    private var unlockedJustNow = false
     /// The password the desktop connected with (on a Mac, its macOS account).
     private var desktopPassword: String?
     private var remember = true
@@ -354,12 +356,16 @@ final class SessionModel: ObservableObject {
                     adjustingZoom = false
                     #endif
                     let c = DesktopController()
+                    let afterUnlock = unlockedJustNow
+                    unlockedJustNow = false
                     c.onClosed = { [weak self] r in
                         guard let self else { return }
                         self.endSeparate()
                         // GNOME won't share a locked screen; unlocking needs the SSH login.
                         if let r, r.contains("refused to share its screen"), self.host.sshEnabled {
-                            self.phase = .needsUnlock(nil)
+                            // Straight after an unlock that reported success, say so
+                            // rather than showing the same form again without a word.
+                            self.phase = .needsUnlock(afterUnlock ? "The screen is still locked: it refused to share after the unlock. Unlock it at the computer, or log in over SSH as the user whose session it is." : nil)
                         } else {
                             self.phase = .ended(r)
                         }
@@ -424,6 +430,7 @@ final class SessionModel: ObservableObject {
             do {
                 try await Task.detached { try core.unlockDesktop(host: host, sshPassword: password) }.value
                 if remember { Keychain.set(password, for: host.id + ".ssh") }
+                unlockedJustNow = true
                 connect(password: typedPassword ?? Keychain.get(keychainKey))
             } catch CoreError.AuthFailed(let m) {
                 phase = .needsUnlock(m)
