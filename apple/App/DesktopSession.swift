@@ -259,54 +259,36 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
     /// The part of the remote picture (pixels) a view shows: its own (a Separate
     /// Windows window), else `primaryCrop`, else all of it.
     func crop(for v: AnyObject?) -> CGRect {
-        let full = CGRect(origin: .zero, size: remoteSize)
-        var c = primaryCrop
-        #if os(macOS)
-        if let m = v as? DesktopMTKView, m.ownCrop != nil { c = m.ownCrop }
-        #endif
-        guard let c else { return full }
-        let r = c.intersection(full)
-        return r.isNull || r.isEmpty ? full : r
+        DesktopViewport.effectiveCrop(
+            remoteSize: remoteSize,
+            overrideCrop: (v as? DesktopCropProviding)?.ownCrop,
+            primaryCrop: primaryCrop
+        )
     }
 
     /// Where the remote picture (or the `crop` of it) sits inside a view of `size`, aspect-fit.
     func fitRect(in size: CGSize, crop: CGRect) -> CGRect {
-        guard crop.width > 0, crop.height > 0, size.width > 0, size.height > 0 else { return .zero }
-        let s = min(size.width / crop.width, size.height / crop.height)
-        let w = crop.width * s, h = crop.height * s
-        return CGRect(x: (size.width - w) / 2, y: (size.height - h) / 2, width: w, height: h)
+        DesktopViewport.fitRect(in: size, crop: crop)
     }
 
     /// View point (origin top-left) → remote pixel.
     func remotePoint(_ p: CGPoint, in size: CGSize, from v: AnyObject?) -> (UInt16, UInt16) {
-        let c = crop(for: v)
-        let r = fitRect(in: size, crop: c)
-        guard r.width > 0 else { return (0, 0) }
-        let x = (c.minX + (p.x - r.minX) / r.width * c.width).rounded(.down)
-        let y = (c.minY + (p.y - r.minY) / r.height * c.height).rounded(.down)
-        return (UInt16(max(c.minX, min(x, c.maxX - 1))), UInt16(max(c.minY, min(y, c.maxY - 1))))
+        DesktopViewport.remotePoint(p, in: size, crop: crop(for: v))
     }
 
     /// Remote pixel → view point (origin top-left).
     func viewPoint(_ p: CGPoint, in size: CGSize, from v: AnyObject? = nil) -> CGPoint {
-        let c = crop(for: v)
-        let r = fitRect(in: size, crop: c)
-        guard c.width > 0, c.height > 0 else { return .zero }
-        return CGPoint(x: r.minX + (p.x - c.minX) / c.width * r.width, y: r.minY + (p.y - c.minY) / c.height * r.height)
+        DesktopViewport.viewPoint(p, in: size, crop: crop(for: v))
     }
 
     /// Remote pixels for one view point, as the picture is shown.
     func pixelsPerPoint(in size: CGSize, from v: AnyObject? = nil) -> CGFloat {
-        let c = crop(for: v)
-        let r = fitRect(in: size, crop: c)
-        return r.width > 0 ? c.width / r.width : 1
+        DesktopViewport.pixelsPerPoint(in: size, crop: crop(for: v))
     }
 
     /// Keeps a remote pixel inside the picture (or the part a view shows).
     func clamp(_ p: CGPoint, from v: AnyObject? = nil) -> CGPoint {
-        let c = crop(for: v)
-        guard c.width > 0 else { return p }
-        return CGPoint(x: max(c.minX, min(p.x, c.maxX - 1)), y: max(c.minY, min(p.y, c.maxY - 1)))
+        DesktopViewport.clamp(p, to: crop(for: v))
     }
 
     /// The pointer to a remote pixel (trackpad mode), with the buttons held.
@@ -371,19 +353,17 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
               let cb = queue.makeCommandBuffer(), let enc = cb.makeRenderCommandEncoder(descriptor: pass) else { return }
         lock.lock(); let tex = texture; lock.unlock()
         if let tex {
-            let ds = view.drawableSize
             let c = crop(for: view)
-            let fit = fitRect(in: ds, crop: c)
-            let (tw, th) = (CGFloat(tex.width), CGFloat(tex.height))
-            var u = SIMD4<Float>(Float(c.minX / tw), Float(c.minY / th), Float(c.width / tw), Float(c.height / th))
-            // NDC rect: x0, y0 (bottom), width, height.
-            var r = SIMD4<Float>(Float(fit.minX / ds.width * 2 - 1), Float(1 - fit.maxY / ds.height * 2),
-                                 Float(fit.width / ds.width * 2), Float(fit.height / ds.height * 2))
-            enc.setRenderPipelineState(pipeline)
-            enc.setVertexBytes(&r, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
-            enc.setVertexBytes(&u, length: MemoryLayout<SIMD4<Float>>.size, index: 1)
-            enc.setFragmentTexture(tex, index: 0)
-            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            let textureSize = CGSize(width: tex.width, height: tex.height)
+            if let projection = DesktopViewport.projection(crop: c, textureSize: textureSize, drawableSize: view.drawableSize) {
+                var r = projection.ndcRect
+                var u = projection.uvRect
+                enc.setRenderPipelineState(pipeline)
+                enc.setVertexBytes(&r, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
+                enc.setVertexBytes(&u, length: MemoryLayout<SIMD4<Float>>.size, index: 1)
+                enc.setFragmentTexture(tex, index: 0)
+                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            }
         }
         enc.endEncoding()
         cb.present(drawable)
@@ -397,7 +377,7 @@ final class DesktopController: NSObject, DesktopOutput, MTKViewDelegate, @unchec
 final class ActiveState { var wasActive = true }
 
 #if os(macOS)
-final class DesktopMTKView: MTKView {
+final class DesktopMTKView: MTKView, DesktopCropProviding {
     weak var controller: DesktopController?
     /// A Separate Windows window: the part of the remote picture (pixels) it shows.
     var ownCrop: CGRect?
