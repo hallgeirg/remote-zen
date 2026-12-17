@@ -294,6 +294,10 @@ final class SessionModel: ObservableObject {
     /// The password the desktop connected with (on a Mac, its macOS account).
     private var desktopPassword: String?
     private var remember = true
+    /// The tab was closed: a connection that arrives later is closed at once.
+    private var closed = false
+    /// The connection being opened (or the screen being unlocked) for this tab.
+    private var connecting: Task<Void, Never>?
 
     init(host: Host, kind: SessionKind, model: AppModel) {
         self.host = host
@@ -303,9 +307,17 @@ final class SessionModel: ObservableObject {
     }
 
     var keychainKey: String { host.id + (kind == .terminal ? ".ssh" : ".desktop") }
-    var user: String {
-        get { kind == .terminal ? host.sshUser : host.desktopUser }
-        set { if kind == .terminal { host.sshUser = newValue } else { host.desktopUser = newValue } }
+    var user: String { kind == .terminal ? host.sshUser : host.desktopUser }
+
+    /// Saves a login on the host's current record and takes that record as this
+    /// session's copy (see `AppModel.setLogin`).
+    private func saveLogin(ssh: String? = nil, desktop: String? = nil) {
+        if let h = model.setLogin(hostId: host.id, sshUser: ssh, desktopUser: desktop) {
+            host = h
+        } else {
+            if let ssh { host.sshUser = ssh }
+            if let desktop { host.desktopUser = desktop }
+        }
     }
     /// VNC servers without a login (or with only a VNC password) are tried without asking first.
     private var mayNeedNoPassword: Bool { kind == .desktop && host.desktop == .vnc && host.desktopUser.isEmpty }
@@ -321,8 +333,7 @@ final class SessionModel: ObservableObject {
 
     func login(user: String, password: String, remember: Bool) {
         if user != self.user {
-            self.user = user
-            model.save(host)
+            if kind == .terminal { saveLogin(ssh: user) } else { saveLogin(desktop: user) }
         }
         typedPassword = password
         self.remember = remember
@@ -335,20 +346,29 @@ final class SessionModel: ObservableObject {
     }
 
     func connect(password: String?) {
+        guard !closed else { return }
         phase = .connecting
+        connecting?.cancel()
         let (core, host, kind) = (self.core, self.host, self.kind)
-        Task {
+        connecting = Task {
             do {
                 switch kind {
                 case .terminal:
                     let c = TerminalController()
-                    c.onClosed = { [weak self] r in self?.phase = .ended(r) }
+                    c.onClosed = { [weak self] r in
+                        guard let self, !self.closed else { return }
+                        self.phase = .ended(r)
+                    }
                     c.onOpenLink = { [weak self] url in self?.linkRequest = url }
                     c.onDropTargeted = { [weak self] t in self?.dropTargeted = t }
                     c.onDropFiles = { [weak self] urls, temporary in self?.upload(urls, temporary: temporary) }
                     let s = try await Task.detached {
                         try core.openTerminal(host: host, password: password, privateKey: nil, cols: 100, rows: 30, view: c)
                     }.value
+                    // The tab was closed, or a newer connect replaced this one, while
+                    // connecting: nobody would close this session, and it and its
+                    // controller would keep each other alive.
+                    guard !closed, !Task.isCancelled else { s.close(); return }
                     c.session = s
                     phase = .terminal(c)
                 case .desktop:
@@ -359,7 +379,7 @@ final class SessionModel: ObservableObject {
                     let afterUnlock = unlockedJustNow
                     unlockedJustNow = false
                     c.onClosed = { [weak self] r in
-                        guard let self else { return }
+                        guard let self, !self.closed else { return }
                         self.endSeparate()
                         // GNOME won't share a locked screen; unlocking needs the SSH login.
                         if let r, r.contains("refused to share its screen"), self.host.sshEnabled {
@@ -379,6 +399,7 @@ final class SessionModel: ObservableObject {
                     let s = try await Task.detached {
                         try core.openDesktop(host: host, password: password, sshPassword: sshPassword, width: 1920, height: 1080, quality: quality, view: c)
                     }.value
+                    guard !closed, !Task.isCancelled else { s.close(); return }
                     c.session = s
                     isMac = s.isMac()
                     c.commandIsControl = remoteOS == .linux
@@ -401,6 +422,9 @@ final class SessionModel: ObservableObject {
                 }
                 if let pw = typedPassword, remember { Keychain.set(pw, for: keychainKey) }
             } catch let e as CoreError {
+                // A closed tab, or a connect a newer one replaced, shows nothing
+                // and keeps the saved password.
+                guard !closed, !Task.isCancelled else { return }
                 switch e {
                 case .UnknownIdentity(let endpoint, let fp):
                     phase = .trust(endpoint: endpoint, fingerprint: fp, changedFrom: nil)
@@ -413,6 +437,7 @@ final class SessionModel: ObservableObject {
                     phase = .failed(m)
                 }
             } catch {
+                guard !closed, !Task.isCancelled else { return }
                 phase = .failed("\(error)")
             }
         }
@@ -420,24 +445,24 @@ final class SessionModel: ObservableObject {
 
     /// Unlocks the screen over SSH, then connects the desktop again.
     func unlockAndConnect(user: String, password: String, remember: Bool) {
-        if user != host.sshUser {
-            host.sshUser = user
-            model.save(host)
-        }
+        if user != host.sshUser { saveLogin(ssh: user) }
+        guard !closed else { return }
         phase = .connecting
+        connecting?.cancel()
         let (core, host) = (self.core, self.host)
-        Task {
+        connecting = Task {
             do {
                 try await Task.detached { try core.unlockDesktop(host: host, sshPassword: password) }.value
+                guard !closed, !Task.isCancelled else { return }
                 if remember { Keychain.set(password, for: host.id + ".ssh") }
                 unlockedJustNow = true
                 connect(password: typedPassword ?? Keychain.get(keychainKey))
             } catch CoreError.AuthFailed(let m) {
-                phase = .needsUnlock(m)
+                if !closed, !Task.isCancelled { phase = .needsUnlock(m) }
             } catch CoreError.Connection(let m) {
-                phase = .needsUnlock(m)
+                if !closed, !Task.isCancelled { phase = .needsUnlock(m) }
             } catch {
-                phase = .needsUnlock("\(error)")
+                if !closed, !Task.isCancelled { phase = .needsUnlock("\(error)") }
             }
         }
     }
@@ -479,10 +504,7 @@ final class SessionModel: ObservableObject {
 
     func uploadLogin(_ pending: UploadLogin, user: String, password: String, remember: Bool) {
         uploadNeedsLogin = nil
-        if user != host.sshUser {
-            host.sshUser = user
-            model.save(host)
-        }
+        if user != host.sshUser { saveLogin(ssh: user) }
         send(pending.urls, temporary: pending.temporary, to: host, password: password, remember: remember)
     }
 
@@ -539,6 +561,9 @@ final class SessionModel: ObservableObject {
     }
 
     func close() {
+        closed = true
+        connecting?.cancel()
+        connecting = nil
         switch phase {
         case .terminal(let c): c.session?.close()
         case .desktop(let c): c.stopClipboardSync(); endSeparate(); c.session?.close()

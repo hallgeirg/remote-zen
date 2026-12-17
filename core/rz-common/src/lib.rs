@@ -79,6 +79,31 @@ impl Write for Socket {
     }
 }
 
+/// Runs blocking `work` (a dial without a time limit of its own) on a thread of
+/// its own and gives up after `timeout` with `ErrorKind::TimedOut`. Work that
+/// finishes later is dropped there, so a late connection is closed, not leaked.
+/// Work that stops without an answer (it panicked) is `ErrorKind::Other`, not a
+/// timeout.
+pub fn with_timeout<T: Send + 'static>(
+    timeout: Duration,
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new().name("rz-dial".into()).spawn(move || {
+        // After a timeout nobody receives: the result is dropped here, which closes it.
+        let _ = tx.send(work());
+    })?;
+    match rx.recv_timeout(timeout) {
+        Ok(r) => r,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err(io::Error::new(io::ErrorKind::TimedOut, format!("no answer in {} seconds", timeout.as_secs())))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(io::Error::other("the connection attempt stopped without an answer"))
+        }
+    }
+}
+
 // ------------------------------------------------------------------ trust
 
 /// What to do with a certificate or host key never seen for this endpoint.
@@ -190,6 +215,46 @@ mod tests {
         assert_eq!(s.check("rdp:b:3389", "BB", NewKeyPolicy::AskFirst), Ok(TrustOutcome::Matched));
         assert!(matches!(s.check("rdp:b:3389", "CC", NewKeyPolicy::PinSilently), Err(TrustError::Changed { .. })));
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn with_timeout_returns_work_that_finishes_in_time() {
+        assert_eq!(with_timeout(Duration::from_secs(5), || Ok(7)).unwrap(), 7);
+        let e = with_timeout::<()>(Duration::from_secs(5), || Err(io::Error::other("refused"))).unwrap_err();
+        assert_eq!(e.to_string(), "refused");
+    }
+
+    /// Issue #12: a tailnet dial to an offline machine must not hang the session.
+    #[test]
+    fn with_timeout_gives_up_and_closes_a_late_result() {
+        use std::sync::mpsc;
+        struct Conn(mpsc::Sender<()>);
+        impl Drop for Conn {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let (release, wait) = mpsc::channel::<()>();
+        let (dropped_tx, dropped) = mpsc::channel();
+        let started = std::time::Instant::now();
+        let r = with_timeout(Duration::from_millis(50), move || {
+            let _ = wait.recv(); // a dial that hasn't answered yet
+            Ok(Conn(dropped_tx))
+        });
+        assert_eq!(r.err().map(|e| e.kind()), Some(io::ErrorKind::TimedOut));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // The dial answers after all: its connection is dropped, not kept open.
+        release.send(()).unwrap();
+        dropped.recv_timeout(Duration::from_secs(5)).expect("late connection closed");
+    }
+
+    /// Work that dies without answering is a failure of its own, not a timeout.
+    #[test]
+    fn with_timeout_reports_work_that_stops_without_an_answer() {
+        let started = std::time::Instant::now();
+        let e = with_timeout::<()>(Duration::from_secs(30), || panic!("dial thread crashed")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Other);
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }
 
