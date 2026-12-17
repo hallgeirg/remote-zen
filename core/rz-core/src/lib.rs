@@ -2,6 +2,8 @@
 //! tailnet node, the trust store, and terminal/desktop sessions. Exposed to
 //! Swift (and later other languages) through UniFFI.
 
+mod hosts;
+
 use rz_common::{NewKeyPolicy, Socket, TrustError, TrustStore};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -42,7 +44,37 @@ impl From<TrustError> for CoreError {
     }
 }
 
-fn conn<E: std::fmt::Display>(e: E) -> CoreError {
+impl From<rz_ssh::SshError> for CoreError {
+    fn from(e: rz_ssh::SshError) -> Self {
+        match e {
+            rz_ssh::SshError::Trust(t) => t.into(),
+            rz_ssh::SshError::AuthFailed(u) => CoreError::AuthFailed { message: format!("wrong SSH password or key for {u}") },
+            other => conn(other),
+        }
+    }
+}
+
+impl From<rz_vnc::VncError> for CoreError {
+    fn from(e: rz_vnc::VncError) -> Self {
+        match e {
+            rz_vnc::VncError::Trust(t) => t.into(),
+            rz_vnc::VncError::AuthFailed(message) => CoreError::AuthFailed { message },
+            other => conn(other),
+        }
+    }
+}
+
+impl From<rz_rdp::RdpError> for CoreError {
+    fn from(e: rz_rdp::RdpError) -> Self {
+        match e {
+            rz_rdp::RdpError::Trust(t) => t.into(),
+            rz_rdp::RdpError::AuthFailed(message) => CoreError::AuthFailed { message },
+            other => conn(other),
+        }
+    }
+}
+
+pub(crate) fn conn<E: std::fmt::Display>(e: E) -> CoreError {
     CoreError::Connection { message: e.to_string() }
 }
 
@@ -236,7 +268,7 @@ impl rz_common::FrameSink for DeskAdapter {
 #[derive(uniffi::Object)]
 pub struct Core {
     dir: PathBuf,
-    hosts: Mutex<Vec<Host>>,
+    hosts: hosts::HostStore,
     trust: Arc<TrustStore>,
     rt: Arc<tokio::runtime::Runtime>,
     tailnet: Arc<Mutex<Option<Arc<rz_net::Node>>>>,
@@ -251,13 +283,10 @@ impl Core {
     pub fn new(data_dir: String) -> Arc<Core> {
         let dir = PathBuf::from(data_dir);
         let _ = std::fs::create_dir_all(&dir);
-        let hosts = std::fs::read(dir.join("hosts.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let hosts = hosts::HostStore::open(dir.clone());
         Arc::new(Core {
             trust: Arc::new(TrustStore::open(dir.join("trust.txt"))),
-            hosts: Mutex::new(hosts),
+            hosts,
             rt: Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime")),
             tailnet: Arc::new(Mutex::new(None)),
             local_device: Mutex::new(LocalDevice::default()),
@@ -268,17 +297,12 @@ impl Core {
     // ---- hosts
 
     pub fn hosts(&self) -> Vec<Host> {
-        self.hosts.lock().unwrap().clone()
+        self.hosts.list()
     }
 
     /// Adds the host, or replaces the one with the same id.
     pub fn save_host(&self, host: Host) -> Result<(), CoreError> {
-        let mut hs = self.hosts.lock().unwrap();
-        match hs.iter_mut().find(|h| h.id == host.id) {
-            Some(h) => *h = host,
-            None => hs.push(host),
-        }
-        self.write_hosts(&hs)
+        self.hosts.save(host)
     }
 
     /// Sets the login a session asked for on the saved record (the fields given;
@@ -286,23 +310,11 @@ impl Core {
     /// of the host it started with, and saving that copy whole would undo what
     /// changed since: another tab's login, or Terminal/Desktop turned on or off.
     pub fn set_host_login(&self, id: String, ssh_user: Option<String>, desktop_user: Option<String>) -> Result<Host, CoreError> {
-        let mut hs = self.hosts.lock().unwrap();
-        let h = hs.iter_mut().find(|h| h.id == id).ok_or_else(|| conn("this host was removed"))?;
-        if let Some(u) = ssh_user {
-            h.ssh_user = u;
-        }
-        if let Some(u) = desktop_user {
-            h.desktop_user = u;
-        }
-        let h = h.clone();
-        self.write_hosts(&hs)?;
-        Ok(h)
+        self.hosts.set_login(&id, ssh_user, desktop_user)
     }
 
     pub fn delete_host(&self, id: String) -> Result<(), CoreError> {
-        let mut hs = self.hosts.lock().unwrap();
-        hs.retain(|h| h.id != id);
-        self.write_hosts(&hs)
+        self.hosts.delete(&id)
     }
 
     // ---- trust
@@ -429,7 +441,7 @@ impl Core {
     ) -> Result<Vec<String>, CoreError> {
         let items = paths.iter().map(|p| upload_item(std::path::Path::new(p))).collect::<Result<Vec<_>, _>>().map_err(conn)?;
         let (socket, policy) = self.dial(&host, host.ssh_port)?;
-        rz_ssh::upload(
+        Ok(rz_ssh::upload(
             &self.rt,
             socket,
             &format!("{}:{}", host.address, host.ssh_port),
@@ -440,12 +452,7 @@ impl Core {
             "Downloads",
             items,
             &|sent, total| progress.progress(sent, total),
-        )
-        .map_err(|e| match e {
-            rz_ssh::SshError::Trust(t) => t.into(),
-            rz_ssh::SshError::AuthFailed(u) => CoreError::AuthFailed { message: format!("wrong SSH password for {u}") },
-            e => conn(e),
-        })
+        )?)
     }
 
     /// Runs one shell command on the host over SSH and returns what it printed.
@@ -477,12 +484,8 @@ impl Core {
             rows,
             policy,
         };
-        match rz_ssh::connect(&self.rt, socket, opts, self.trust.clone(), Arc::new(TermAdapter(view))) {
-            Ok(s) => Ok(Arc::new(Terminal { s })),
-            Err(rz_ssh::SshError::Trust(t)) => Err(t.into()),
-            Err(rz_ssh::SshError::AuthFailed(u)) => Err(CoreError::AuthFailed { message: format!("wrong password or key for {u}") }),
-            Err(e) => Err(conn(e)),
-        }
+        let s = rz_ssh::connect(&self.rt, socket, opts, self.trust.clone(), Arc::new(TermAdapter(view)))?;
+        Ok(Arc::new(Terminal { s }))
     }
 
     /// `ssh_password`: the host's SSH login, if saved. For RDP it is used first to
@@ -517,15 +520,9 @@ impl Core {
                 let creds = rz_vnc::Credentials { username: host.desktop_user.clone(), password };
                 // Encrypted logins (VeNCrypt, e.g. wayvnc on a Raspberry Pi) pin the server's certificate.
                 let pin = rz_vnc::TlsPin { host: host.address.clone(), port: host.desktop_port, policy, store: self.trust.clone() };
-                match rz_vnc::VncSession::connect_with(socket, &creds, Some(&pin), quality.into(), sink) {
-                    Ok(s) => {
-                        let capabilities = remote::session_capabilities(remote_os, DesktopKind::Vnc, s.info.apple);
-                        Ok(Arc::new(Desktop { inner: DesktopInner::Vnc(s), capabilities, side_channel }))
-                    }
-                    Err(rz_vnc::VncError::AuthFailed(m)) => Err(CoreError::AuthFailed { message: m }),
-                    Err(rz_vnc::VncError::Trust(t)) => Err(t.into()),
-                    Err(e) => Err(conn(e)),
-                }
+                let s = rz_vnc::VncSession::connect_with(socket, &creds, Some(&pin), quality.into(), sink)?;
+                let capabilities = remote::session_capabilities(remote_os, DesktopKind::Vnc, s.info.apple);
+                Ok(Arc::new(Desktop { inner: DesktopInner::Vnc(s), capabilities, side_channel }))
             }
             DesktopKind::Rdp => {
                 let opts = rz_rdp::RdpOptions {
@@ -538,15 +535,9 @@ impl Core {
                     height: height.clamp(480, 8192) as u16,
                     policy,
                 };
-                match rz_rdp::connect(socket, opts, self.trust.clone(), sink) {
-                    Ok(s) => {
-                        let capabilities = remote::session_capabilities(remote_os, DesktopKind::Rdp, false);
-                        Ok(Arc::new(Desktop { inner: DesktopInner::Rdp(s), capabilities, side_channel }))
-                    }
-                    Err(rz_rdp::RdpError::Trust(t)) => Err(t.into()),
-                    Err(rz_rdp::RdpError::AuthFailed(m)) => Err(CoreError::AuthFailed { message: m }),
-                    Err(e) => Err(conn(e)),
-                }
+                let s = rz_rdp::connect(socket, opts, self.trust.clone(), sink)?;
+                let capabilities = remote::session_capabilities(remote_os, DesktopKind::Rdp, false);
+                Ok(Arc::new(Desktop { inner: DesktopInner::Rdp(s), capabilities, side_channel }))
             }
         }
     }
@@ -565,22 +556,12 @@ impl Core {
             self.trust.clone(),
             rz_ssh::unlock::SCRIPT,
             Duration::from_secs(10),
-        )
-        .map_err(|e| match e {
-            rz_ssh::SshError::Trust(t) => t.into(),
-            rz_ssh::SshError::AuthFailed(u) => CoreError::AuthFailed { message: format!("wrong SSH password for {u}") },
-            e => conn(e),
-        })?;
+        )?;
         // GNOME Shell drops the lock screen asynchronously; give it a moment.
         if rz_ssh::unlock::outcome(status, &out).map_err(conn)? > 0 {
             std::thread::sleep(Duration::from_millis(1500));
         }
         Ok(())
-    }
-
-    fn write_hosts(&self, hs: &[Host]) -> Result<(), CoreError> {
-        let json = serde_json::to_vec_pretty(hs).map_err(conn)?;
-        std::fs::write(self.dir.join("hosts.json"), json).map_err(conn)
     }
 
     /// Opens the connection: through the embedded tailnet node when the host is a
@@ -637,12 +618,7 @@ fn exec_ssh_command(
         trust.clone(),
         command,
         Duration::from_secs(10),
-    )
-    .map_err(|e| match e {
-        rz_ssh::SshError::Trust(t) => t.into(),
-        rz_ssh::SshError::AuthFailed(u) => CoreError::AuthFailed { message: format!("wrong SSH password for {u}") },
-        e => conn(e),
-    })?;
+    )?;
     if status != 0 {
         return Err(conn(format!("`{command}` failed: {}", out.trim())));
     }
@@ -740,7 +716,7 @@ impl Terminal {
     /// Blocking: call from a background task.
     pub fn upload_files(&self, paths: Vec<String>, progress: Arc<dyn UploadProgress>) -> Result<String, CoreError> {
         let items = paths.iter().map(|p| upload_item(std::path::Path::new(p))).collect::<Result<Vec<_>, _>>().map_err(conn)?;
-        let (folder, _) = self.s.upload(items, &|sent, total| progress.progress(sent, total)).map_err(conn)?;
+        let (folder, _) = self.s.upload(items, &|sent, total| progress.progress(sent, total))?;
         Ok(folder)
     }
 }
@@ -859,6 +835,7 @@ pub fn start_test_vnc_server(port: u16) -> Result<u16, CoreError> {
 mod tests {
     use super::*;
     use rz_common::{FrameSink, SessionEnd};
+    use std::io;
     use std::time::Instant;
 
     fn temp_core(name: &str) -> (Arc<Core>, PathBuf) {
@@ -1150,5 +1127,321 @@ mod tests {
             vec![remote::MAC_VERSION_COMMAND, remote::OPEN_APP_GRID_COMMAND]
         );
         desktop.close();
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "rz-core-test-{label}-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+
+        fn as_str(&self) -> String {
+            self.0.to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sample_host(id: &str, name: &str, address: &str) -> Host {
+        Host {
+            id: id.into(),
+            name: name.into(),
+            address: address.into(),
+            tailnet: false,
+            ssh_enabled: true,
+            ssh_port: 22,
+            ssh_user: "alice".into(),
+            desktop: DesktopKind::Vnc,
+            desktop_port: 5900,
+            desktop_user: "alice".into(),
+        }
+    }
+
+    fn dir_entries(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn host_crud_reload_and_no_temp_files() {
+        let dir = TempDir::new("crud");
+        let core = Core::new(dir.as_str());
+        assert!(core.hosts().is_empty());
+
+        // Create
+        let h1 = sample_host("id-1", "Mac Studio", "mac.local");
+        core.save_host(h1).unwrap();
+        let list = core.hosts();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "id-1");
+        assert_eq!(list[0].name, "Mac Studio");
+        assert_eq!(list[0].address, "mac.local");
+        assert_eq!(dir_entries(dir.path()), vec!["hosts.json"]);
+
+        // Update same ID in place
+        let mut h1_updated = sample_host("id-1", "Mac Studio Updated", "100.64.0.10");
+        h1_updated.tailnet = true;
+        h1_updated.desktop = DesktopKind::Rdp;
+        h1_updated.desktop_port = 3389;
+        core.save_host(h1_updated).unwrap();
+        let list = core.hosts();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "Mac Studio Updated");
+        assert_eq!(list[0].address, "100.64.0.10");
+        assert!(list[0].tailnet);
+        assert_eq!(list[0].desktop, DesktopKind::Rdp);
+        assert_eq!(list[0].desktop_port, 3389);
+        assert_eq!(dir_entries(dir.path()), vec!["hosts.json"]);
+
+        // Add second host
+        let h2 = sample_host("id-2", "Fedora Box", "fedora.ts.net");
+        core.save_host(h2).unwrap();
+        assert_eq!(core.hosts().len(), 2);
+
+        // Reload in a fresh Core instance
+        let reloaded = Core::new(dir.as_str());
+        let list = reloaded.hosts();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, "id-1");
+        assert_eq!(list[0].name, "Mac Studio Updated");
+        assert_eq!(list[1].id, "id-2");
+        assert_eq!(list[1].address, "fedora.ts.net");
+
+        // Delete one host and verify persistence + clean directory
+        reloaded.delete_host("id-1".into()).unwrap();
+        let list = reloaded.hosts();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "id-2");
+        assert_eq!(dir_entries(dir.path()), vec!["hosts.json"]);
+
+        // Deleting a non-existent ID is a clean no-op
+        reloaded.delete_host("missing".into()).unwrap();
+        assert_eq!(reloaded.hosts().len(), 1);
+
+        let reloaded_again = Core::new(dir.as_str());
+        assert_eq!(reloaded_again.hosts().len(), 1);
+        assert_eq!(reloaded_again.hosts()[0].id, "id-2");
+    }
+
+    #[test]
+    fn missing_and_corrupt_hosts_file_fall_back_to_empty() {
+        // Missing hosts.json
+        let missing_dir = TempDir::new("missing");
+        let core = Core::new(missing_dir.as_str());
+        assert!(core.hosts().is_empty());
+
+        // Corrupt hosts.json
+        let corrupt_dir = TempDir::new("corrupt");
+        std::fs::write(corrupt_dir.path().join("hosts.json"), b"{not valid json").unwrap();
+        let core = Core::new(corrupt_dir.as_str());
+        assert!(core.hosts().is_empty());
+
+        // Saving afterwards recovers cleanly and leaves no temp files
+        core.save_host(sample_host("id-ok", "Recovered", "10.0.0.5")).unwrap();
+        assert_eq!(dir_entries(corrupt_dir.path()), vec!["hosts.json"]);
+        let reloaded = Core::new(corrupt_dir.as_str());
+        assert_eq!(reloaded.hosts().len(), 1);
+        assert_eq!(reloaded.hosts()[0].id, "id-ok");
+    }
+
+    #[test]
+    fn failed_atomic_save_cleans_up_temp_file_and_keeps_state() {
+        let dir = TempDir::new("atomic-fail");
+        // Make hosts.json a directory so atomic rename over it fails on Unix.
+        std::fs::create_dir(dir.path().join("hosts.json")).unwrap();
+
+        let core = Core::new(dir.as_str());
+        let err = core.save_host(sample_host("id-1", "Blocked", "10.0.0.9")).unwrap_err();
+        assert!(matches!(err, CoreError::Connection { .. }));
+        // No temp file left behind, and in-memory hosts list stays consistent.
+        assert_eq!(dir_entries(dir.path()), vec!["hosts.json"]);
+        assert!(core.hosts().is_empty());
+    }
+
+    #[test]
+    fn from_trust_error_maps_all_variants() {
+        let unknown = CoreError::from(TrustError::Unknown {
+            endpoint: "ssh:host:22".into(),
+            fingerprint: "AA:BB".into(),
+        });
+        assert!(matches!(
+            unknown,
+            CoreError::UnknownIdentity { ref endpoint, ref fingerprint }
+            if endpoint == "ssh:host:22" && fingerprint == "AA:BB"
+        ));
+
+        let changed = CoreError::from(TrustError::Changed {
+            endpoint: "rdp:host:3389".into(),
+            pinned: "AA:BB".into(),
+            presented: "CC:DD".into(),
+        });
+        assert!(matches!(
+            changed,
+            CoreError::IdentityChanged { ref endpoint, ref pinned, ref presented }
+            if endpoint == "rdp:host:3389" && pinned == "AA:BB" && presented == "CC:DD"
+        ));
+
+        let storage = CoreError::from(TrustError::Storage("disk full".into()));
+        assert!(matches!(
+            storage,
+            CoreError::Connection { ref message } if message == "disk full"
+        ));
+    }
+
+    #[test]
+    fn from_ssh_error_maps_all_variants() {
+        let unknown = CoreError::from(rz_ssh::SshError::Trust(TrustError::Unknown {
+            endpoint: "ssh:box:22".into(),
+            fingerprint: "11:22".into(),
+        }));
+        assert!(matches!(
+            unknown,
+            CoreError::UnknownIdentity { ref endpoint, ref fingerprint }
+            if endpoint == "ssh:box:22" && fingerprint == "11:22"
+        ));
+
+        let changed = CoreError::from(rz_ssh::SshError::Trust(TrustError::Changed {
+            endpoint: "ssh:box:22".into(),
+            pinned: "11:22".into(),
+            presented: "33:44".into(),
+        }));
+        assert!(matches!(
+            changed,
+            CoreError::IdentityChanged { ref endpoint, ref pinned, ref presented }
+            if endpoint == "ssh:box:22" && pinned == "11:22" && presented == "33:44"
+        ));
+
+        let storage = CoreError::from(rz_ssh::SshError::Trust(TrustError::Storage("readonly".into())));
+        assert!(matches!(
+            storage,
+            CoreError::Connection { ref message } if message == "readonly"
+        ));
+
+        let auth = CoreError::from(rz_ssh::SshError::AuthFailed("alice".into()));
+        assert!(matches!(
+            auth,
+            CoreError::AuthFailed { ref message } if message.contains("alice")
+        ));
+
+        let other = CoreError::from(rz_ssh::SshError::Other("connection reset".into()));
+        assert!(matches!(
+            other,
+            CoreError::Connection { ref message } if message == "connection reset"
+        ));
+    }
+
+    #[test]
+    fn from_vnc_error_maps_all_variants() {
+        let unknown = CoreError::from(rz_vnc::VncError::Trust(TrustError::Unknown {
+            endpoint: "vnc:pi:5900".into(),
+            fingerprint: "AA".into(),
+        }));
+        assert!(matches!(
+            unknown,
+            CoreError::UnknownIdentity { ref endpoint, ref fingerprint }
+            if endpoint == "vnc:pi:5900" && fingerprint == "AA"
+        ));
+
+        let changed = CoreError::from(rz_vnc::VncError::Trust(TrustError::Changed {
+            endpoint: "vnc:pi:5900".into(),
+            pinned: "AA".into(),
+            presented: "BB".into(),
+        }));
+        assert!(matches!(
+            changed,
+            CoreError::IdentityChanged { ref endpoint, ref pinned, ref presented }
+            if endpoint == "vnc:pi:5900" && pinned == "AA" && presented == "BB"
+        ));
+
+        let auth = CoreError::from(rz_vnc::VncError::AuthFailed("wrong password".into()));
+        assert!(matches!(
+            auth,
+            CoreError::AuthFailed { ref message } if message == "wrong password"
+        ));
+
+        let io_err = CoreError::from(rz_vnc::VncError::Io(io::Error::other("eof")));
+        assert!(matches!(
+            io_err,
+            CoreError::Connection { ref message } if message.contains("eof")
+        ));
+
+        let refused = CoreError::from(rz_vnc::VncError::Refused("screen locked".into()));
+        assert!(matches!(
+            refused,
+            CoreError::Connection { ref message } if message.contains("screen locked")
+        ));
+
+        let unsupported = CoreError::from(rz_vnc::VncError::UnsupportedSecurity(vec![99]));
+        assert!(matches!(
+            unsupported,
+            CoreError::Connection { ref message } if message.contains("99")
+        ));
+
+        let proto = CoreError::from(rz_vnc::VncError::Protocol("bad header".into()));
+        assert!(matches!(
+            proto,
+            CoreError::Connection { ref message } if message.contains("bad header")
+        ));
+    }
+
+    #[test]
+    fn from_rdp_error_maps_all_variants() {
+        let unknown = CoreError::from(rz_rdp::RdpError::Trust(TrustError::Unknown {
+            endpoint: "rdp:gnome:3389".into(),
+            fingerprint: "FF".into(),
+        }));
+        assert!(matches!(
+            unknown,
+            CoreError::UnknownIdentity { ref endpoint, ref fingerprint }
+            if endpoint == "rdp:gnome:3389" && fingerprint == "FF"
+        ));
+
+        let changed = CoreError::from(rz_rdp::RdpError::Trust(TrustError::Changed {
+            endpoint: "rdp:gnome:3389".into(),
+            pinned: "FF".into(),
+            presented: "00".into(),
+        }));
+        assert!(matches!(
+            changed,
+            CoreError::IdentityChanged { ref endpoint, ref pinned, ref presented }
+            if endpoint == "rdp:gnome:3389" && pinned == "FF" && presented == "00"
+        ));
+
+        let auth = CoreError::from(rz_rdp::RdpError::AuthFailed("invalid credentials".into()));
+        assert!(matches!(
+            auth,
+            CoreError::AuthFailed { ref message } if message == "invalid credentials"
+        ));
+
+        let io_err = CoreError::from(rz_rdp::RdpError::Io(io::Error::other("broken pipe")));
+        assert!(matches!(
+            io_err,
+            CoreError::Connection { ref message } if message.contains("broken pipe")
+        ));
+
+        let other = CoreError::from(rz_rdp::RdpError::Other("nla failed".into()));
+        assert!(matches!(
+            other,
+            CoreError::Connection { ref message } if message == "nla failed"
+        ));
     }
 }

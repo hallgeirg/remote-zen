@@ -2978,10 +2978,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rz-ffi-spike"
-version = "0.1.0"
-
-[[package]]
 name = "rz-net"
 version = "0.1.0"
 dependencies = [
