@@ -255,6 +255,24 @@ impl Core {
         self.write_hosts(&hs)
     }
 
+    /// Sets the login a session asked for on the saved record (the fields given;
+    /// `None` leaves one as it is) and returns the record. A session keeps the copy
+    /// of the host it started with, and saving that copy whole would undo what
+    /// changed since: another tab's login, or Terminal/Desktop turned on or off.
+    pub fn set_host_login(&self, id: String, ssh_user: Option<String>, desktop_user: Option<String>) -> Result<Host, CoreError> {
+        let mut hs = self.hosts.lock().unwrap();
+        let h = hs.iter_mut().find(|h| h.id == id).ok_or_else(|| conn("this host was removed"))?;
+        if let Some(u) = ssh_user {
+            h.ssh_user = u;
+        }
+        if let Some(u) = desktop_user {
+            h.desktop_user = u;
+        }
+        let h = h.clone();
+        self.write_hosts(&hs)?;
+        Ok(h)
+    }
+
     pub fn delete_host(&self, id: String) -> Result<(), CoreError> {
         let mut hs = self.hosts.lock().unwrap();
         hs.retain(|h| h.id != id);
@@ -556,7 +574,10 @@ impl Core {
             let node = self.tailnet.lock().unwrap().clone();
             if let Some(node) = node {
                 if self.tailnet_status().state == "Running" {
-                    let s = node.dial(&addr).map_err(|e| conn(format!("{addr} via Tailscale: {e}")))?;
+                    // libtailscale's dial has no time limit of its own: give it the direct path's.
+                    let a = addr.clone();
+                    let s = rz_common::with_timeout(Duration::from_secs(10), move || node.dial(&a).map_err(std::io::Error::other))
+                        .map_err(|e| conn(format!("{addr} via Tailscale: {e}")))?;
                     return Ok((Socket::Unix(s), NewKeyPolicy::PinSilently));
                 }
             }
@@ -725,4 +746,70 @@ pub fn start_test_vnc_server(port: u16) -> Result<u16, CoreError> {
     let p = s.port;
     std::mem::forget(s);
     Ok(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_core(name: &str) -> (Arc<Core>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rz-core-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        (Core::new(dir.to_string_lossy().into()), dir)
+    }
+
+    fn mac(id: &str) -> Host {
+        Host {
+            id: id.into(),
+            name: "mac".into(),
+            address: "mac.example.ts.net".into(),
+            tailnet: true,
+            ssh_enabled: true,
+            ssh_port: 22,
+            ssh_user: String::new(),
+            desktop: DesktopKind::Vnc,
+            desktop_port: 5900,
+            desktop_user: String::new(),
+        }
+    }
+
+    /// Issue #12: Terminal and Desktop open on the same host, each with its own copy.
+    /// Logging in to one must not undo the other's login.
+    #[test]
+    fn logins_from_two_sessions_both_stay() {
+        let (core, dir) = temp_core("two-logins");
+        core.save_host(mac("h")).unwrap();
+        let terminal = core.set_host_login("h".into(), Some("a".into()), None).unwrap();
+        assert_eq!(terminal.ssh_user, "a");
+        let desktop = core.set_host_login("h".into(), None, Some("b".into())).unwrap();
+        assert_eq!((desktop.ssh_user.as_str(), desktop.desktop_user.as_str()), ("a", "b"));
+        let h = &core.hosts()[0];
+        assert_eq!((h.ssh_user.as_str(), h.desktop_user.as_str()), ("a", "b"));
+        // and on disk
+        let again = Core::new(dir.to_string_lossy().into());
+        let h = &again.hosts()[0];
+        assert_eq!((h.ssh_user.as_str(), h.desktop_user.as_str()), ("a", "b"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Changes made while a session is open (Edit Host, "Set up my devices") survive its login.
+    #[test]
+    fn login_keeps_changes_made_after_the_session_started() {
+        let (core, dir) = temp_core("keeps-changes");
+        core.save_host(mac("h")).unwrap();
+        core.save_host(Host { ssh_enabled: false, desktop: DesktopKind::Rdp, ..mac("h") }).unwrap();
+        let h = core.set_host_login("h".into(), None, Some("b".into())).unwrap();
+        assert!(!h.ssh_enabled);
+        assert_eq!(h.desktop, DesktopKind::Rdp);
+        assert_eq!(core.hosts()[0].desktop, DesktopKind::Rdp);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn login_for_a_deleted_host_is_an_error() {
+        let (core, dir) = temp_core("deleted");
+        assert!(core.set_host_login("gone".into(), Some("a".into()), None).is_err());
+        assert!(core.hosts().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

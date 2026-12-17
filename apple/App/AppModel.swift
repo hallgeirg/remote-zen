@@ -39,6 +39,22 @@ final class AppModel: ObservableObject {
         do { try core.saveHost(host: h); reload(); backUp() } catch { errorMessage = "\(error)" }
     }
 
+    /// Saves the login a session asked for on the current record, not on the session's
+    /// own copy of the host (which may be older: another tab's login, or Terminal or
+    /// Desktop turned on or off since). Returns the record as saved.
+    @discardableResult
+    func setLogin(hostId: String, sshUser: String? = nil, desktopUser: String? = nil) -> Host? {
+        do {
+            let h = try core.setHostLogin(id: hostId, sshUser: sshUser, desktopUser: desktopUser)
+            reload()
+            backUp()
+            return h
+        } catch {
+            errorMessage = "\(error)"
+            return nil
+        }
+    }
+
     /// Copies hosts, pins and the Tailscale login to the Keychain (see `DataBackup`).
     func backUp() {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
