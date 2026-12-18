@@ -179,8 +179,19 @@ pub trait DesktopOutput: Send + Sync {
     /// BGRA pixels, `w * 4` bytes per row.
     fn frame(&self, x: u32, y: u32, w: u32, h: u32, bgra: Vec<u8>);
     /// BGRA pixels read in place: `address` is the rectangle's top-left pixel, rows
-    /// are `stride` bytes apart, and the memory is only valid during the call (copy
-    /// it into the texture there). Spares the copies a `Vec` costs across the bridge.
+    /// are `stride` bytes apart. Spares the copies a `Vec` costs across the bridge.
+    ///
+    /// # Safety contract
+    ///
+    /// Enforced by `rz-core` before crossing the FFI boundary:
+    /// - **Synchronous lifetime:** `address` is valid only while this call is in
+    ///   progress; the receiver must copy pixels into its texture before returning
+    ///   and must never store the address.
+    /// - **Pixel format:** 4 bytes per pixel (BGRA).
+    /// - **Dimensions:** `w > 0 && h > 0`.
+    /// - **Stride:** `stride >= w * 4` and `stride <= u32::MAX`.
+    /// - **Readable memory:** at least `(h - 1) * stride + w * 4` bytes are
+    ///   readable starting at `address`.
     fn frame_in_place(&self, x: u32, y: u32, w: u32, h: u32, address: u64, stride: u32);
     fn clipboard(&self, text: String);
     fn closed(&self, reason: DisconnectReason);
@@ -251,8 +262,42 @@ impl rz_common::FrameSink for DeskAdapter {
     fn on_frame(&self, x: u32, y: u32, w: u32, h: u32, px: Vec<u8>) {
         self.0.frame(x, y, w, h, px)
     }
+    /// Validates the `frame_in_place` safety contract before crossing the FFI
+    /// boundary with a raw pointer (`bgra.as_ptr() as u64`) and `u32` stride:
+    /// empty rectangles return silently, while invalid stride, overflow, or a
+    /// truncated buffer are logged and dropped without calling `DesktopOutput`.
     fn on_frame_in_place(&self, x: u32, y: u32, w: u32, h: u32, bgra: &[u8], stride: usize) {
-        self.0.frame_in_place(x, y, w, h, bgra.as_ptr() as u64, stride as u32)
+        if w == 0 || h == 0 {
+            return;
+        }
+        let Ok(stride_u32) = u32::try_from(stride) else {
+            eprintln!("remote-zen: dropping frame_in_place ({w}x{h}): stride {stride} exceeds u32::MAX");
+            return;
+        };
+        let Some(row_bytes) = usize::try_from(w).ok().and_then(|w| w.checked_mul(4)) else {
+            eprintln!("remote-zen: dropping frame_in_place ({w}x{h}): row byte size overflow");
+            return;
+        };
+        if stride < row_bytes {
+            eprintln!("remote-zen: dropping frame_in_place ({w}x{h}): stride {stride} < row bytes {row_bytes}");
+            return;
+        }
+        let Some(required_len) = usize::try_from(h - 1)
+            .ok()
+            .and_then(|rows| rows.checked_mul(stride))
+            .and_then(|offset| offset.checked_add(row_bytes))
+        else {
+            eprintln!("remote-zen: dropping frame_in_place ({w}x{h}, stride {stride}): buffer length overflow");
+            return;
+        };
+        if bgra.len() < required_len {
+            eprintln!(
+                "remote-zen: dropping frame_in_place ({w}x{h}, stride {stride}): buffer len {} < required {required_len}",
+                bgra.len()
+            );
+            return;
+        }
+        self.0.frame_in_place(x, y, w, h, bgra.as_ptr() as u64, stride_u32)
     }
     fn on_clipboard(&self, t: String) {
         self.0.clipboard(t)
@@ -807,9 +852,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[derive(Debug, PartialEq, Eq)]
+    struct FrameInPlaceCall {
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        address: u64,
+        stride: u32,
+    }
+
     #[derive(Default)]
     struct TestDesktopOutput {
         resized: Mutex<Option<(u32, u32)>>,
+        frames_in_place: Mutex<Vec<FrameInPlaceCall>>,
         closed: Mutex<Vec<DisconnectReason>>,
         clipboard: Mutex<Vec<String>>,
         notices: Mutex<Vec<DesktopNotice>>,
@@ -820,7 +876,9 @@ mod tests {
             *self.resized.lock().unwrap() = Some((width, height));
         }
         fn frame(&self, _x: u32, _y: u32, _w: u32, _h: u32, _bgra: Vec<u8>) {}
-        fn frame_in_place(&self, _x: u32, _y: u32, _w: u32, _h: u32, _address: u64, _stride: u32) {}
+        fn frame_in_place(&self, x: u32, y: u32, w: u32, h: u32, address: u64, stride: u32) {
+            self.frames_in_place.lock().unwrap().push(FrameInPlaceCall { x, y, w, h, address, stride });
+        }
         fn clipboard(&self, text: String) {
             self.clipboard.lock().unwrap().push(text);
         }
@@ -854,6 +912,107 @@ mod tests {
                 DisconnectReason::Ended { message: None },
             ]
         );
+    }
+
+    #[test]
+    fn desk_adapter_frame_in_place_forwards_valid_tight_and_strided_rectangles() {
+        let out = Arc::new(TestDesktopOutput::default());
+        let adapter = DeskAdapter(out.clone());
+
+        // Tightly packed: 4x3 BGRA, stride == w * 4 == 16, exact len == 48.
+        let tight = [0xAAu8; 48];
+        adapter.on_frame_in_place(10, 20, 4, 3, &tight, 16);
+
+        // Strided (stride > w * 4) with exact minimum length: (2 - 1) * 20 + 3 * 4 == 32.
+        let strided_exact = [0xBBu8; 32];
+        adapter.on_frame_in_place(5, 6, 3, 2, &strided_exact, 20);
+
+        // Single row with stride > w * 4 only requires w * 4 bytes.
+        let single_row = [0xCCu8; 12];
+        adapter.on_frame_in_place(1, 2, 3, 1, &single_row, 64);
+
+        // Slice into a larger framebuffer (bgra.len() > required_len).
+        let larger = [0xDDu8; 100];
+        adapter.on_frame_in_place(7, 8, 2, 2, &larger[12..], 32);
+
+        assert_eq!(
+            *out.frames_in_place.lock().unwrap(),
+            vec![
+                FrameInPlaceCall { x: 10, y: 20, w: 4, h: 3, address: tight.as_ptr() as u64, stride: 16 },
+                FrameInPlaceCall { x: 5, y: 6, w: 3, h: 2, address: strided_exact.as_ptr() as u64, stride: 20 },
+                FrameInPlaceCall { x: 1, y: 2, w: 3, h: 1, address: single_row.as_ptr() as u64, stride: 64 },
+                FrameInPlaceCall { x: 7, y: 8, w: 2, h: 2, address: larger[12..].as_ptr() as u64, stride: 32 },
+            ]
+        );
+    }
+
+    #[test]
+    fn desk_adapter_frame_in_place_ignores_empty_rectangles() {
+        let out = Arc::new(TestDesktopOutput::default());
+        let adapter = DeskAdapter(out.clone());
+        let buf = [0u8; 64];
+
+        adapter.on_frame_in_place(0, 0, 0, 4, &buf, 16);
+        adapter.on_frame_in_place(0, 0, 4, 0, &buf, 16);
+        adapter.on_frame_in_place(0, 0, 0, 0, &[], 0);
+
+        assert!(out.frames_in_place.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn desk_adapter_frame_in_place_rejects_invalid_stride() {
+        let out = Arc::new(TestDesktopOutput::default());
+        let adapter = DeskAdapter(out.clone());
+        let buf = [0u8; 128];
+
+        // stride < w * 4 (15 < 16)
+        adapter.on_frame_in_place(0, 0, 4, 2, &buf, 15);
+        // stride == 0 with non-empty rectangle
+        adapter.on_frame_in_place(0, 0, 1, 1, &buf, 0);
+        // stride > u32::MAX (on 64-bit targets)
+        #[cfg(target_pointer_width = "64")]
+        adapter.on_frame_in_place(0, 0, 1, 1, &buf, (u32::MAX as usize) + 1);
+
+        assert!(out.frames_in_place.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn desk_adapter_frame_in_place_rejects_short_buffer() {
+        let out = Arc::new(TestDesktopOutput::default());
+        let adapter = DeskAdapter(out.clone());
+
+        // Tightly packed, 1 byte short (needs 32).
+        let short_tight = [0u8; 31];
+        adapter.on_frame_in_place(0, 0, 4, 2, &short_tight, 16);
+
+        // Strided, 1 byte short: (2 - 1) * 20 + 3 * 4 == 32, buffer is 31.
+        let short_strided = [0u8; 31];
+        adapter.on_frame_in_place(0, 0, 3, 2, &short_strided, 20);
+
+        // Empty slice for non-empty rectangle.
+        adapter.on_frame_in_place(0, 0, 1, 1, &[], 4);
+
+        assert!(out.frames_in_place.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn desk_adapter_frame_in_place_rejects_arithmetic_overflow() {
+        let out = Arc::new(TestDesktopOutput::default());
+        let adapter = DeskAdapter(out.clone());
+        let buf = [0u8; 64];
+
+        // w * 4 overflows u32 and exceeds stride.
+        adapter.on_frame_in_place(0, 0, u32::MAX, 1, &buf, u32::MAX as usize);
+        adapter.on_frame_in_place(0, 0, (u32::MAX / 4) + 1, 1, &buf, u32::MAX as usize);
+
+        // (h - 1) * stride overflows usize.
+        adapter.on_frame_in_place(0, 0, 1, u32::MAX, &buf, usize::MAX);
+        adapter.on_frame_in_place(0, 0, 1, 2, &buf, usize::MAX);
+
+        // Large valid-typed h and stride whose required length exceeds buffer (and overflows 32-bit usize).
+        adapter.on_frame_in_place(0, 0, 1, u32::MAX, &buf, u32::MAX as usize);
+
+        assert!(out.frames_in_place.lock().unwrap().is_empty());
     }
 
     #[test]
