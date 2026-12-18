@@ -460,17 +460,15 @@ final class DisplayWindows: NSObject, NSWindowDelegate {
 /// finger travel, more per point the faster the fingers go, and after a flick the
 /// content keeps gliding and slows down as an iOS scroll view does.
 @MainActor final class WheelScroller {
-    /// Finger travel (points) per wheel click, at slow speeds.
-    static let step: CGFloat = 3
     private let send: (UInt8) -> Void
-    private var acc = CGPoint.zero
+    private var acc = WheelAccumulator()
     private var glide = CGPoint.zero
     private var link: CADisplayLink?
     private var last: CFTimeInterval = 0
 
     init(send: @escaping (UInt8) -> Void) { self.send = send }
 
-    func begin() { stop(); acc = .zero }
+    func begin() { stop(); acc = WheelAccumulator() }
 
     func move(by d: CGPoint, velocity v: CGPoint) { feed(d, speed: hypot(v.x, v.y)) }
 
@@ -497,20 +495,7 @@ final class DisplayWindows: NSObject, NSWindowDelegate {
     }
 
     private func feed(_ d: CGPoint, speed: CGFloat) {
-        let gain = 1 + min(speed / 800, 3)
-        acc.x += d.x * gain; acc.y += d.y * gain
-        // Mostly one direction at a time, as a trackpad's scrolling locks to an axis.
-        if abs(acc.y) > abs(acc.x) * 2 { acc.x = 0 } else if abs(acc.x) > abs(acc.y) * 2 { acc.y = 0 }
-        var sent = 0
-        while abs(acc.y) >= Self.step, sent < 60 {
-            send(acc.y > 0 ? Buttons.wheelUp : Buttons.wheelDown)
-            acc.y -= acc.y > 0 ? Self.step : -Self.step; sent += 1
-        }
-        while abs(acc.x) >= Self.step, sent < 60 {
-            send(acc.x > 0 ? Buttons.wheelLeft : Buttons.wheelRight)
-            acc.x -= acc.x > 0 ? Self.step : -Self.step; sent += 1
-        }
-        if sent == 60 { acc = .zero }
+        for bit in acc.feed(d, speed: speed) { send(bit) }
     }
 }
 
@@ -666,21 +651,15 @@ final class DesktopMTKView: MTKView, UIKeyInput {
     /// The pointer, put in the middle of the picture the first time.
     private func currentCursor() -> CGPoint? {
         guard let c = controller, c.remoteSize.width > 0 else { return nil }
-        if cursor == nil {
-            let r = c.crop(for: self)
-            cursor = CGPoint(x: r.midX, y: r.midY)
-        }
+        if cursor == nil { cursor = TrackpadPointer.start(in: c.crop(for: self)) }
         cursor = c.clamp(cursor!, from: self)
         return cursor
     }
 
     /// Moves the pointer by a finger movement (view points), faster for fast swipes.
     private func move(by d: CGPoint, speed: CGFloat) {
-        guard let c = controller, var p = currentCursor() else { return }
-        let gain = c.pixelsPerPoint(in: bounds.size, from: self) * (1 + min(speed / 800, 2))
-        p.x += d.x * gain
-        p.y += d.y * gain
-        cursor = c.clamp(p, from: self)
+        guard let c = controller, let p = currentCursor() else { return }
+        cursor = TrackpadPointer.moved(p, by: d, speed: speed, in: bounds.size, crop: c.crop(for: self))
         c.pointer(remote: cursor!)
         placeCursor()
     }
