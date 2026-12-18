@@ -80,7 +80,7 @@ Still open:
 
 ## S4 — Rust → Metal frame path
 
-Code: `core/rz-ffi-spike` (Rust side), `spikes/s4-metal/main.swift` (Swift/Metal side).
+Status: archived — the Rust spike crate was removed after the M0 measurement; the Swift/Metal harness remains in `spikes/s4-metal/main.swift` for reference.
 
 Rust writes pixels into memory that Metal reads directly (a shared buffer). Measured per frame on the M1, double‑buffered, one frame in flight:
 
@@ -94,10 +94,3 @@ Rust writes pixels into memory that Metal reads directly (a shared buffer). Meas
 Conclusion: the path between Rust and the GPU costs about 1.5 ms per full 5K frame, far inside the 16.7 ms budget for 60 fps. Decoding (Tight, H.264) will dominate, not this path. Use the zero‑copy design: Swift owns two shared Metal buffers, and Rust decodes into the one the GPU isn't reading.
 
 Not measured: on a real iPad. The memory design is the same, so expect it to scale with the chip.
-
-Rebuild and rerun:
-
-```bash
-cargo build --release -p rz-ffi-spike --manifest-path core/Cargo.toml
-swiftc -O spikes/s4-metal/main.swift -import-objc-header spikes/s4-metal/rz.h -L core/target/release -lrz_ffi_spike -framework Metal -o spikes/s4-metal/build/s4 && spikes/s4-metal/build/s4
-```
