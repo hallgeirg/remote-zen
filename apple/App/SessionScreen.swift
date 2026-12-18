@@ -51,6 +51,9 @@ final class SessionModel: ObservableObject {
 
     /// Capabilities of the connected desktop session (nil before connecting).
     @Published var capabilities: SessionCapabilities?
+    /// Cached remote OS for this host, resolved off the main thread via `rz-core`
+    /// and updated from `capabilities` once a desktop session connects.
+    @Published private(set) var remoteOs: RemoteOs
     /// The remote Mac's displays (empty unless it has several) and the one shown (nil: all).
     @Published var displays: [RemoteDisplay] = []
     @Published var shownDisplay: UInt32?
@@ -223,7 +226,7 @@ final class SessionModel: ObservableObject {
 
     private func pushMacClipboard(_ text: String, _ done: @escaping () -> Void) {
         let b64 = Data(text.utf8).base64EncodedString()
-        let os = capabilities?.remoteOs ?? core.remoteOs(host: host)
+        let os = capabilities?.remoteOs ?? remoteOs
         let login = resolveSshLogin(
             host: host,
             os: os,
@@ -252,7 +255,7 @@ final class SessionModel: ObservableObject {
     }
 
     private func pullMacClipboard(_ c: DesktopController) {
-        let os = capabilities?.remoteOs ?? core.remoteOs(host: host)
+        let os = capabilities?.remoteOs ?? remoteOs
         guard let login = resolveSshLogin(
             host: host,
             os: os,
@@ -279,7 +282,7 @@ final class SessionModel: ObservableObject {
 
     var host: Host
     let kind: SessionKind
-    let core: Core
+    private let core: Core
     private let model: AppModel
     private var typedPassword: String?
     /// Set by `unlockAndConnect` for the connection that follows it.
@@ -291,12 +294,27 @@ final class SessionModel: ObservableObject {
     private var closed = false
     /// The connection being opened (or the screen being unlocked) for this tab.
     private var connecting: Task<Void, Never>?
+    /// Background lookup of `core.remoteOs(host:)` so SwiftUI views never call libtailscale on the main thread.
+    private var remoteOsTask: Task<Void, Never>?
 
     init(host: Host, kind: SessionKind, model: AppModel) {
         self.host = host
         self.kind = kind
         self.model = model
         core = model.core
+        remoteOs = host.desktop == .rdp || host.desktopUser.isEmpty ? .linux : .mac
+        refreshRemoteOs()
+    }
+
+    private func refreshRemoteOs() {
+        guard !closed else { return }
+        remoteOsTask?.cancel()
+        let (core, host) = (self.core, self.host)
+        remoteOsTask = Task { [weak self] in
+            let os = await Task.detached { core.remoteOs(host: host) }.value
+            guard let self, !self.closed, !Task.isCancelled else { return }
+            if self.capabilities == nil { self.remoteOs = os }
+        }
     }
 
     var keychainKey: String { host.id + (kind == .terminal ? ".ssh" : ".desktop") }
@@ -311,6 +329,7 @@ final class SessionModel: ObservableObject {
             if let ssh { host.sshUser = ssh }
             if let desktop { host.desktopUser = desktop }
         }
+        if capabilities == nil { refreshRemoteOs() }
     }
     /// VNC servers without a login (or with only a VNC password) are tried without asking first.
     private var mayNeedNoPassword: Bool { kind == .desktop && host.desktop == .vnc && host.desktopUser.isEmpty }
@@ -401,6 +420,7 @@ final class SessionModel: ObservableObject {
                     c.session = s
                     let caps = s.capabilities()
                     capabilities = caps
+                    remoteOs = caps.remoteOs
                     c.commandIsControl = caps.commandIsControl
                     if caps.clipboard == .macOverSsh {
                         desktopPassword = password
@@ -500,7 +520,7 @@ final class SessionModel: ObservableObject {
             if temporary { discard(urls) }
             return
         }
-        let os = capabilities?.remoteOs ?? core.remoteOs(host: host)
+        let os = capabilities?.remoteOs ?? remoteOs
         guard let login = resolveSshLogin(
             host: host,
             os: os,
@@ -577,6 +597,8 @@ final class SessionModel: ObservableObject {
         closed = true
         connecting?.cancel()
         connecting = nil
+        remoteOsTask?.cancel()
+        remoteOsTask = nil
         switch phase {
         case .terminal(let c): c.session?.close()
         case .desktop(let c): c.stopClipboardSync(); endSeparate(); c.session?.close()
@@ -759,7 +781,7 @@ private struct SessionBody: View {
                 } header: {
                     Text(session.kind == .terminal ? "Log in to \(session.host.address) (SSH)" :
                             session.host.desktop == .rdp ? "Log in to \(session.host.address) (RDP)" :
-                            session.core.remoteOs(host: session.host) == .mac ? "Log in to \(session.host.address) (your Mac account, or leave User empty for a VNC password)" :
+                            session.remoteOs == .mac ? "Log in to \(session.host.address) (your Mac account, or leave User empty for a VNC password)" :
                             "Log in to \(session.host.address) (your account on it, or leave User empty for a VNC password)")
                 } footer: {
                     if let error { Text(error).foregroundStyle(.red) }
@@ -1030,7 +1052,7 @@ private struct SideKeys: View {
             key("Keyboard", "keyboard") { toggleKeyboard(controller) }
             Divider().frame(width: 28)
             #endif
-            switch session.capabilities?.remoteOs ?? session.core.remoteOs(host: session.host) {
+            switch session.capabilities?.remoteOs ?? session.remoteOs {
             case .mac:
                 key("Mission Control", "rectangle.3.group") { controller.chord([Hid.ctrl, Hid.up]) }
                 key(session.appsTitle, "square.grid.3x3") { session.openApps(controller) }
