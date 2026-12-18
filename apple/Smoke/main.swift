@@ -5,7 +5,7 @@ import Foundation
 
 final class Desk: DesktopOutput, @unchecked Sendable {
     let lock = NSLock()
-    var size: (UInt32, UInt32)?, frames = 0, bytes = 0, clip: String?, closedReason: DisconnectReason?
+    var size: (UInt32, UInt32)?, frames = 0, bytes = 0, clip: String?, closedReason: DisconnectReason?, notices: [DesktopNotice] = []
     func resized(width: UInt32, height: UInt32) { lock.withLock { size = (width, height) } }
     func frame(x: UInt32, y: UInt32, w: UInt32, h: UInt32, bgra: Data) {
         lock.withLock { frames += 1; bytes += bgra.count }
@@ -16,6 +16,7 @@ final class Desk: DesktopOutput, @unchecked Sendable {
     func clipboard(text: String) { lock.withLock { clip = text } }
     func closed(reason: DisconnectReason) { lock.withLock { closedReason = reason } }
     func displays(displays: [RemoteDisplay], shown: UInt32?) {}
+    func notice(notice: DesktopNotice) { lock.withLock { notices.append(notice) } }
 }
 
 final class Term: TerminalOutput, @unchecked Sendable {
@@ -72,6 +73,13 @@ desktop.key(hidUsage: 0x04, text: "a", down: true)
 desktop.key(hidUsage: 0x04, text: "a", down: false)
 desktop.setClipboard(text: "hello")
 wait("clipboard comes back") { d.lock.withLock { d.clip == "echo: hello" } }
+desktop.key(hidUsage: 0xE0, text: nil, down: true)
+desktop.key(hidUsage: 0x19, text: "v", down: true)
+desktop.key(hidUsage: 0x19, text: "v", down: false)
+desktop.key(hidUsage: 0xE0, text: nil, down: false)
+// Only a Mac over VNC (clipboard over SSH) reports DesktopNotice.macClipboardNeedsRemoteLogin.
+Thread.sleep(forTimeInterval: 0.2)
+wait("protocol clipboard sends no notice") { d.lock.withLock { !d.notices.contains(.macClipboardNeedsRemoteLogin) } }
 desktop.close()
 wait("desktop closes as ended") {
     d.lock.withLock {
