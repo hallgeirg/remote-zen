@@ -12,8 +12,10 @@ use std::time::Duration;
 
 uniffi::setup_scaffolding!();
 
+mod mac_clipboard;
 mod remote;
 mod tailnet_view;
+pub use mac_clipboard::DesktopNotice;
 pub use remote::{ClipboardRoute, RemoteOs, SessionCapabilities, SshLogin, resolve_ssh_login};
 pub use tailnet_view::{LocalDevice, TailnetView, peer_matches_host};
 
@@ -183,6 +185,8 @@ pub trait DesktopOutput: Send + Sync {
     /// A Mac's displays, and the one being sent (None: all side by side). Called
     /// when the list or the choice changes; never for a Mac with one display.
     fn displays(&self, displays: Vec<RemoteDisplay>, shown: Option<u32>);
+    /// Something the person should know about the session (shown once).
+    fn notice(&self, notice: DesktopNotice);
 }
 
 /// One of a remote Mac's displays.
@@ -512,7 +516,7 @@ impl Core {
             }
         }
         let (socket, policy) = self.dial(&host, host.desktop_port)?;
-        let sink = Arc::new(DeskAdapter(view));
+        let sink = Arc::new(DeskAdapter(view.clone()));
         let password = password.unwrap_or_default();
         match host.desktop {
             DesktopKind::None => Err(conn("this host has no desktop set up")),
@@ -522,7 +526,7 @@ impl Core {
                 let pin = rz_vnc::TlsPin { host: host.address.clone(), port: host.desktop_port, policy, store: self.trust.clone() };
                 let s = rz_vnc::VncSession::connect_with(socket, &creds, Some(&pin), quality.into(), sink)?;
                 let capabilities = remote::session_capabilities(remote_os, DesktopKind::Vnc, s.info.apple);
-                Ok(Arc::new(Desktop { inner: DesktopInner::Vnc(s), capabilities, side_channel }))
+                Ok(Arc::new(Desktop::new(DesktopInner::Vnc(s), capabilities, side_channel, view, mac_clipboard::Timings::default())))
             }
             DesktopKind::Rdp => {
                 let opts = rz_rdp::RdpOptions {
@@ -537,7 +541,7 @@ impl Core {
                 };
                 let s = rz_rdp::connect(socket, opts, self.trust.clone(), sink)?;
                 let capabilities = remote::session_capabilities(remote_os, DesktopKind::Rdp, false);
-                Ok(Arc::new(Desktop { inner: DesktopInner::Rdp(s), capabilities, side_channel }))
+                Ok(Arc::new(Desktop::new(DesktopInner::Rdp(s), capabilities, side_channel, view, mac_clipboard::Timings::default())))
             }
         }
     }
@@ -726,21 +730,49 @@ enum DesktopInner {
     Rdp(rz_rdp::RdpSession),
 }
 
+impl mac_clipboard::KeySink for DesktopInner {
+    fn key(&self, hid_usage: u16, text: Option<String>, down: bool) {
+        match self {
+            DesktopInner::Vnc(s) => {
+                let _ = s.key(hid_usage, text.as_deref(), down);
+            }
+            DesktopInner::Rdp(s) => s.key(hid_usage, text, down),
+        }
+    }
+}
+
 #[derive(uniffi::Object)]
 pub struct Desktop {
-    inner: DesktopInner,
+    inner: Arc<DesktopInner>,
     capabilities: SessionCapabilities,
     side_channel: Option<Arc<dyn remote::SideChannel>>,
+    /// Set when the clipboard goes over SSH (a Mac over VNC).
+    mac_clipboard: Option<Arc<mac_clipboard::MacClipboard>>,
 }
 
 impl Desktop {
+    fn new(
+        inner: DesktopInner,
+        capabilities: SessionCapabilities,
+        side_channel: Option<Arc<dyn remote::SideChannel>>,
+        output: Arc<dyn DesktopOutput>,
+        timings: mac_clipboard::Timings,
+    ) -> Self {
+        let inner = Arc::new(inner);
+        let mac_clipboard = (capabilities.clipboard == ClipboardRoute::MacOverSsh)
+            .then(|| mac_clipboard::MacClipboard::new(side_channel.clone(), inner.clone(), output, timings));
+        Self { inner, capabilities, side_channel, mac_clipboard }
+    }
+
     #[cfg(test)]
     fn with_side_channel(
         inner: DesktopInner,
         capabilities: SessionCapabilities,
         side_channel: Option<Arc<dyn remote::SideChannel>>,
+        output: Arc<dyn DesktopOutput>,
+        timings: mac_clipboard::Timings,
     ) -> Self {
-        Self { inner, capabilities, side_channel }
+        Self::new(inner, capabilities, side_channel, output, timings)
     }
 }
 
@@ -748,7 +780,7 @@ impl Desktop {
 impl Desktop {
     /// Pointer position in remote pixels; `buttons` per rz_common::buttons (1 left, 2 middle, 4 right, 8/16 wheel).
     pub fn pointer(&self, x: u16, y: u16, buttons: u8) {
-        match &self.inner {
+        match self.inner.as_ref() {
             DesktopInner::Vnc(s) => {
                 let _ = s.pointer(x, y, buttons);
             }
@@ -756,25 +788,30 @@ impl Desktop {
         }
     }
     /// A key as a USB HID usage, with the text it types on the local layout.
+    /// On a Mac over VNC, a paste waits (up to 3 s) for text sent with
+    /// `set_clipboard`, and a copy or cut brings the Mac's clipboard back.
     pub fn key(&self, hid_usage: u16, text: Option<String>, down: bool) {
-        match &self.inner {
-            DesktopInner::Vnc(s) => {
-                let _ = s.key(hid_usage, text.as_deref(), down);
-            }
-            DesktopInner::Rdp(s) => s.key(hid_usage, text, down),
+        match &self.mac_clipboard {
+            Some(mc) => mc.key(hid_usage, text, down),
+            None => mac_clipboard::KeySink::key(self.inner.as_ref(), hid_usage, text, down),
         }
     }
     pub fn type_text(&self, text: String) {
-        match &self.inner {
+        match self.inner.as_ref() {
             DesktopInner::Vnc(s) => {
                 let _ = s.type_text(&text);
             }
             DesktopInner::Rdp(s) => s.type_text(text),
         }
     }
-    /// Text copied on this device, for pasting on the remote desktop.
+    /// Text copied on this device, for pasting on the remote desktop. On a Mac
+    /// over VNC it goes over SSH in the background; returns at once.
     pub fn set_clipboard(&self, text: String) {
-        match &self.inner {
+        if let Some(mc) = &self.mac_clipboard {
+            mc.set_clipboard(text);
+            return;
+        }
+        match self.inner.as_ref() {
             DesktopInner::Vnc(s) => {
                 let _ = s.set_clipboard(&text);
             }
@@ -782,7 +819,7 @@ impl Desktop {
         }
     }
     pub fn resize(&self, width: u32, height: u32) {
-        if let DesktopInner::Rdp(s) = &self.inner {
+        if let DesktopInner::Rdp(s) = self.inner.as_ref() {
             s.resize(width, height)
         }
     }
@@ -801,18 +838,18 @@ impl Desktop {
     }
     /// Picture quality on a Mac (others: nothing changes).
     pub fn set_quality(&self, quality: PictureQuality) {
-        if let DesktopInner::Vnc(s) = &self.inner {
+        if let DesktopInner::Vnc(s) = self.inner.as_ref() {
             let _ = s.set_quality(quality.into());
         }
     }
     /// Shows one of a Mac's displays (an id from `DesktopOutput::displays`), or all (None).
     pub fn set_display(&self, id: Option<u32>) {
-        if let DesktopInner::Vnc(s) = &self.inner {
+        if let DesktopInner::Vnc(s) = self.inner.as_ref() {
             let _ = s.set_display(id);
         }
     }
     pub fn close(&self) {
-        match &self.inner {
+        match self.inner.as_ref() {
             DesktopInner::Vnc(s) => s.close(),
             DesktopInner::Rdp(s) => s.close(),
         }
@@ -903,6 +940,8 @@ mod tests {
     struct TestDesktopOutput {
         resized: Mutex<Option<(u32, u32)>>,
         closed: Mutex<Vec<DisconnectReason>>,
+        clipboard: Mutex<Vec<String>>,
+        notices: Mutex<Vec<DesktopNotice>>,
     }
 
     impl DesktopOutput for TestDesktopOutput {
@@ -911,11 +950,16 @@ mod tests {
         }
         fn frame(&self, _x: u32, _y: u32, _w: u32, _h: u32, _bgra: Vec<u8>) {}
         fn frame_in_place(&self, _x: u32, _y: u32, _w: u32, _h: u32, _address: u64, _stride: u32) {}
-        fn clipboard(&self, _text: String) {}
+        fn clipboard(&self, text: String) {
+            self.clipboard.lock().unwrap().push(text);
+        }
         fn closed(&self, reason: DisconnectReason) {
             self.closed.lock().unwrap().push(reason);
         }
         fn displays(&self, _displays: Vec<RemoteDisplay>, _shown: Option<u32>) {}
+        fn notice(&self, notice: DesktopNotice) {
+            self.notices.lock().unwrap().push(notice);
+        }
     }
 
     #[test]
@@ -991,6 +1035,7 @@ mod tests {
         fn clipboard(&self, _text: String) {}
         fn closed(&self, _reason: DisconnectReason) {}
         fn displays(&self, _displays: Vec<RemoteDisplay>, _shown: Option<u32>) {}
+        fn notice(&self, _notice: DesktopNotice) {}
     }
 
     struct RecordingSideChannel {
@@ -1105,7 +1150,7 @@ mod tests {
 
         let ok_sc = RecordingSideChannel::ok("26.1\n");
         let caps = remote::session_capabilities(RemoteOs::Mac, DesktopKind::Vnc, true);
-        let desktop = Desktop::with_side_channel(DesktopInner::Vnc(vnc), caps, Some(ok_sc.clone()));
+        let desktop = Desktop::with_side_channel(DesktopInner::Vnc(vnc), caps, Some(ok_sc.clone()), Arc::new(NoopDesktopOutput), mac_clipboard::Timings::default());
         assert_eq!(desktop.capabilities(), caps);
         assert_eq!(desktop.mac_major_version(), Some(26));
         assert!(desktop.open_app_grid());
@@ -1119,7 +1164,7 @@ mod tests {
         let sink = Arc::new(DeskAdapter(Arc::new(NoopDesktopOutput)));
         let vnc = rz_vnc::VncSession::connect_with(socket, &creds, None, rz_vnc::Quality::Adaptive, sink).unwrap();
         let err_sc = RecordingSideChannel::err("remote login disabled");
-        let desktop = Desktop::with_side_channel(DesktopInner::Vnc(vnc), caps, Some(err_sc.clone()));
+        let desktop = Desktop::with_side_channel(DesktopInner::Vnc(vnc), caps, Some(err_sc.clone()), Arc::new(NoopDesktopOutput), mac_clipboard::Timings::default());
         assert_eq!(desktop.mac_major_version(), None);
         assert!(!desktop.open_app_grid());
         assert_eq!(
@@ -1443,5 +1488,313 @@ mod tests {
             other,
             CoreError::Connection { ref message } if message == "nla failed"
         ));
+    }
+
+    // ---------------------------------------------------------- Mac clipboard over SSH (#17)
+
+    use mac_clipboard::{PBPASTE_COMMAND, Timings, base64, pbcopy_command};
+    use rz_common::keymap::hid_to_keysym;
+    use rz_vnc::fake_server::{Event, FakeServer};
+    use std::sync::Condvar;
+
+    const CMD: u16 = 0xE3;
+    const CTRL: u16 = 0xE0;
+    const KEY_A: u16 = 0x04;
+    const KEY_C: u16 = 0x06;
+    const KEY_V: u16 = 0x19;
+    const KEY_X: u16 = 0x1B;
+
+    /// A side channel whose `pbcopy` blocks until `open` is called, and whose
+    /// `pbpaste` answers `pasteboard`.
+    struct GatedSideChannel {
+        commands: Mutex<Vec<String>>,
+        gate: Mutex<bool>,
+        opened: Condvar,
+        pbcopy_fails: bool,
+        pasteboard: String,
+    }
+
+    impl GatedSideChannel {
+        fn new(pbcopy_fails: bool, pasteboard: &str) -> Arc<Self> {
+            Arc::new(Self {
+                commands: Mutex::new(Vec::new()),
+                gate: Mutex::new(false),
+                opened: Condvar::new(),
+                pbcopy_fails,
+                pasteboard: pasteboard.into(),
+            })
+        }
+        fn open(&self) {
+            *self.gate.lock().unwrap() = true;
+            self.opened.notify_all();
+        }
+        fn commands(&self) -> Vec<String> {
+            self.commands.lock().unwrap().clone()
+        }
+    }
+
+    impl remote::SideChannel for GatedSideChannel {
+        fn run(&self, command: &str) -> Result<String, CoreError> {
+            self.commands.lock().unwrap().push(command.to_string());
+            if command.ends_with("pbcopy") {
+                let gate = self.gate.lock().unwrap();
+                let _gate = self.opened.wait_timeout_while(gate, Duration::from_secs(10), |open| !*open).unwrap();
+                return if self.pbcopy_fails { Err(conn("exit status 1")) } else { Ok(String::new()) };
+            }
+            if command == PBPASTE_COMMAND {
+                return Ok(self.pasteboard.clone());
+            }
+            Ok(String::new())
+        }
+    }
+
+    fn mac_caps() -> SessionCapabilities {
+        remote::session_capabilities(RemoteOs::Mac, DesktopKind::Vnc, true)
+    }
+
+    fn timings(paste_wait_ms: u64, copy_pull_delay_ms: u64) -> Timings {
+        Timings { paste_wait: Duration::from_millis(paste_wait_ms), copy_pull_delay: Duration::from_millis(copy_pull_delay_ms) }
+    }
+
+    /// A desktop over VNC to `server`, with an injected side channel and output.
+    fn desktop_on(
+        server: &FakeServer,
+        caps: SessionCapabilities,
+        side_channel: Option<Arc<dyn remote::SideChannel>>,
+        out: Arc<TestDesktopOutput>,
+        timings: Timings,
+    ) -> Desktop {
+        let socket = Socket::connect_tcp(&format!("127.0.0.1:{}", server.port), Duration::from_secs(5)).unwrap();
+        let creds = rz_vnc::Credentials { username: String::new(), password: String::new() };
+        let sink = Arc::new(DeskAdapter(out.clone()));
+        let vnc = rz_vnc::VncSession::connect_with(socket, &creds, None, rz_vnc::Quality::Adaptive, sink).unwrap();
+        Desktop::with_side_channel(DesktopInner::Vnc(vnc), caps, side_channel, out, timings)
+    }
+
+    fn wait_until(what: &str, ok: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ok() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn keys(server: &FakeServer) -> Vec<(u32, bool)> {
+        server
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                Event::Key { keysym, down } => Some((*keysym, *down)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn sym(hid: u16) -> u32 {
+        hid_to_keysym(hid).unwrap()
+    }
+
+    #[test]
+    fn mac_paste_waits_for_pbcopy_and_releases_keys_in_order() {
+        for modifier in [CMD, CTRL] {
+            let server = FakeServer::start(0, 320, 200, None).unwrap();
+            let sc = GatedSideChannel::new(false, "");
+            let out = Arc::new(TestDesktopOutput::default());
+            let desktop = desktop_on(&server, mac_caps(), Some(sc.clone()), out.clone(), timings(10_000, 10_000));
+
+            let started = Instant::now();
+            desktop.set_clipboard("hei på deg".into());
+            assert!(started.elapsed() < Duration::from_secs(1), "set_clipboard must not wait for pbcopy");
+            wait_until("pbcopy", || sc.commands() == vec![pbcopy_command(&base64("hei på deg".as_bytes()))]);
+
+            desktop.key(modifier, None, true);
+            desktop.key(KEY_V, Some("v".into()), true);
+            desktop.key(KEY_V, Some("v".into()), false);
+            desktop.key(modifier, None, false);
+            desktop.key(KEY_A, Some("a".into()), true);
+            desktop.key(KEY_A, Some("a".into()), false);
+
+            wait_until("modifier down", || keys(&server) == vec![(sym(modifier), true)]);
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(keys(&server), vec![(sym(modifier), true)], "paste must wait for pbcopy");
+
+            sc.open();
+            let expected = vec![
+                (sym(modifier), true),
+                ('v' as u32, true),
+                ('v' as u32, false),
+                (sym(modifier), false),
+                ('a' as u32, true),
+                ('a' as u32, false),
+            ];
+            wait_until("held keys", || keys(&server).len() == expected.len());
+            assert_eq!(keys(&server), expected);
+            assert!(out.notices.lock().unwrap().is_empty());
+            desktop.close();
+        }
+    }
+
+    #[test]
+    fn mac_paste_is_let_through_when_pbcopy_hangs() {
+        let server = FakeServer::start(0, 320, 200, None).unwrap();
+        let sc = GatedSideChannel::new(false, "");
+        let out = Arc::new(TestDesktopOutput::default());
+        let desktop = desktop_on(&server, mac_caps(), Some(sc.clone()), out.clone(), timings(150, 10_000));
+
+        desktop.set_clipboard("text".into());
+        wait_until("pbcopy", || sc.commands().len() == 1);
+        let held_at = Instant::now();
+        desktop.key(CMD, None, true);
+        desktop.key(KEY_V, Some("v".into()), true);
+        desktop.key(KEY_V, Some("v".into()), false);
+        wait_until("paste after the wait", || keys(&server).len() == 3);
+        assert!(held_at.elapsed() >= Duration::from_millis(150), "released before the wait was over");
+        assert_eq!(keys(&server), vec![(sym(CMD), true), ('v' as u32, true), ('v' as u32, false)]);
+
+        // Keys after the release go straight through, even while pbcopy still hangs.
+        desktop.key(KEY_A, Some("a".into()), true);
+        wait_until("next key", || keys(&server).len() == 4);
+        sc.open();
+        desktop.close();
+    }
+
+    #[test]
+    fn mac_paste_without_pending_pbcopy_is_not_held() {
+        let server = FakeServer::start(0, 320, 200, None).unwrap();
+        let sc = GatedSideChannel::new(false, "");
+        let out = Arc::new(TestDesktopOutput::default());
+        let desktop = desktop_on(&server, mac_caps(), Some(sc.clone()), out.clone(), timings(10_000, 10_000));
+        desktop.key(CMD, None, true);
+        desktop.key(KEY_V, Some("v".into()), true);
+        wait_until("paste", || keys(&server) == vec![(sym(CMD), true), ('v' as u32, true)]);
+        assert!(sc.commands().is_empty());
+        desktop.close();
+    }
+
+    #[test]
+    fn mac_copy_and_cut_pull_the_clipboard_after_the_delay() {
+        for key in [KEY_C, KEY_X] {
+            let server = FakeServer::start(0, 320, 200, None).unwrap();
+            let sc = GatedSideChannel::new(false, "from the mac");
+            let out = Arc::new(TestDesktopOutput::default());
+            let desktop = desktop_on(&server, mac_caps(), Some(sc.clone()), out.clone(), timings(10_000, 100));
+
+            let pressed = Instant::now();
+            desktop.key(CMD, None, true);
+            desktop.key(key, Some("c".into()), true);
+            wait_until("pulled clipboard", || !out.clipboard.lock().unwrap().is_empty());
+            assert!(pressed.elapsed() >= Duration::from_millis(100), "pbpaste ran before the delay");
+            assert_eq!(sc.commands(), vec![PBPASTE_COMMAND]);
+            assert_eq!(*out.clipboard.lock().unwrap(), vec!["from the mac".to_string()]);
+            // The copy itself reached the Mac at once.
+            assert_eq!(keys(&server).len(), 2);
+            desktop.close();
+        }
+    }
+
+    #[test]
+    fn mac_copy_needs_command_and_ignores_an_empty_clipboard() {
+        let server = FakeServer::start(0, 320, 200, None).unwrap();
+        let sc = GatedSideChannel::new(false, "");
+        let out = Arc::new(TestDesktopOutput::default());
+        let desktop = desktop_on(&server, mac_caps(), Some(sc.clone()), out.clone(), timings(10_000, 20));
+
+        // Control+C and a plain C do not read the Mac's clipboard.
+        desktop.key(CTRL, None, true);
+        desktop.key(KEY_C, Some("c".into()), true);
+        desktop.key(KEY_C, Some("c".into()), false);
+        desktop.key(CTRL, None, false);
+        desktop.key(KEY_C, Some("c".into()), true);
+        desktop.key(KEY_C, Some("c".into()), false);
+        // Command+C does, but an empty clipboard is not passed on.
+        desktop.key(CMD, None, true);
+        desktop.key(KEY_C, Some("c".into()), true);
+        wait_until("pbpaste", || sc.commands() == vec![PBPASTE_COMMAND]);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(sc.commands(), vec![PBPASTE_COMMAND]);
+        assert!(out.clipboard.lock().unwrap().is_empty());
+        desktop.close();
+    }
+
+    #[test]
+    fn mac_remote_login_notice_comes_once_per_session() {
+        // No SSH login: nothing runs, the notice comes once.
+        let server = FakeServer::start(0, 320, 200, None).unwrap();
+        let out = Arc::new(TestDesktopOutput::default());
+        let desktop = desktop_on(&server, mac_caps(), None, out.clone(), timings(10_000, 20));
+        desktop.set_clipboard("one".into());
+        desktop.set_clipboard("two".into());
+        desktop.key(CMD, None, true);
+        desktop.key(KEY_V, Some("v".into()), true);
+        desktop.key(KEY_C, Some("c".into()), true);
+        wait_until("keys", || keys(&server).len() == 3);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(*out.notices.lock().unwrap(), vec![DesktopNotice::MacClipboardNeedsRemoteLogin]);
+        assert!(out.clipboard.lock().unwrap().is_empty());
+        desktop.close();
+
+        // pbcopy fails (Remote Login off): the notice comes once, and a paste is let through.
+        let sc = GatedSideChannel::new(true, "");
+        sc.open();
+        let out = Arc::new(TestDesktopOutput::default());
+        let desktop = desktop_on(&server, mac_caps(), Some(sc.clone()), out.clone(), timings(10_000, 10_000));
+        desktop.set_clipboard("one".into());
+        desktop.set_clipboard("two".into());
+        wait_until("both pbcopy runs", || sc.commands().len() == 2);
+        wait_until("notice", || !out.notices.lock().unwrap().is_empty());
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(*out.notices.lock().unwrap(), vec![DesktopNotice::MacClipboardNeedsRemoteLogin]);
+        desktop.close();
+    }
+
+    #[test]
+    fn mac_clipboard_text_over_the_limit_is_not_sent() {
+        let server = FakeServer::start(0, 320, 200, None).unwrap();
+        let sc = GatedSideChannel::new(false, "");
+        sc.open();
+        let out = Arc::new(TestDesktopOutput::default());
+        let desktop = desktop_on(&server, mac_caps(), Some(sc.clone()), out.clone(), timings(10_000, 10_000));
+
+        // 299 998 bytes are 400 000 base64 characters: too long, as before.
+        let too_long = "a".repeat(299_998);
+        assert_eq!(base64(too_long.as_bytes()).len(), mac_clipboard::MAX_CLIPBOARD_BASE64);
+        desktop.set_clipboard(too_long);
+        desktop.key(CMD, None, true);
+        desktop.key(KEY_V, Some("v".into()), true);
+        wait_until("paste goes through", || keys(&server).len() == 2);
+        assert!(sc.commands().is_empty());
+        assert!(out.notices.lock().unwrap().is_empty());
+
+        // 299 997 bytes are 399 996 characters: sent.
+        let fits = "a".repeat(299_997);
+        desktop.set_clipboard(fits.clone());
+        wait_until("pbcopy", || sc.commands() == vec![pbcopy_command(&base64(fits.as_bytes()))]);
+        desktop.close();
+    }
+
+    #[test]
+    fn protocol_clipboard_route_is_unchanged() {
+        let server = FakeServer::start(0, 320, 200, None).unwrap();
+        let sc = GatedSideChannel::new(false, "from ssh");
+        let out = Arc::new(TestDesktopOutput::default());
+        let caps = remote::session_capabilities(RemoteOs::Linux, DesktopKind::Vnc, false);
+        assert_eq!(caps.clipboard, ClipboardRoute::Protocol);
+        let desktop = desktop_on(&server, caps, Some(sc.clone()), out.clone(), timings(10_000, 20));
+
+        desktop.set_clipboard("hello".into());
+        wait_until("clipboard over VNC", || server.events.lock().unwrap().contains(&Event::Clipboard("hello".into())));
+        wait_until("echo", || *out.clipboard.lock().unwrap() == vec!["echo: hello".to_string()]);
+        desktop.key(CTRL, None, true);
+        desktop.key(KEY_V, Some("v".into()), true);
+        desktop.key(CMD, None, true);
+        desktop.key(KEY_C, Some("c".into()), true);
+        wait_until("keys", || keys(&server).len() == 4);
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(sc.commands().is_empty(), "the protocol route never uses SSH");
+        assert_eq!(*out.clipboard.lock().unwrap(), vec!["echo: hello".to_string()]);
+        assert!(out.notices.lock().unwrap().is_empty());
+        desktop.close();
     }
 }

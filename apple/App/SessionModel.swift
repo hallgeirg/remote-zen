@@ -219,66 +219,14 @@ final class SessionModel: ObservableObject {
         }
     }
 
-    // MARK: Mac clipboard
+    // MARK: notices
 
-    /// macOS Screen Sharing ignores VNC's clipboard messages, so for a Mac the
-    /// clipboard goes over SSH instead: pbcopy before a paste, pbpaste after a copy.
-    private var clipboardHintShown = false
-
-    private func pushMacClipboard(_ text: String, _ done: @escaping () -> Void) {
-        let b64 = Data(text.utf8).base64EncodedString()
-        let os = capabilities?.remoteOs ?? remoteOs
-        let login = resolveSshLogin(
-            host: host,
-            os: os,
-            sshPassword: Keychain.get(host.id + ".ssh"),
-            desktopPassword: desktopPassword ?? Keychain.get(host.id + ".desktop")
-        )
-        guard let login, b64.count < 400_000 else {
-            if login == nil { macClipboardUnavailable() }
-            done()
-            return
+    /// Shows something the core reports about the session (it sends each one once).
+    private func showNotice(_ notice: DesktopNotice) {
+        switch notice {
+        case .macClipboardNeedsRemoteLogin:
+            upload = .failed("Copy and paste with a Mac goes over SSH. Turn on Remote Login on \(host.name.isEmpty ? host.address : host.name) (System Settings, General, Sharing), then connect again.")
         }
-        var target = host
-        target.sshUser = login.user
-        let targetHost = target
-        let core = self.core
-        Task {
-            do {
-                _ = try await Task.detached {
-                    try core.sshCommand(host: targetHost, sshPassword: login.password, command: "printf %s '\(b64)' | base64 -D | LANG=en_US.UTF-8 pbcopy")
-                }.value
-            } catch {
-                macClipboardUnavailable()
-            }
-            done()
-        }
-    }
-
-    private func pullMacClipboard(_ c: DesktopController) {
-        let os = capabilities?.remoteOs ?? remoteOs
-        guard let login = resolveSshLogin(
-            host: host,
-            os: os,
-            sshPassword: Keychain.get(host.id + ".ssh"),
-            desktopPassword: desktopPassword ?? Keychain.get(host.id + ".desktop")
-        ) else { return }
-        var target = host
-        target.sshUser = login.user
-        let targetHost = target
-        let core = self.core
-        Task {
-            let t = try? await Task.detached {
-                try core.sshCommand(host: targetHost, sshPassword: login.password, command: "LANG=en_US.UTF-8 pbpaste 2>/dev/null")
-            }.value
-            if let t, !t.isEmpty { c.clipboard(text: t) }
-        }
-    }
-
-    private func macClipboardUnavailable() {
-        guard !clipboardHintShown else { return }
-        clipboardHintShown = true
-        upload = .failed("Copy and paste with a Mac goes over SSH. Turn on Remote Login on \(host.name.isEmpty ? host.address : host.name) (System Settings, General, Sharing), then connect again.")
     }
 
     var host: Host
@@ -413,6 +361,7 @@ final class SessionModel: ObservableObject {
                     let sshPassword = host.sshEnabled ? Keychain.get(host.id + ".ssh") : nil
                     let quality = self.quality
                     c.onDisplays = { [weak self] list, shown in self?.displaysChanged(list, shown) }
+                    c.onNotice = { [weak self] notice in self?.showNotice(notice) }
                     c.onSwitchDisplay = { [weak self] step in self?.switchDisplay(step) }
                     let s = try await Task.detached {
                         try core.openDesktop(host: host, password: password, sshPassword: sshPassword, width: 1920, height: 1080, quality: quality, view: c)
@@ -425,14 +374,6 @@ final class SessionModel: ObservableObject {
                     c.commandIsControl = caps.commandIsControl
                     if caps.clipboard == .macOverSsh {
                         desktopPassword = password
-                        c.setRemoteClipboard = { [weak self] text, done in
-                            guard let self else { return done() }
-                            self.pushMacClipboard(text, done)
-                        }
-                        c.readRemoteClipboard = { [weak self, weak c] in
-                            guard let self, let c else { return }
-                            self.pullMacClipboard(c)
-                        }
                     }
                     c.startClipboardSync()
                     c.onDropTargeted = { [weak self] t in self?.dropTargeted = t }

@@ -15,6 +15,8 @@ final class DesktopController: DesktopOutput, @unchecked Sendable {
     var onDropTargeted: ((Bool) -> Void)?
     /// A Mac's displays and the one shown (nil: all), on the main thread.
     var onDisplays: (([RemoteDisplay], UInt32?) -> Void)?
+    /// Something to tell the person about the session, on the main thread.
+    var onNotice: ((DesktopNotice) -> Void)?
     /// Cmd+Option+← / → over the picture: show the previous / next display.
     var onSwitchDisplay: ((Int) -> Void)?
     /// The session's own view (keyboard focus on iPad); Separate Windows adds more.
@@ -76,18 +78,11 @@ final class DesktopController: DesktopOutput, @unchecked Sendable {
         DispatchQueue.main.async { [weak self] in self?.onDisplays?(displays, shown) }
     }
 
-    // MARK: clipboard, this device → remote (main thread)
+    func notice(notice: DesktopNotice) {
+        DispatchQueue.main.async { [weak self] in self?.onNotice?(notice) }
+    }
 
-    /// Set for Macs (their Screen Sharing ignores VNC's clipboard): puts text on the
-    /// remote clipboard another way and calls back (any thread) when it's there.
-    var setRemoteClipboard: ((String, @escaping () -> Void) -> Void)?
-    /// Set for Macs: fetches the remote clipboard (after a copy there).
-    var readRemoteClipboard: (() -> Void)?
-    /// `setRemoteClipboard` calls not finished yet.
-    private var pushing = 0
-    /// Keys held back until the clipboard has reached the remote side (a paste waits for it).
-    private var held: [(hid: UInt16, text: String?, down: Bool)]?
-    private var holdId = 0
+    // MARK: clipboard, this device → remote (main thread)
 
     private var clipTimer: Timer?
     /// The pasteboard's change count when last sent (or set from the remote side).
@@ -121,24 +116,8 @@ final class DesktopController: DesktopOutput, @unchecked Sendable {
         pasteboardCount = pb.changeCount
         guard pb.hasStrings, let text = pb.string else { return }
         #endif
-        if let push = setRemoteClipboard {
-            pushing += 1
-            push(text) { [weak self] in
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.pushing -= 1
-                    if self.pushing == 0 { self.releaseHeld() }
-                }
-            }
-        } else {
-            session?.setClipboard(text: text)
-        }
-    }
-
-    private func releaseHeld() {
-        guard let keys = held else { return }
-        held = nil
-        for k in keys { process(k.hid, text: k.text, down: k.down) }
+        // On a Mac the core sends it over SSH, and a paste waits for it there.
+        session?.setClipboard(text: text)
     }
 
     // MARK: keyboard
@@ -153,26 +132,11 @@ final class DesktopController: DesktopOutput, @unchecked Sendable {
 
     /// Every key from the keyboard goes through here (HID usage page 7).
     func key(_ hid: UInt16, text: String?, down: Bool) {
-        if held != nil { held!.append((hid, text, down)); return }
-        let shortcut = commandDown || controlDown
-        if down && hid == 0x19 && shortcut {
+        if down && hid == 0x19 && (commandDown || controlDown) {
             // Paste: make sure the remote clipboard has what was just copied here first.
             sendClipboardIfChanged()
-            if pushing > 0 {
-                held = [(hid, text, down)]
-                holdId += 1
-                let id = holdId
-                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-                    if self?.holdId == id { self?.releaseHeld() }
-                }
-                return
-            }
         }
         process(hid, text: text, down: down)
-        // Copy or cut on a Mac: bring its clipboard here once it has changed.
-        if down && (hid == 0x06 || hid == 0x1B) && commandDown, let read = readRemoteClipboard {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { read() }
-        }
     }
 
     private func process(_ hid: UInt16, text: String?, down: Bool) {
