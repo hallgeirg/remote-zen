@@ -118,6 +118,22 @@ pub trait TerminalOutput: Send + Sync {
     fn closed(&self, reason: Option<String>);
 }
 
+/// Why a remote desktop session ended.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum DisconnectReason {
+    Ended { message: Option<String> },
+    ScreenLocked { message: String },
+}
+
+impl From<rz_common::SessionEnd> for DisconnectReason {
+    fn from(end: rz_common::SessionEnd) -> Self {
+        match end {
+            rz_common::SessionEnd::Ended(message) => DisconnectReason::Ended { message },
+            rz_common::SessionEnd::ScreenLocked(message) => DisconnectReason::ScreenLocked { message },
+        }
+    }
+}
+
 /// Remote desktop pictures go here. Called from a background thread.
 #[uniffi::export(with_foreign)]
 pub trait DesktopOutput: Send + Sync {
@@ -129,7 +145,7 @@ pub trait DesktopOutput: Send + Sync {
     /// it into the texture there). Spares the copies a `Vec` costs across the bridge.
     fn frame_in_place(&self, x: u32, y: u32, w: u32, h: u32, address: u64, stride: u32);
     fn clipboard(&self, text: String);
-    fn closed(&self, reason: Option<String>);
+    fn closed(&self, reason: DisconnectReason);
     /// A Mac's displays, and the one being sent (None: all side by side). Called
     /// when the list or the choice changes; never for a Mac with one display.
     fn displays(&self, displays: Vec<RemoteDisplay>, shown: Option<u32>);
@@ -202,7 +218,10 @@ impl rz_common::FrameSink for DeskAdapter {
         self.0.clipboard(t)
     }
     fn on_closed(&self, r: Option<String>) {
-        self.0.closed(r)
+        self.0.closed(DisconnectReason::Ended { message: r })
+    }
+    fn on_ended(&self, end: rz_common::SessionEnd) {
+        self.0.closed(end.into())
     }
     fn on_displays(&self, d: Vec<rz_common::RemoteDisplay>, shown: Option<u32>) {
         let list = d.into_iter().map(|d| RemoteDisplay { id: d.id, main: d.main, x: d.x, y: d.y, width: d.width, height: d.height, fb_x: d.fb_x, fb_y: d.fb_y, scale: d.scale }).collect();
@@ -754,6 +773,8 @@ pub fn start_test_vnc_server(port: u16) -> Result<u16, CoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rz_common::{FrameSink, SessionEnd};
+    use std::time::Instant;
 
     fn temp_core(name: &str) -> (Arc<Core>, PathBuf) {
         let dir = std::env::temp_dir().join(format!("rz-core-{name}-{}", std::process::id()));
@@ -813,6 +834,90 @@ mod tests {
         let (core, dir) = temp_core("deleted");
         assert!(core.set_host_login("gone".into(), Some("a".into()), None).is_err());
         assert!(core.hosts().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Default)]
+    struct TestDesktopOutput {
+        resized: Mutex<Option<(u32, u32)>>,
+        closed: Mutex<Vec<DisconnectReason>>,
+    }
+
+    impl DesktopOutput for TestDesktopOutput {
+        fn resized(&self, width: u32, height: u32) {
+            *self.resized.lock().unwrap() = Some((width, height));
+        }
+        fn frame(&self, _x: u32, _y: u32, _w: u32, _h: u32, _bgra: Vec<u8>) {}
+        fn frame_in_place(&self, _x: u32, _y: u32, _w: u32, _h: u32, _address: u64, _stride: u32) {}
+        fn clipboard(&self, _text: String) {}
+        fn closed(&self, reason: DisconnectReason) {
+            self.closed.lock().unwrap().push(reason);
+        }
+        fn displays(&self, _displays: Vec<RemoteDisplay>, _shown: Option<u32>) {}
+    }
+
+    #[test]
+    fn desk_adapter_maps_session_end_to_disconnect_reason() {
+        let out = Arc::new(TestDesktopOutput::default());
+        let adapter = DeskAdapter(out.clone());
+
+        adapter.on_ended(SessionEnd::ScreenLocked("locked".into()));
+        adapter.on_ended(SessionEnd::Ended(Some("server closed".into())));
+        adapter.on_ended(SessionEnd::Ended(None));
+        adapter.on_closed(Some("vnc closed".into()));
+        adapter.on_closed(None);
+
+        assert_eq!(
+            *out.closed.lock().unwrap(),
+            vec![
+                DisconnectReason::ScreenLocked { message: "locked".into() },
+                DisconnectReason::Ended { message: Some("server closed".into()) },
+                DisconnectReason::Ended { message: None },
+                DisconnectReason::Ended { message: Some("vnc closed".into()) },
+                DisconnectReason::Ended { message: None },
+            ]
+        );
+    }
+
+    #[test]
+    fn fake_server_close_reports_ended_disconnect_reason() {
+        let srv = rz_vnc::fake_server::FakeServer::start(0, 320, 200, None).unwrap();
+        let dir = std::env::temp_dir().join(format!("rz-core-test-{}", uuid::Uuid::new_v4()));
+        let core = Core::new(dir.to_string_lossy().into_owned());
+        let host = Host {
+            id: new_host_id(),
+            name: "test".into(),
+            address: "127.0.0.1".into(),
+            tailnet: false,
+            ssh_enabled: false,
+            ssh_port: 22,
+            ssh_user: String::new(),
+            desktop: DesktopKind::Vnc,
+            desktop_port: srv.port,
+            desktop_user: String::new(),
+        };
+        let out = Arc::new(TestDesktopOutput::default());
+        let desktop = core
+            .open_desktop(host, None, None, 320, 200, PictureQuality::Adaptive, out.clone())
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while out.resized.lock().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "timed out waiting for resize");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        desktop.close();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while out.closed.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "timed out waiting for closed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let reasons = out.closed.lock().unwrap();
+        assert_eq!(reasons.len(), 1);
+        assert!(matches!(reasons[0], DisconnectReason::Ended { .. }), "expected Ended, got {:?}", reasons[0]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

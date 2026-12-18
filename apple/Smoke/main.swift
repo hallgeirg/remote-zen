@@ -5,7 +5,7 @@ import Foundation
 
 final class Desk: DesktopOutput, @unchecked Sendable {
     let lock = NSLock()
-    var size: (UInt32, UInt32)?, frames = 0, bytes = 0, clip: String?, closedReason: String??
+    var size: (UInt32, UInt32)?, frames = 0, bytes = 0, clip: String?, closedReason: DisconnectReason?
     func resized(width: UInt32, height: UInt32) { lock.withLock { size = (width, height) } }
     func frame(x: UInt32, y: UInt32, w: UInt32, h: UInt32, bgra: Data) {
         lock.withLock { frames += 1; bytes += bgra.count }
@@ -14,7 +14,8 @@ final class Desk: DesktopOutput, @unchecked Sendable {
         lock.withLock { frames += 1; bytes += Int(w * h * 4) }
     }
     func clipboard(text: String) { lock.withLock { clip = text } }
-    func closed(reason: String?) { lock.withLock { closedReason = .some(reason) } }
+    func closed(reason: DisconnectReason) { lock.withLock { closedReason = reason } }
+    func displays(displays: [RemoteDisplay], shown: UInt32?) {}
 }
 
 final class Term: TerminalOutput, @unchecked Sendable {
@@ -48,7 +49,7 @@ let vncHost = Host(id: newHostId(), name: "Test screen", address: "127.0.0.1", t
 try core.saveHost(host: vncHost)
 wait("host saved and listed") { core.hosts().contains { $0.id == vncHost.id } }
 let d = Desk()
-let desktop = try core.openDesktop(host: vncHost, password: nil, sshPassword: nil, width: 1280, height: 800, view: d)
+let desktop = try core.openDesktop(host: vncHost, password: nil, sshPassword: nil, width: 1280, height: 800, quality: .adaptive, view: d)
 wait("desktop size reported") { d.lock.withLock { d.size != nil } }
 wait("desktop frames arrive") { d.lock.withLock { d.frames > 3 } }
 desktop.pointer(x: 100, y: 100, buttons: 1)
@@ -58,6 +59,12 @@ desktop.key(hidUsage: 0x04, text: "a", down: false)
 desktop.setClipboard(text: "hello")
 wait("clipboard comes back") { d.lock.withLock { d.clip == "echo: hello" } }
 desktop.close()
+wait("desktop closes as ended") {
+    d.lock.withLock {
+        if case .ended = d.closedReason { return true }
+        return false
+    }
+}
 print("     \(d.frames) frames, \(d.bytes / 1024) KiB of pixels")
 
 // Terminal over SSH, if a test sshd is up.

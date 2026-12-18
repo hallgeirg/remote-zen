@@ -378,16 +378,21 @@ final class SessionModel: ObservableObject {
                     let c = DesktopController()
                     let afterUnlock = unlockedJustNow
                     unlockedJustNow = false
-                    c.onClosed = { [weak self] r in
+                    c.onClosed = { [weak self] reason in
                         guard let self, !self.closed else { return }
                         self.endSeparate()
-                        // GNOME won't share a locked screen; unlocking needs the SSH login.
-                        if let r, r.contains("refused to share its screen"), self.host.sshEnabled {
-                            // Straight after an unlock that reported success, say so
-                            // rather than showing the same form again without a word.
-                            self.phase = .needsUnlock(afterUnlock ? "The screen is still locked: it refused to share after the unlock. Unlock it at the computer, or log in over SSH as the user whose session it is." : nil)
-                        } else {
-                            self.phase = .ended(r)
+                        switch reason {
+                        case .screenLocked(let message):
+                            // GNOME won't share a locked screen; unlocking needs the SSH login.
+                            if self.host.sshEnabled {
+                                // Straight after an unlock that reported success, say so
+                                // rather than showing the same form again without a word.
+                                self.phase = .needsUnlock(afterUnlock ? "The screen is still locked: it refused to share after the unlock. Unlock it at the computer, or log in over SSH as the user whose session it is." : nil)
+                            } else {
+                                self.phase = .ended(message)
+                            }
+                        case .ended(let message):
+                            self.phase = .ended(message)
                         }
                     }
                     // The SSH login (if saved) lets the core unlock a locked Linux

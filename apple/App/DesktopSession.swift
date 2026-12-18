@@ -8,7 +8,7 @@ import SwiftUI
 final class DesktopController: DesktopOutput, @unchecked Sendable {
     let renderer: MetalSurfaceRenderer
     var session: Desktop?
-    var onClosed: ((String?) -> Void)?
+    var onClosed: ((DisconnectReason) -> Void)?
     /// Files dropped on the remote picture (main thread). `temporary`: our own copies, delete after use.
     var onDropFiles: ((_ urls: [URL], _ temporary: Bool) -> Void)?
     /// A drag with files is over the picture (true) or has left it (false).
@@ -65,7 +65,7 @@ final class DesktopController: DesktopOutput, @unchecked Sendable {
         }
     }
 
-    func closed(reason: String?) {
+    func closed(reason: DisconnectReason) {
         DispatchQueue.main.async { [weak self] in
             self?.stopClipboardSync()
             self?.onClosed?(reason)

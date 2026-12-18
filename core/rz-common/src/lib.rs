@@ -256,9 +256,41 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::Other);
         assert!(started.elapsed() < Duration::from_secs(5));
     }
+
+    #[test]
+    fn frame_sink_default_on_ended_delegates_to_on_closed() {
+        struct RecordingSink(Mutex<Vec<Option<String>>>);
+        impl FrameSink for RecordingSink {
+            fn on_resize(&self, _: u32, _: u32) {}
+            fn on_frame(&self, _: u32, _: u32, _: u32, _: u32, _: Vec<u8>) {}
+            fn on_clipboard(&self, _: String) {}
+            fn on_closed(&self, reason: Option<String>) {
+                self.0.lock().unwrap().push(reason);
+            }
+        }
+
+        let sink = RecordingSink(Mutex::new(Vec::new()));
+        sink.on_ended(SessionEnd::Ended(None));
+        sink.on_ended(SessionEnd::Ended(Some("connection lost".into())));
+        sink.on_ended(SessionEnd::ScreenLocked("screen locked".into()));
+
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            vec![None, Some("connection lost".into()), Some("screen locked".into())]
+        );
+    }
 }
 
 // ------------------------------------------------------------------ display
+
+/// Why a remote desktop session ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionEnd {
+    /// Normal end, or an error; the text is shown as today.
+    Ended(Option<String>),
+    /// GNOME refused to share a locked screen (ERRINFO_RPC_INITIATED_DISCONNECT).
+    ScreenLocked(String),
+}
 
 /// Receives a remote desktop's picture. Called from a background thread.
 pub trait FrameSink: Send + Sync {
@@ -281,6 +313,14 @@ pub trait FrameSink: Send + Sync {
     /// Text the remote side put on its clipboard.
     fn on_clipboard(&self, text: String);
     fn on_closed(&self, reason: Option<String>);
+    /// The session ended. By default forwards to [`Self::on_closed`] so
+    /// protocols and sinks that only care about the text need no changes.
+    fn on_ended(&self, end: SessionEnd) {
+        match end {
+            SessionEnd::Ended(r) => self.on_closed(r),
+            SessionEnd::ScreenLocked(m) => self.on_closed(Some(m)),
+        }
+    }
     /// The remote machine's displays (Macs with several), and the one being sent
     /// (None: all of them side by side). Called when the list or the choice changes.
     fn on_displays(&self, displays: Vec<RemoteDisplay>, shown: Option<u32>) {

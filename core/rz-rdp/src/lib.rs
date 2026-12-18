@@ -27,7 +27,7 @@ use ironrdp_pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
 use rz_common::keymap::hid_to_scancode;
-use rz_common::{FrameSink, NewKeyPolicy, Socket, TrustError, TrustOutcome, TrustStore, buttons};
+use rz_common::{FrameSink, NewKeyPolicy, SessionEnd, Socket, TrustError, TrustOutcome, TrustStore, buttons};
 use std::io::Write as _;
 use std::sync::mpsc;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -237,8 +237,11 @@ pub fn connect(socket: Socket, o: RdpOptions, store: Arc<TrustStore>, sink: Arc<
     std::thread::Builder::new().name("rz-rdp-io".into()).spawn(move || io_loop(framed, app_rx, dec_tx, out_rx, clip_rx, &io_ids))?;
     std::thread::Builder::new().name("rz-rdp-session".into()).spawn(move || {
         let link = Link { rx: dec_rx, tx: out_tx, clip_done: clip_tx };
-        let reason = run(res, &link, &ids, &clipboard, sink.as_ref()).err().map(explain);
-        sink.on_closed(reason);
+        let end = match run(res, &link, &ids, &clipboard, sink.as_ref()) {
+            Ok(()) => SessionEnd::Ended(None),
+            Err(msg) => classify(msg),
+        };
+        sink.on_ended(end);
     })?;
     Ok(RdpSession { tx: Mutex::new(tx), trust, desktop })
 }
@@ -529,13 +532,15 @@ fn run(res: ConnectionResult, link: &Link, ids: &ChannelIds, clipboard: &clip::C
 /// GNOME refuses to share a locked screen ("Session creation inhibited" in its log)
 /// and ends the connection as ERRINFO_RPC_INITIATED_DISCONNECT, whose text blames
 /// "an administrative tool". Say what is actually going on.
-fn explain(msg: String) -> String {
+fn classify(msg: String) -> SessionEnd {
     if msg.contains("initiated by an administrative tool") {
-        "the computer refused to share its screen. GNOME does this while the screen is locked: unlock it \
-         (at the computer, or over SSH with: loginctl unlock-session) and connect again"
-            .into()
+        SessionEnd::ScreenLocked(
+            "the computer refused to share its screen. GNOME does this while the screen is locked: unlock it \
+             (at the computer, or over SSH with: loginctl unlock-session) and connect again"
+                .into(),
+        )
     } else {
-        msg
+        SessionEnd::Ended(Some(msg))
     }
 }
 
@@ -779,5 +784,29 @@ fn config(o: &RdpOptions) -> ironrdp_connector::Config {
         pointer_software_rendering: true,
         multitransport_flags: None,
         support_dyn_vc_gfx_protocol: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rz_common::SessionEnd;
+
+    #[test]
+    fn classify_errinfo_rpc_initiated_disconnect_as_screen_locked() {
+        let msg = "the server ended the session: disconnect initiated by an administrative tool".to_string();
+        let expected = "the computer refused to share its screen. GNOME does this while the screen is locked: unlock it \
+                        (at the computer, or over SSH with: loginctl unlock-session) and connect again"
+            .to_string();
+        assert_eq!(classify(msg), SessionEnd::ScreenLocked(expected));
+    }
+
+    #[test]
+    fn classify_other_errors_as_ended() {
+        let msg = "connection lost: broken pipe".to_string();
+        assert_eq!(classify(msg.clone()), SessionEnd::Ended(Some(msg)));
+
+        let server_msg = "the server ended the session: user logged off".to_string();
+        assert_eq!(classify(server_msg.clone()), SessionEnd::Ended(Some(server_msg)));
     }
 }
