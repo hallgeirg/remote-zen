@@ -49,8 +49,11 @@ final class SessionModel: ObservableObject {
 
     // MARK: picture quality and displays (Macs)
 
-    /// The desktop is macOS Screen Sharing: quality and display choice apply.
-    @Published var isMac = false
+    /// Capabilities of the connected desktop session (nil before connecting).
+    @Published var capabilities: SessionCapabilities?
+    /// Cached remote OS for this host, resolved off the main thread via `rz-core`
+    /// and updated from `capabilities` once a desktop session connects.
+    @Published private(set) var remoteOs: RemoteOs
     /// The remote Mac's displays (empty unless it has several) and the one shown (nil: all).
     @Published var displays: [RemoteDisplay] = []
     @Published var shownDisplay: UInt32?
@@ -191,56 +194,19 @@ final class SessionModel: ObservableObject {
 
     // MARK: special keys
 
-    enum RemoteOS { case mac, linux }
-    /// Which special keys to offer: GNOME for RDP and Linux VNC, macOS for Macs.
-    var remoteOS: RemoteOS {
-        if host.desktop == .rdp { return .linux }
-        if let p = model.peers.first(where: { $0.matches(host) }) { return p.os.lowercased().contains("mac") ? .mac : .linux }
-        return host.desktopUser.isEmpty ? .linux : .mac
-    }
     /// The Mac's major macOS version, once read over SSH (Launchpad became Apps in macOS 26).
     @Published var macMajor: Int?
     /// "Apps" on macOS 26 and later (and while the version isn't known), "Launchpad" before.
     var appsTitle: String { (macMajor ?? 26) >= 26 ? "Apps" : "Launchpad" }
 
-    /// A login for small SSH commands on this host: the saved SSH login, or on a Mac the
-    /// desktop login (Screen Sharing logs in with the same macOS account). Never asks.
-    func sshLogin() -> (host: Host, password: String)? {
-        guard host.sshEnabled else { return nil }
-        if !host.sshUser.isEmpty, let pw = Keychain.get(host.id + ".ssh") { return (host, pw) }
-        if remoteOS == .mac, host.desktop == .vnc, !host.desktopUser.isEmpty,
-           let pw = desktopPassword ?? Keychain.get(host.id + ".desktop") {
-            var h = host
-            h.sshUser = host.desktopUser
-            return (h, pw)
-        }
-        return nil
-    }
-
-    /// Runs a shell command on the host over SSH with `sshLogin()`.
-    func runSSH(_ command: String) async throws -> String {
-        guard let (h, pw) = sshLogin() else { throw CoreError.AuthFailed(message: "no saved login for SSH") }
-        let core = self.core
-        return try await Task.detached { try core.sshCommand(host: h, sshPassword: pw, command: command) }.value
-    }
-
-    /// Reads the Mac's macOS version (to name the Apps/Launchpad button).
-    func readMacVersion() {
-        guard remoteOS == .mac, sshLogin() != nil else { return }
-        Task {
-            let out = try? await runSSH("sw_vers -productVersion")
-            let major = out?.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ".").first
-            if let major, let v = Int(major) { macMajor = v }
-        }
-    }
-
     /// Opens the Mac's app grid: Apps (macOS 26+) or Launchpad. Neither has a keyboard
-    /// shortcut, so it's opened over SSH when the login is known, else typed into Spotlight.
+    /// shortcut, so rz-core tries SSH when a login is available, else Spotlight types it.
     func openApps(_ c: DesktopController) {
         let name = appsTitle
-        guard sshLogin() != nil else { spotlight(name, c); return }
+        guard let session = c.session else { spotlight(name, c); return }
         Task {
-            do { _ = try await runSSH("open -a Apps 2>/dev/null || open -a Launchpad") } catch { spotlight(name, c) }
+            let opened = await Task.detached { session.openAppGrid() }.value
+            if !opened { spotlight(name, c) }
         }
     }
 
@@ -260,21 +226,51 @@ final class SessionModel: ObservableObject {
 
     private func pushMacClipboard(_ text: String, _ done: @escaping () -> Void) {
         let b64 = Data(text.utf8).base64EncodedString()
-        guard sshLogin() != nil, b64.count < 400_000 else {
-            if sshLogin() == nil { macClipboardUnavailable() }
+        let os = capabilities?.remoteOs ?? remoteOs
+        let login = resolveSshLogin(
+            host: host,
+            os: os,
+            sshPassword: Keychain.get(host.id + ".ssh"),
+            desktopPassword: desktopPassword ?? Keychain.get(host.id + ".desktop")
+        )
+        guard let login, b64.count < 400_000 else {
+            if login == nil { macClipboardUnavailable() }
             done()
             return
         }
+        var target = host
+        target.sshUser = login.user
+        let targetHost = target
+        let core = self.core
         Task {
-            do { _ = try await runSSH("printf %s '\(b64)' | base64 -D | LANG=en_US.UTF-8 pbcopy") } catch { macClipboardUnavailable() }
+            do {
+                _ = try await Task.detached {
+                    try core.sshCommand(host: targetHost, sshPassword: login.password, command: "printf %s '\(b64)' | base64 -D | LANG=en_US.UTF-8 pbcopy")
+                }.value
+            } catch {
+                macClipboardUnavailable()
+            }
             done()
         }
     }
 
     private func pullMacClipboard(_ c: DesktopController) {
-        guard sshLogin() != nil else { return }
+        let os = capabilities?.remoteOs ?? remoteOs
+        guard let login = resolveSshLogin(
+            host: host,
+            os: os,
+            sshPassword: Keychain.get(host.id + ".ssh"),
+            desktopPassword: desktopPassword ?? Keychain.get(host.id + ".desktop")
+        ) else { return }
+        var target = host
+        target.sshUser = login.user
+        let targetHost = target
+        let core = self.core
         Task {
-            if let t = try? await runSSH("LANG=en_US.UTF-8 pbpaste 2>/dev/null"), !t.isEmpty { c.clipboard(text: t) }
+            let t = try? await Task.detached {
+                try core.sshCommand(host: targetHost, sshPassword: login.password, command: "LANG=en_US.UTF-8 pbpaste 2>/dev/null")
+            }.value
+            if let t, !t.isEmpty { c.clipboard(text: t) }
         }
     }
 
@@ -298,12 +294,27 @@ final class SessionModel: ObservableObject {
     private var closed = false
     /// The connection being opened (or the screen being unlocked) for this tab.
     private var connecting: Task<Void, Never>?
+    /// Background lookup of `core.remoteOs(host:)` so SwiftUI views never call libtailscale on the main thread.
+    private var remoteOsTask: Task<Void, Never>?
 
     init(host: Host, kind: SessionKind, model: AppModel) {
         self.host = host
         self.kind = kind
         self.model = model
         core = model.core
+        remoteOs = host.desktop == .rdp || host.desktopUser.isEmpty ? .linux : .mac
+        refreshRemoteOs()
+    }
+
+    private func refreshRemoteOs() {
+        guard !closed else { return }
+        remoteOsTask?.cancel()
+        let (core, host) = (self.core, self.host)
+        remoteOsTask = Task { [weak self] in
+            let os = await Task.detached { core.remoteOs(host: host) }.value
+            guard let self, !self.closed, !Task.isCancelled else { return }
+            if self.capabilities == nil { self.remoteOs = os }
+        }
     }
 
     var keychainKey: String { host.id + (kind == .terminal ? ".ssh" : ".desktop") }
@@ -318,6 +329,7 @@ final class SessionModel: ObservableObject {
             if let ssh { host.sshUser = ssh }
             if let desktop { host.desktopUser = desktop }
         }
+        if capabilities == nil { refreshRemoteOs() }
     }
     /// VNC servers without a login (or with only a VNC password) are tried without asking first.
     private var mayNeedNoPassword: Bool { kind == .desktop && host.desktop == .vnc && host.desktopUser.isEmpty }
@@ -406,9 +418,11 @@ final class SessionModel: ObservableObject {
                     }.value
                     guard !closed, !Task.isCancelled else { s.close(); return }
                     c.session = s
-                    isMac = s.isMac()
-                    c.commandIsControl = remoteOS == .linux
-                    if remoteOS == .mac && host.desktop == .vnc {
+                    let caps = s.capabilities()
+                    capabilities = caps
+                    remoteOs = caps.remoteOs
+                    c.commandIsControl = caps.commandIsControl
+                    if caps.clipboard == .macOverSsh {
                         desktopPassword = password
                         c.setRemoteClipboard = { [weak self] text, done in
                             guard let self else { return done() }
@@ -422,7 +436,13 @@ final class SessionModel: ObservableObject {
                     c.startClipboardSync()
                     c.onDropTargeted = { [weak self] t in self?.dropTargeted = t }
                     c.onDropFiles = { [weak self] urls, temporary in self?.upload(urls, temporary: temporary) }
-                    readMacVersion()
+                    if caps.remoteOs == .mac {
+                        Task { [weak self] in
+                            let major = await Task.detached { s.macMajorVersion() }.value
+                            guard let self, !self.closed else { return }
+                            if let major { self.macMajor = Int(major) }
+                        }
+                    }
                     phase = .desktop(c)
                 }
                 if let pw = typedPassword, remember { Keychain.set(pw, for: keychainKey) }
@@ -500,11 +520,19 @@ final class SessionModel: ObservableObject {
             if temporary { discard(urls) }
             return
         }
-        guard let (h, pw) = sshLogin() else {
+        let os = capabilities?.remoteOs ?? remoteOs
+        guard let login = resolveSshLogin(
+            host: host,
+            os: os,
+            sshPassword: Keychain.get(host.id + ".ssh"),
+            desktopPassword: desktopPassword ?? Keychain.get(host.id + ".desktop")
+        ) else {
             uploadNeedsLogin = UploadLogin(urls: urls, temporary: temporary, error: nil)
             return
         }
-        send(urls, temporary: temporary, to: h, password: pw, remember: false)
+        var target = host
+        target.sshUser = login.user
+        send(urls, temporary: temporary, to: target, password: login.password, remember: false)
     }
 
     func uploadLogin(_ pending: UploadLogin, user: String, password: String, remember: Bool) {
@@ -569,6 +597,8 @@ final class SessionModel: ObservableObject {
         closed = true
         connecting?.cancel()
         connecting = nil
+        remoteOsTask?.cancel()
+        remoteOsTask = nil
         switch phase {
         case .terminal(let c): c.session?.close()
         case .desktop(let c): c.stopClipboardSync(); endSeparate(); c.session?.close()
@@ -621,7 +651,7 @@ private struct SessionBody: View {
                                 .help(showSideKeys ? "Hide the special keys bar" : "Show the special keys bar")
                         }
                     }
-                    if case .desktop = session.phase, session.isMac {
+                    if case .desktop = session.phase, session.capabilities?.macScreenSharing == true {
                         ToolbarItem {
                             Menu {
                                 Picker("Picture", selection: Binding(get: { session.quality }, set: { session.quality = $0 })) {
@@ -751,7 +781,7 @@ private struct SessionBody: View {
                 } header: {
                     Text(session.kind == .terminal ? "Log in to \(session.host.address) (SSH)" :
                             session.host.desktop == .rdp ? "Log in to \(session.host.address) (RDP)" :
-                            session.remoteOS == .mac ? "Log in to \(session.host.address) (your Mac account, or leave User empty for a VNC password)" :
+                            session.remoteOs == .mac ? "Log in to \(session.host.address) (your Mac account, or leave User empty for a VNC password)" :
                             "Log in to \(session.host.address) (your account on it, or leave User empty for a VNC password)")
                 } footer: {
                     if let error { Text(error).foregroundStyle(.red) }
@@ -1022,7 +1052,7 @@ private struct SideKeys: View {
             key("Keyboard", "keyboard") { toggleKeyboard(controller) }
             Divider().frame(width: 28)
             #endif
-            switch session.remoteOS {
+            switch session.capabilities?.remoteOs ?? session.remoteOs {
             case .mac:
                 key("Mission Control", "rectangle.3.group") { controller.chord([Hid.ctrl, Hid.up]) }
                 key(session.appsTitle, "square.grid.3x3") { session.openApps(controller) }

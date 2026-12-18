@@ -42,6 +42,13 @@ let samplePeer = TailnetPeer(name: "studio", dnsName: "studio.tail123.ts.net", o
 let sampleHost = Host(id: newHostId(), name: "Studio", address: "studio", tailnet: true, sshEnabled: true, sshPort: 22, sshUser: "", desktop: .vnc, desktopPort: 5900, desktopUser: "")
 wait("peerMatchesHost works across FFI") { peerMatchesHost(peer: samplePeer, host: sampleHost) && core.peerForHost(host: sampleHost) == nil }
 
+// Remote OS & SSH login resolution across FFI.
+let macVncHost = Host(id: newHostId(), name: "Studio", address: "studio", tailnet: true, sshEnabled: true, sshPort: 22, sshUser: "", desktop: .vnc, desktopPort: 5900, desktopUser: "alice")
+wait("remoteOs works across FFI") { core.remoteOs(host: sampleHost) == .linux && core.remoteOs(host: macVncHost) == .mac }
+wait("resolveSshLogin works across FFI") {
+    resolveSshLogin(host: macVncHost, os: .mac, sshPassword: nil, desktopPassword: "pw") == SshLogin(user: "alice", password: "pw")
+}
+
 // Desktop over VNC, against the built-in test server.
 let port = try startTestVncServer(port: 0)
 let vncHost = Host(id: newHostId(), name: "Test screen", address: "127.0.0.1", tailnet: false, sshEnabled: false,
@@ -50,6 +57,13 @@ try core.saveHost(host: vncHost)
 wait("host saved and listed") { core.hosts().contains { $0.id == vncHost.id } }
 let d = Desk()
 let desktop = try core.openDesktop(host: vncHost, password: nil, sshPassword: nil, width: 1280, height: 800, quality: .adaptive, view: d)
+let caps = desktop.capabilities()
+wait("desktop capabilities reported") {
+    caps.remoteOs == .linux && !caps.macScreenSharing && !caps.resize && caps.commandIsControl && caps.clipboard == .`protocol`
+}
+wait("desktop side-channel helpers return fallback without SSH") {
+    desktop.macMajorVersion() == nil && !desktop.openAppGrid()
+}
 wait("desktop size reported") { d.lock.withLock { d.size != nil } }
 wait("desktop frames arrive") { d.lock.withLock { d.frames > 3 } }
 desktop.pointer(x: 100, y: 100, buttons: 1)

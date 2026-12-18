@@ -10,7 +10,9 @@ use std::time::Duration;
 
 uniffi::setup_scaffolding!();
 
+mod remote;
 mod tailnet_view;
+pub use remote::{ClipboardRoute, RemoteOs, SessionCapabilities, SshLogin, resolve_ssh_login};
 pub use tailnet_view::{LocalDevice, TailnetView, peer_matches_host};
 
 // ------------------------------------------------------------------ errors
@@ -236,8 +238,8 @@ pub struct Core {
     dir: PathBuf,
     hosts: Mutex<Vec<Host>>,
     trust: Arc<TrustStore>,
-    rt: tokio::runtime::Runtime,
-    tailnet: Mutex<Option<Arc<rz_net::Node>>>,
+    rt: Arc<tokio::runtime::Runtime>,
+    tailnet: Arc<Mutex<Option<Arc<rz_net::Node>>>>,
     local_device: Mutex<LocalDevice>,
 }
 
@@ -256,8 +258,8 @@ impl Core {
         Arc::new(Core {
             trust: Arc::new(TrustStore::open(dir.join("trust.txt"))),
             hosts: Mutex::new(hosts),
-            rt: tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime"),
-            tailnet: Mutex::new(None),
+            rt: Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime")),
+            tailnet: Arc::new(Mutex::new(None)),
             local_device: Mutex::new(LocalDevice::default()),
             dir,
         })
@@ -377,6 +379,12 @@ impl Core {
         tailnet_view::peer_for_host_in_view(&self.tailnet_view(), &host)
     }
 
+    /// Which remote OS the host runs, for special keys, Cmd-as-Ctrl and login copy.
+    pub fn remote_os(&self, host: Host) -> RemoteOs {
+        let peer = self.peer_for_host(host.clone());
+        remote::remote_os_for_host(&host, peer.as_ref())
+    }
+
     /// Which of SSH (22), RDP (3389), VNC (5900) answer on a tailnet machine. Takes up to 3 s.
     pub fn tailnet_scan(&self, peer: TailnetPeer) -> Services {
         let Some(node) = self.tailnet.lock().unwrap().clone() else { return Services { ssh: false, rdp: false, vnc: false } };
@@ -443,27 +451,7 @@ impl Core {
     /// Runs one shell command on the host over SSH and returns what it printed.
     /// For small actions (opening Launchpad on a Mac, reading its version).
     pub fn ssh_command(&self, host: Host, ssh_password: String, command: String) -> Result<String, CoreError> {
-        let (socket, policy) = self.dial(&host, host.ssh_port)?;
-        let (status, out) = rz_ssh::exec(
-            &self.rt,
-            socket,
-            &format!("{}:{}", host.address, host.ssh_port),
-            &host.ssh_user,
-            &rz_ssh::SshAuth::Password(ssh_password),
-            policy,
-            self.trust.clone(),
-            &command,
-            Duration::from_secs(10),
-        )
-        .map_err(|e| match e {
-            rz_ssh::SshError::Trust(t) => t.into(),
-            rz_ssh::SshError::AuthFailed(u) => CoreError::AuthFailed { message: format!("wrong SSH password for {u}") },
-            e => conn(e),
-        })?;
-        if status != 0 {
-            return Err(conn(format!("`{command}` failed: {}", out.trim())));
-        }
-        Ok(out)
+        exec_ssh_command(&self.rt, &self.tailnet, &self.trust, &host, &ssh_password, &command)
     }
 
     pub fn open_terminal(
@@ -510,6 +498,9 @@ impl Core {
         quality: PictureQuality,
         view: Arc<dyn DesktopOutput>,
     ) -> Result<Arc<Desktop>, CoreError> {
+        let remote_os = self.remote_os(host.clone());
+        let side_channel = remote::resolve_ssh_login_ref(&host, remote_os, ssh_password.clone(), password.clone())
+            .map(|login| self.ssh_side_channel(&host, login));
         if host.desktop == DesktopKind::Rdp && host.ssh_enabled {
             if let Some(pw) = ssh_password {
                 if let Err(e) = self.run_unlock(&host, pw) {
@@ -527,7 +518,10 @@ impl Core {
                 // Encrypted logins (VeNCrypt, e.g. wayvnc on a Raspberry Pi) pin the server's certificate.
                 let pin = rz_vnc::TlsPin { host: host.address.clone(), port: host.desktop_port, policy, store: self.trust.clone() };
                 match rz_vnc::VncSession::connect_with(socket, &creds, Some(&pin), quality.into(), sink) {
-                    Ok(s) => Ok(Arc::new(Desktop { inner: DesktopInner::Vnc(s) })),
+                    Ok(s) => {
+                        let capabilities = remote::session_capabilities(remote_os, DesktopKind::Vnc, s.info.apple);
+                        Ok(Arc::new(Desktop { inner: DesktopInner::Vnc(s), capabilities, side_channel }))
+                    }
                     Err(rz_vnc::VncError::AuthFailed(m)) => Err(CoreError::AuthFailed { message: m }),
                     Err(rz_vnc::VncError::Trust(t)) => Err(t.into()),
                     Err(e) => Err(conn(e)),
@@ -545,7 +539,10 @@ impl Core {
                     policy,
                 };
                 match rz_rdp::connect(socket, opts, self.trust.clone(), sink) {
-                    Ok(s) => Ok(Arc::new(Desktop { inner: DesktopInner::Rdp(s) })),
+                    Ok(s) => {
+                        let capabilities = remote::session_capabilities(remote_os, DesktopKind::Rdp, false);
+                        Ok(Arc::new(Desktop { inner: DesktopInner::Rdp(s), capabilities, side_channel }))
+                    }
                     Err(rz_rdp::RdpError::Trust(t)) => Err(t.into()),
                     Err(rz_rdp::RdpError::AuthFailed(m)) => Err(CoreError::AuthFailed { message: m }),
                     Err(e) => Err(conn(e)),
@@ -591,23 +588,89 @@ impl Core {
     /// covers the system Tailscale app). Over Tailscale, new identities are pinned
     /// silently; elsewhere the person confirms them once.
     fn dial(&self, host: &Host, port: u16) -> Result<(Socket, NewKeyPolicy), CoreError> {
-        let addr = format!("{}:{}", host.address, port);
-        if host.tailnet {
-            let node = self.tailnet.lock().unwrap().clone();
-            if let Some(node) = node {
-                if self.tailnet_status().state == "Running" {
-                    // libtailscale's dial has no time limit of its own: give it the direct path's.
-                    let a = addr.clone();
-                    let s = rz_common::with_timeout(Duration::from_secs(10), move || node.dial(&a).map_err(std::io::Error::other))
-                        .map_err(|e| conn(format!("{addr} via Tailscale: {e}")))?;
-                    return Ok((Socket::Unix(s), NewKeyPolicy::PinSilently));
-                }
+        dial_host(&self.tailnet, host, port)
+    }
+
+    fn ssh_side_channel(&self, host: &Host, login: SshLogin) -> Arc<dyn remote::SideChannel> {
+        let mut ssh_host = host.clone();
+        ssh_host.ssh_user = login.user;
+        Arc::new(SshSideChannel {
+            rt: self.rt.clone(),
+            tailnet: self.tailnet.clone(),
+            trust: self.trust.clone(),
+            host: ssh_host,
+            password: login.password,
+        })
+    }
+}
+
+struct SshSideChannel {
+    rt: Arc<tokio::runtime::Runtime>,
+    tailnet: Arc<Mutex<Option<Arc<rz_net::Node>>>>,
+    trust: Arc<TrustStore>,
+    host: Host,
+    password: String,
+}
+
+impl remote::SideChannel for SshSideChannel {
+    fn run(&self, command: &str) -> Result<String, CoreError> {
+        exec_ssh_command(&self.rt, &self.tailnet, &self.trust, &self.host, &self.password, command)
+    }
+}
+
+fn exec_ssh_command(
+    rt: &tokio::runtime::Runtime,
+    tailnet: &Mutex<Option<Arc<rz_net::Node>>>,
+    trust: &Arc<TrustStore>,
+    host: &Host,
+    ssh_password: &str,
+    command: &str,
+) -> Result<String, CoreError> {
+    let (socket, policy) = dial_host(tailnet, host, host.ssh_port)?;
+    let (status, out) = rz_ssh::exec(
+        rt,
+        socket,
+        &format!("{}:{}", host.address, host.ssh_port),
+        &host.ssh_user,
+        &rz_ssh::SshAuth::Password(ssh_password.to_string()),
+        policy,
+        trust.clone(),
+        command,
+        Duration::from_secs(10),
+    )
+    .map_err(|e| match e {
+        rz_ssh::SshError::Trust(t) => t.into(),
+        rz_ssh::SshError::AuthFailed(u) => CoreError::AuthFailed { message: format!("wrong SSH password for {u}") },
+        e => conn(e),
+    })?;
+    if status != 0 {
+        return Err(conn(format!("`{command}` failed: {}", out.trim())));
+    }
+    Ok(out)
+}
+
+fn dial_host(
+    tailnet: &Mutex<Option<Arc<rz_net::Node>>>,
+    host: &Host,
+    port: u16,
+) -> Result<(Socket, NewKeyPolicy), CoreError> {
+    let addr = format!("{}:{}", host.address, port);
+    if host.tailnet {
+        let node = tailnet.lock().unwrap().clone();
+        if let Some(node) = node {
+            let running = node.status().ok().and_then(|st| st["BackendState"].as_str().map(String::from)).as_deref() == Some("Running");
+            if running {
+                // libtailscale's dial has no time limit of its own: give it the direct path's.
+                let a = addr.clone();
+                let s = rz_common::with_timeout(Duration::from_secs(10), move || node.dial(&a).map_err(std::io::Error::other))
+                    .map_err(|e| conn(format!("{addr} via Tailscale: {e}")))?;
+                return Ok((Socket::Unix(s), NewKeyPolicy::PinSilently));
             }
         }
-        let s = Socket::connect_tcp(&addr, Duration::from_secs(10)).map_err(|e| conn(format!("{addr}: {e}")))?;
-        let via_tailscale = host.tailnet || host.address.ends_with(".ts.net") || is_cgnat_tailscale(&host.address);
-        Ok((s, if via_tailscale { NewKeyPolicy::PinSilently } else { NewKeyPolicy::AskFirst }))
     }
+    let s = Socket::connect_tcp(&addr, Duration::from_secs(10)).map_err(|e| conn(format!("{addr}: {e}")))?;
+    let via_tailscale = host.tailnet || host.address.ends_with(".ts.net") || is_cgnat_tailscale(&host.address);
+    Ok((s, if via_tailscale { NewKeyPolicy::PinSilently } else { NewKeyPolicy::AskFirst }))
 }
 
 fn is_cgnat_tailscale(a: &str) -> bool {
@@ -690,6 +753,19 @@ enum DesktopInner {
 #[derive(uniffi::Object)]
 pub struct Desktop {
     inner: DesktopInner,
+    capabilities: SessionCapabilities,
+    side_channel: Option<Arc<dyn remote::SideChannel>>,
+}
+
+impl Desktop {
+    #[cfg(test)]
+    fn with_side_channel(
+        inner: DesktopInner,
+        capabilities: SessionCapabilities,
+        side_channel: Option<Arc<dyn remote::SideChannel>>,
+    ) -> Self {
+        Self { inner, capabilities, side_channel }
+    }
 }
 
 #[uniffi::export]
@@ -734,9 +810,18 @@ impl Desktop {
             s.resize(width, height)
         }
     }
-    /// macOS Screen Sharing: picture quality and display choice apply.
-    pub fn is_mac(&self) -> bool {
-        matches!(&self.inner, DesktopInner::Vnc(s) if s.info.apple)
+    /// Capabilities of this connected desktop session.
+    pub fn capabilities(&self) -> SessionCapabilities {
+        self.capabilities
+    }
+    /// Reads the remote Mac's major macOS version over SSH (blocking; call from a background task).
+    pub fn mac_major_version(&self) -> Option<u32> {
+        remote::read_mac_major_version(self.capabilities.remote_os, self.side_channel.as_deref())
+    }
+    /// Opens Apps (macOS 26+) or Launchpad over SSH (blocking; call from a background task).
+    /// Returns `false` when the client should fall back to Spotlight.
+    pub fn open_app_grid(&self) -> bool {
+        remote::open_app_grid_via_side_channel(self.capabilities.remote_os, self.side_channel.as_deref())
     }
     /// Picture quality on a Mac (others: nothing changes).
     pub fn set_quality(&self, quality: PictureQuality) {
@@ -919,5 +1004,151 @@ mod tests {
         assert_eq!(reasons.len(), 1);
         assert!(matches!(reasons[0], DisconnectReason::Ended { .. }), "expected Ended, got {:?}", reasons[0]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct NoopDesktopOutput;
+    impl DesktopOutput for NoopDesktopOutput {
+        fn resized(&self, _width: u32, _height: u32) {}
+        fn frame(&self, _x: u32, _y: u32, _w: u32, _h: u32, _bgra: Vec<u8>) {}
+        fn frame_in_place(&self, _x: u32, _y: u32, _w: u32, _h: u32, _address: u64, _stride: u32) {}
+        fn clipboard(&self, _text: String) {}
+        fn closed(&self, _reason: DisconnectReason) {}
+        fn displays(&self, _displays: Vec<RemoteDisplay>, _shown: Option<u32>) {}
+    }
+
+    struct RecordingSideChannel {
+        commands: Mutex<Vec<String>>,
+        response: Result<String, String>,
+    }
+
+    impl RecordingSideChannel {
+        fn ok(out: &str) -> Arc<Self> {
+            Arc::new(Self { commands: Mutex::new(Vec::new()), response: Ok(out.into()) })
+        }
+
+        fn err(msg: &str) -> Arc<Self> {
+            Arc::new(Self { commands: Mutex::new(Vec::new()), response: Err(msg.into()) })
+        }
+
+        fn commands(&self) -> Vec<String> {
+            self.commands.lock().unwrap().clone()
+        }
+    }
+
+    impl remote::SideChannel for RecordingSideChannel {
+        fn run(&self, command: &str) -> Result<String, CoreError> {
+            self.commands.lock().unwrap().push(command.to_string());
+            match &self.response {
+                Ok(out) => Ok(out.clone()),
+                Err(msg) => Err(CoreError::Connection { message: msg.clone() }),
+            }
+        }
+    }
+
+    #[test]
+    fn core_remote_os_without_tailnet_uses_protocol_and_desktop_user() {
+        let (core, dir) = temp_core("remote-os");
+        assert_eq!(core.remote_os(Host { desktop: DesktopKind::Rdp, desktop_user: "alice".into(), ..mac("r") }), RemoteOs::Linux);
+        assert_eq!(core.remote_os(Host { desktop: DesktopKind::Vnc, desktop_user: String::new(), ..mac("v1") }), RemoteOs::Linux);
+        assert_eq!(core.remote_os(Host { desktop: DesktopKind::Vnc, desktop_user: "alice".into(), ..mac("v2") }), RemoteOs::Mac);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_desktop_against_fake_vnc_reports_capabilities() {
+        let (core, dir) = temp_core("desktop-caps");
+        let server = rz_vnc::fake_server::FakeServer::start(0, 640, 480, None).unwrap();
+        let linux_host = Host {
+            id: "vnc-lin".into(),
+            name: "Linux VNC".into(),
+            address: "127.0.0.1".into(),
+            tailnet: false,
+            ssh_enabled: false,
+            ssh_port: 22,
+            ssh_user: String::new(),
+            desktop: DesktopKind::Vnc,
+            desktop_port: server.port,
+            desktop_user: String::new(),
+        };
+        let d = core
+            .open_desktop(linux_host, None, None, 640, 480, PictureQuality::Adaptive, Arc::new(NoopDesktopOutput))
+            .unwrap();
+        assert_eq!(
+            d.capabilities(),
+            SessionCapabilities {
+                remote_os: RemoteOs::Linux,
+                mac_screen_sharing: false,
+                resize: false,
+                command_is_control: true,
+                clipboard: ClipboardRoute::Protocol,
+            }
+        );
+        assert_eq!(d.mac_major_version(), None);
+        assert!(!d.open_app_grid());
+        d.close();
+
+        let mac_host = Host {
+            id: "vnc-mac".into(),
+            name: "Mac VNC".into(),
+            address: "127.0.0.1".into(),
+            tailnet: false,
+            ssh_enabled: false,
+            ssh_port: 22,
+            ssh_user: String::new(),
+            desktop: DesktopKind::Vnc,
+            desktop_port: server.port,
+            desktop_user: "hallgeir".into(),
+        };
+        let d = core
+            .open_desktop(mac_host, None, None, 640, 480, PictureQuality::Adaptive, Arc::new(NoopDesktopOutput))
+            .unwrap();
+        assert_eq!(
+            d.capabilities(),
+            SessionCapabilities {
+                remote_os: RemoteOs::Mac,
+                mac_screen_sharing: false,
+                resize: false,
+                command_is_control: false,
+                clipboard: ClipboardRoute::MacOverSsh,
+            }
+        );
+        assert_eq!(d.mac_major_version(), None);
+        assert!(!d.open_app_grid());
+        d.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_side_channel_methods_run_expected_commands() {
+        let server = rz_vnc::fake_server::FakeServer::start(0, 640, 480, None).unwrap();
+        let socket = Socket::connect_tcp(&format!("127.0.0.1:{}", server.port), Duration::from_secs(5)).unwrap();
+        let creds = rz_vnc::Credentials { username: String::new(), password: String::new() };
+        let sink = Arc::new(DeskAdapter(Arc::new(NoopDesktopOutput)));
+        let vnc = rz_vnc::VncSession::connect_with(socket, &creds, None, rz_vnc::Quality::Adaptive, sink).unwrap();
+
+        let ok_sc = RecordingSideChannel::ok("26.1\n");
+        let caps = remote::session_capabilities(RemoteOs::Mac, DesktopKind::Vnc, true);
+        let desktop = Desktop::with_side_channel(DesktopInner::Vnc(vnc), caps, Some(ok_sc.clone()));
+        assert_eq!(desktop.capabilities(), caps);
+        assert_eq!(desktop.mac_major_version(), Some(26));
+        assert!(desktop.open_app_grid());
+        assert_eq!(
+            ok_sc.commands(),
+            vec![remote::MAC_VERSION_COMMAND, remote::OPEN_APP_GRID_COMMAND]
+        );
+        desktop.close();
+
+        let socket = Socket::connect_tcp(&format!("127.0.0.1:{}", server.port), Duration::from_secs(5)).unwrap();
+        let sink = Arc::new(DeskAdapter(Arc::new(NoopDesktopOutput)));
+        let vnc = rz_vnc::VncSession::connect_with(socket, &creds, None, rz_vnc::Quality::Adaptive, sink).unwrap();
+        let err_sc = RecordingSideChannel::err("remote login disabled");
+        let desktop = Desktop::with_side_channel(DesktopInner::Vnc(vnc), caps, Some(err_sc.clone()));
+        assert_eq!(desktop.mac_major_version(), None);
+        assert!(!desktop.open_app_grid());
+        assert_eq!(
+            err_sc.commands(),
+            vec![remote::MAC_VERSION_COMMAND, remote::OPEN_APP_GRID_COMMAND]
+        );
+        desktop.close();
     }
 }
