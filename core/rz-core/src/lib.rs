@@ -3,316 +3,34 @@
 //! Swift (and later other languages) through UniFFI.
 
 mod desktop;
+mod dialer;
+mod ffi;
 mod hosts;
+mod mac_clipboard;
+mod remote;
+mod tailnet_view;
+mod terminal;
 
-use rz_common::{NewKeyPolicy, Socket, TrustError, TrustStore};
-use serde::{Deserialize, Serialize};
+use dialer::Dialer;
+use ffi::{DeskAdapter, TermAdapter};
+use rz_common::{NewKeyPolicy, Socket, TrustStore};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 uniffi::setup_scaffolding!();
 
-mod mac_clipboard;
-mod remote;
-mod tailnet_view;
 pub use desktop::Desktop;
+pub(crate) use ffi::conn;
+pub use ffi::{
+    CoreError, DesktopKind, DesktopOutput, DisconnectReason, Host, PictureQuality, RemoteDisplay,
+    Services, TailnetPeer, TailnetStatus, TerminalOutput, UploadProgress, new_host_id,
+    start_test_vnc_server,
+};
 pub use mac_clipboard::DesktopNotice;
 pub use remote::{ClipboardRoute, RemoteOs, SessionCapabilities, SshLogin, resolve_ssh_login};
 pub use tailnet_view::{LocalDevice, TailnetView, peer_matches_host};
-
-// ------------------------------------------------------------------ errors
-
-#[derive(Debug, thiserror::Error, uniffi::Error)]
-pub enum CoreError {
-    /// First connection to a machine not reached through Tailscale: show the
-    /// fingerprint and call `Core::trust` if the person accepts.
-    #[error("first connection to {endpoint}")]
-    UnknownIdentity { endpoint: String, fingerprint: String },
-    /// The machine presents a different key or certificate than last time.
-    #[error("the identity of {endpoint} changed")]
-    IdentityChanged { endpoint: String, pinned: String, presented: String },
-    #[error("{message}")]
-    AuthFailed { message: String },
-    #[error("{message}")]
-    Connection { message: String },
-}
-
-impl From<TrustError> for CoreError {
-    fn from(e: TrustError) -> Self {
-        match e {
-            TrustError::Unknown { endpoint, fingerprint } => CoreError::UnknownIdentity { endpoint, fingerprint },
-            TrustError::Changed { endpoint, pinned, presented } => CoreError::IdentityChanged { endpoint, pinned, presented },
-            TrustError::Storage(m) => CoreError::Connection { message: m },
-        }
-    }
-}
-
-impl From<rz_ssh::SshError> for CoreError {
-    fn from(e: rz_ssh::SshError) -> Self {
-        match e {
-            rz_ssh::SshError::Trust(t) => t.into(),
-            rz_ssh::SshError::AuthFailed(u) => CoreError::AuthFailed { message: format!("wrong SSH password or key for {u}") },
-            other => conn(other),
-        }
-    }
-}
-
-impl From<rz_vnc::VncError> for CoreError {
-    fn from(e: rz_vnc::VncError) -> Self {
-        match e {
-            rz_vnc::VncError::Trust(t) => t.into(),
-            rz_vnc::VncError::AuthFailed(message) => CoreError::AuthFailed { message },
-            other => conn(other),
-        }
-    }
-}
-
-impl From<rz_rdp::RdpError> for CoreError {
-    fn from(e: rz_rdp::RdpError) -> Self {
-        match e {
-            rz_rdp::RdpError::Trust(t) => t.into(),
-            rz_rdp::RdpError::AuthFailed(message) => CoreError::AuthFailed { message },
-            other => conn(other),
-        }
-    }
-}
-
-pub(crate) fn conn<E: std::fmt::Display>(e: E) -> CoreError {
-    CoreError::Connection { message: e.to_string() }
-}
-
-// ------------------------------------------------------------------ hosts
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
-pub enum DesktopKind {
-    None,
-    Vnc,
-    Rdp,
-}
-
-/// A saved machine. One record, two ways in: Terminal (SSH) and Desktop (VNC/RDP).
-/// Passwords are not stored here; the app keeps them in the Keychain by `id`.
-#[derive(Clone, Debug, Serialize, Deserialize, uniffi::Record)]
-pub struct Host {
-    pub id: String,
-    pub name: String,
-    /// Host name or IP the person typed, or the MagicDNS name for tailnet machines.
-    pub address: String,
-    /// Set when the machine is on the tailnet: connect through the embedded node.
-    pub tailnet: bool,
-    pub ssh_enabled: bool,
-    pub ssh_port: u16,
-    pub ssh_user: String,
-    pub desktop: DesktopKind,
-    pub desktop_port: u16,
-    /// macOS account (VNC to a Mac) or RDP user. Empty for VNC-password servers.
-    pub desktop_user: String,
-}
-
-#[uniffi::export]
-pub fn new_host_id() -> String {
-    uuid::Uuid::new_v4().to_string()
-}
-
-// ------------------------------------------------------------------ tailnet
-
-#[derive(Clone, Debug, uniffi::Record)]
-pub struct TailnetStatus {
-    /// NoState, NeedsLogin, Starting, Running, Stopped… (Tailscale's backend states)
-    pub state: String,
-    pub auth_url: Option<String>,
-    pub self_name: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct TailnetPeer {
-    /// Display name: the device's host name, or its MagicDNS label when the
-    /// device reports something useless ("localhost" on iOS).
-    pub name: String,
-    pub dns_name: String,
-    pub os: String,
-    pub online: bool,
-    pub ip: Option<String>,
-    /// On the same Tailscale account as this app: ready to use without adding.
-    pub mine: bool,
-    /// The account the device belongs to (who shared it, when not `mine`).
-    pub owner: String,
-}
-
-#[derive(Clone, Debug, uniffi::Record)]
-pub struct Services {
-    pub ssh: bool,
-    pub rdp: bool,
-    pub vnc: bool,
-}
-
-// ------------------------------------------------------------------ views (implemented in Swift)
-
-/// Terminal output goes here. Called from a background thread.
-#[uniffi::export(with_foreign)]
-pub trait TerminalOutput: Send + Sync {
-    fn output(&self, data: Vec<u8>);
-    fn closed(&self, reason: Option<String>);
-}
-
-/// Why a remote desktop session ended.
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
-pub enum DisconnectReason {
-    Ended { message: Option<String> },
-    ScreenLocked { message: String },
-}
-
-impl From<rz_common::SessionEnd> for DisconnectReason {
-    fn from(end: rz_common::SessionEnd) -> Self {
-        match end {
-            rz_common::SessionEnd::Ended(message) => DisconnectReason::Ended { message },
-            rz_common::SessionEnd::ScreenLocked(message) => DisconnectReason::ScreenLocked { message },
-        }
-    }
-}
-
-/// Remote desktop pictures go here. Called from a background thread.
-#[uniffi::export(with_foreign)]
-pub trait DesktopOutput: Send + Sync {
-    fn resized(&self, width: u32, height: u32);
-    /// BGRA pixels, `w * 4` bytes per row.
-    fn frame(&self, x: u32, y: u32, w: u32, h: u32, bgra: Vec<u8>);
-    /// BGRA pixels read in place: `address` is the rectangle's top-left pixel, rows
-    /// are `stride` bytes apart. Spares the copies a `Vec` costs across the bridge.
-    ///
-    /// # Safety contract
-    ///
-    /// Enforced by `rz-core` before crossing the FFI boundary:
-    /// - **Synchronous lifetime:** `address` is valid only while this call is in
-    ///   progress; the receiver must copy pixels into its texture before returning
-    ///   and must never store the address.
-    /// - **Pixel format:** 4 bytes per pixel (BGRA).
-    /// - **Dimensions:** `w > 0 && h > 0`.
-    /// - **Stride:** `stride >= w * 4` and `stride <= u32::MAX`.
-    /// - **Readable memory:** at least `(h - 1) * stride + w * 4` bytes are
-    ///   readable starting at `address`.
-    fn frame_in_place(&self, x: u32, y: u32, w: u32, h: u32, address: u64, stride: u32);
-    fn clipboard(&self, text: String);
-    fn closed(&self, reason: DisconnectReason);
-    /// A Mac's displays, and the one being sent (None: all side by side). Called
-    /// when the list or the choice changes; never for a Mac with one display.
-    fn displays(&self, displays: Vec<RemoteDisplay>, shown: Option<u32>);
-    /// Something the person should know about the session (shown once).
-    fn notice(&self, notice: DesktopNotice);
-}
-
-/// One of a remote Mac's displays.
-#[derive(Clone, Debug, uniffi::Record)]
-pub struct RemoteDisplay {
-    pub id: u32,
-    pub main: bool,
-    /// Its place on the remote desktop, for ordering left to right.
-    pub x: i32,
-    pub y: i32,
-    /// Size in pixels.
-    pub width: u32,
-    pub height: u32,
-    /// Its place in the picture of all displays side by side (pixels).
-    pub fb_x: i32,
-    pub fb_y: i32,
-    /// Pixels per point (2 on Retina displays).
-    pub scale: f64,
-}
-
-/// Picture quality for a Mac's desktop.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
-pub enum PictureQuality {
-    /// Apple's adaptive picture: a small fraction of the data, many more pictures a second.
-    Adaptive,
-    /// Every pixel exactly. Much more data.
-    Full,
-}
-
-impl From<PictureQuality> for rz_vnc::Quality {
-    fn from(q: PictureQuality) -> Self {
-        match q {
-            PictureQuality::Adaptive => rz_vnc::Quality::Adaptive,
-            PictureQuality::Full => rz_vnc::Quality::Full,
-        }
-    }
-}
-
-/// How far an upload has got. Called from a background thread.
-#[uniffi::export(with_foreign)]
-pub trait UploadProgress: Send + Sync {
-    fn progress(&self, sent: u64, total: u64);
-}
-
-struct TermAdapter(Arc<dyn TerminalOutput>);
-impl rz_ssh::TerminalSink for TermAdapter {
-    fn on_data(&self, d: Vec<u8>) {
-        self.0.output(d)
-    }
-    fn on_closed(&self, r: Option<String>) {
-        self.0.closed(r)
-    }
-}
-
-struct DeskAdapter(Arc<dyn DesktopOutput>);
-impl rz_common::FrameSink for DeskAdapter {
-    fn on_resize(&self, w: u32, h: u32) {
-        self.0.resized(w, h)
-    }
-    fn on_frame(&self, x: u32, y: u32, w: u32, h: u32, px: Vec<u8>) {
-        self.0.frame(x, y, w, h, px)
-    }
-    /// Validates the `frame_in_place` safety contract before crossing the FFI
-    /// boundary with a raw pointer (`bgra.as_ptr() as u64`) and `u32` stride:
-    /// empty rectangles return silently, while invalid stride, overflow, or a
-    /// truncated buffer are logged and dropped without calling `DesktopOutput`.
-    fn on_frame_in_place(&self, x: u32, y: u32, w: u32, h: u32, bgra: &[u8], stride: usize) {
-        if w == 0 || h == 0 {
-            return;
-        }
-        let Ok(stride_u32) = u32::try_from(stride) else {
-            eprintln!("remote-zen: dropping frame_in_place ({w}x{h}): stride {stride} exceeds u32::MAX");
-            return;
-        };
-        let Some(row_bytes) = usize::try_from(w).ok().and_then(|w| w.checked_mul(4)) else {
-            eprintln!("remote-zen: dropping frame_in_place ({w}x{h}): row byte size overflow");
-            return;
-        };
-        if stride < row_bytes {
-            eprintln!("remote-zen: dropping frame_in_place ({w}x{h}): stride {stride} < row bytes {row_bytes}");
-            return;
-        }
-        let Some(required_len) = usize::try_from(h - 1)
-            .ok()
-            .and_then(|rows| rows.checked_mul(stride))
-            .and_then(|offset| offset.checked_add(row_bytes))
-        else {
-            eprintln!("remote-zen: dropping frame_in_place ({w}x{h}, stride {stride}): buffer length overflow");
-            return;
-        };
-        if bgra.len() < required_len {
-            eprintln!(
-                "remote-zen: dropping frame_in_place ({w}x{h}, stride {stride}): buffer len {} < required {required_len}",
-                bgra.len()
-            );
-            return;
-        }
-        self.0.frame_in_place(x, y, w, h, bgra.as_ptr() as u64, stride_u32)
-    }
-    fn on_clipboard(&self, t: String) {
-        self.0.clipboard(t)
-    }
-    fn on_closed(&self, r: Option<String>) {
-        self.0.closed(DisconnectReason::Ended { message: r })
-    }
-    fn on_ended(&self, end: rz_common::SessionEnd) {
-        self.0.closed(end.into())
-    }
-    fn on_displays(&self, d: Vec<rz_common::RemoteDisplay>, shown: Option<u32>) {
-        let list = d.into_iter().map(|d| RemoteDisplay { id: d.id, main: d.main, x: d.x, y: d.y, width: d.width, height: d.height, fb_x: d.fb_x, fb_y: d.fb_y, scale: d.scale }).collect();
-        self.0.displays(list, shown)
-    }
-}
+pub use terminal::Terminal;
 
 // ------------------------------------------------------------------ core
 
@@ -323,6 +41,7 @@ pub struct Core {
     trust: Arc<TrustStore>,
     rt: Arc<tokio::runtime::Runtime>,
     tailnet: Arc<Mutex<Option<Arc<rz_net::Node>>>>,
+    dialer: Arc<dyn Dialer>,
     local_device: Mutex<LocalDevice>,
 }
 
@@ -332,17 +51,9 @@ impl Core {
     /// Application Support folder).
     #[uniffi::constructor]
     pub fn new(data_dir: String) -> Arc<Core> {
-        let dir = PathBuf::from(data_dir);
-        let _ = std::fs::create_dir_all(&dir);
-        let hosts = hosts::HostStore::open(dir.clone());
-        Arc::new(Core {
-            trust: Arc::new(TrustStore::open(dir.join("trust.txt"))),
-            hosts,
-            rt: Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime")),
-            tailnet: Arc::new(Mutex::new(None)),
-            local_device: Mutex::new(LocalDevice::default()),
-            dir,
-        })
+        let tailnet = Arc::new(Mutex::new(None));
+        let dialer: Arc<dyn Dialer> = Arc::new(dialer::DefaultDialer::new(tailnet.clone()));
+        Self::build(PathBuf::from(data_dir), tailnet, dialer)
     }
 
     // ---- hosts
@@ -360,7 +71,12 @@ impl Core {
     /// `None` leaves one as it is) and returns the record. A session keeps the copy
     /// of the host it started with, and saving that copy whole would undo what
     /// changed since: another tab's login, or Terminal/Desktop turned on or off.
-    pub fn set_host_login(&self, id: String, ssh_user: Option<String>, desktop_user: Option<String>) -> Result<Host, CoreError> {
+    pub fn set_host_login(
+        &self,
+        id: String,
+        ssh_user: Option<String>,
+        desktop_user: Option<String>,
+    ) -> Result<Host, CoreError> {
         self.hosts.set_login(&id, ssh_user, desktop_user)
     }
 
@@ -387,7 +103,13 @@ impl Core {
         std::fs::create_dir_all(&dir).map_err(conn)?;
         let log = std::fs::File::create(dir.join("tailscale.log")).map_err(conn)?;
         use std::os::fd::IntoRawFd;
-        let node = rz_net::Node::new(dir.to_str().unwrap_or("."), &device_name(), false, Some(log.into_raw_fd())).map_err(conn)?;
+        let node = rz_net::Node::new(
+            dir.to_str().unwrap_or("."),
+            &dialer::device_name(),
+            false,
+            Some(log.into_raw_fd()),
+        )
+        .map_err(conn)?;
         node.start().map_err(conn)?;
         *t = Some(Arc::new(node));
         Ok(())
@@ -401,7 +123,10 @@ impl Core {
             Ok(st) => TailnetStatus {
                 state: st["BackendState"].as_str().unwrap_or("").to_string(),
                 auth_url: st["AuthURL"].as_str().filter(|s| !s.is_empty()).map(String::from),
-                self_name: st["Self"]["DNSName"].as_str().map(|s| s.trim_end_matches('.').to_string()).filter(|s| !s.is_empty()),
+                self_name: st["Self"]["DNSName"]
+                    .as_str()
+                    .map(|s| s.trim_end_matches('.').to_string())
+                    .filter(|s| !s.is_empty()),
             },
             Err(e) => TailnetStatus { state: format!("Error: {e}"), auth_url: None, self_name: None },
         }
@@ -450,8 +175,12 @@ impl Core {
 
     /// Which of SSH (22), RDP (3389), VNC (5900) answer on a tailnet machine. Takes up to 3 s.
     pub fn tailnet_scan(&self, peer: TailnetPeer) -> Services {
-        let Some(node) = self.tailnet.lock().unwrap().clone() else { return Services { ssh: false, rdp: false, vnc: false } };
-        let Some(ip) = peer.ip else { return Services { ssh: false, rdp: false, vnc: false } };
+        let Some(node) = self.tailnet.lock().unwrap().clone() else {
+            return Services { ssh: false, rdp: false, vnc: false };
+        };
+        let Some(ip) = peer.ip else {
+            return Services { ssh: false, rdp: false, vnc: false };
+        };
         let (tx, rx) = std::sync::mpsc::channel();
         for port in [22u16, 3389, 5900] {
             let (tx, node, addr) = (tx.clone(), node.clone(), format!("{ip}:{port}"));
@@ -478,7 +207,7 @@ impl Core {
     /// GNOME will share the screen. For when the desktop refused because it was
     /// locked and no SSH password was saved yet.
     pub fn unlock_desktop(&self, host: Host, ssh_password: String) -> Result<(), CoreError> {
-        self.run_unlock(&host, ssh_password)
+        terminal::run_unlock(&self.rt, self.dialer.as_ref(), &self.trust, &host, ssh_password)
     }
 
     /// Copies dropped files and folders (local paths) into `~/Downloads` on the host
@@ -490,7 +219,11 @@ impl Core {
         paths: Vec<String>,
         progress: Arc<dyn UploadProgress>,
     ) -> Result<Vec<String>, CoreError> {
-        let items = paths.iter().map(|p| upload_item(std::path::Path::new(p))).collect::<Result<Vec<_>, _>>().map_err(conn)?;
+        let items = paths
+            .iter()
+            .map(|p| terminal::upload_item(std::path::Path::new(p)))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(conn)?;
         let (socket, policy) = self.dial(&host, host.ssh_port)?;
         Ok(rz_ssh::upload(
             &self.rt,
@@ -509,7 +242,7 @@ impl Core {
     /// Runs one shell command on the host over SSH and returns what it printed.
     /// For small actions (opening Launchpad on a Mac, reading its version).
     pub fn ssh_command(&self, host: Host, ssh_password: String, command: String) -> Result<String, CoreError> {
-        exec_ssh_command(&self.rt, &self.tailnet, &self.trust, &host, &ssh_password, &command)
+        terminal::exec_ssh_command(&self.rt, self.dialer.as_ref(), &self.trust, &host, &ssh_password, &command)
     }
 
     pub fn open_terminal(
@@ -536,7 +269,7 @@ impl Core {
             policy,
         };
         let s = rz_ssh::connect(&self.rt, socket, opts, self.trust.clone(), Arc::new(TermAdapter(view)))?;
-        Ok(Arc::new(Terminal { s }))
+        Ok(Arc::new(Terminal::new(s)))
     }
 
     /// `ssh_password`: the host's SSH login, if saved. For RDP it is used first to
@@ -552,25 +285,33 @@ impl Core {
         quality: PictureQuality,
         view: Arc<dyn DesktopOutput>,
     ) -> Result<Arc<Desktop>, CoreError> {
+        if host.desktop == DesktopKind::None {
+            return Err(conn("this host has no desktop set up"));
+        }
         let remote_os = self.remote_os(host.clone());
         let side_channel = remote::resolve_ssh_login_ref(&host, remote_os, ssh_password.clone(), password.clone())
             .map(|login| self.ssh_side_channel(&host, login));
-        if host.desktop == DesktopKind::Rdp && host.ssh_enabled {
-            if let Some(pw) = ssh_password {
-                if let Err(e) = self.run_unlock(&host, pw) {
-                    eprintln!("remote-zen: unlocking {} over SSH: {e}", host.address);
-                }
-            }
+        if host.desktop == DesktopKind::Rdp
+            && host.ssh_enabled
+            && let Some(pw) = ssh_password
+            && let Err(e) = terminal::run_unlock(&self.rt, self.dialer.as_ref(), &self.trust, &host, pw)
+        {
+            eprintln!("remote-zen: unlocking {} over SSH: {e}", host.address);
         }
         let (socket, policy) = self.dial(&host, host.desktop_port)?;
         let sink = Arc::new(DeskAdapter(view.clone()));
         let password = password.unwrap_or_default();
         let backend: Arc<dyn desktop::DesktopBackend> = match host.desktop {
-            DesktopKind::None => return Err(conn("this host has no desktop set up")),
+            DesktopKind::None => unreachable!("checked above"),
             DesktopKind::Vnc => {
                 let creds = rz_vnc::Credentials { username: host.desktop_user.clone(), password };
                 // Encrypted logins (VeNCrypt, e.g. wayvnc on a Raspberry Pi) pin the server's certificate.
-                let pin = rz_vnc::TlsPin { host: host.address.clone(), port: host.desktop_port, policy, store: self.trust.clone() };
+                let pin = rz_vnc::TlsPin {
+                    host: host.address.clone(),
+                    port: host.desktop_port,
+                    policy,
+                    store: self.trust.clone(),
+                };
                 let s = rz_vnc::VncSession::connect_with(socket, &creds, Some(&pin), quality.into(), sink)?;
                 Arc::new(desktop::VncBackend::new(s))
             }
@@ -595,40 +336,51 @@ impl Core {
 }
 
 impl Core {
-    fn run_unlock(&self, host: &Host, password: String) -> Result<(), CoreError> {
-        let (socket, policy) = self.dial(host, host.ssh_port)?;
-        let (status, out) = rz_ssh::exec(
-            &self.rt,
-            socket,
-            &format!("{}:{}", host.address, host.ssh_port),
-            &host.ssh_user,
-            &rz_ssh::SshAuth::Password(password),
-            policy,
-            self.trust.clone(),
-            rz_ssh::unlock::SCRIPT,
-            Duration::from_secs(10),
-        )?;
-        // GNOME Shell drops the lock screen asynchronously; give it a moment.
-        if rz_ssh::unlock::outcome(status, &out).map_err(conn)? > 0 {
-            std::thread::sleep(Duration::from_millis(1500));
-        }
-        Ok(())
+    fn build(
+        dir: PathBuf,
+        tailnet: Arc<Mutex<Option<Arc<rz_net::Node>>>>,
+        dialer: Arc<dyn Dialer>,
+    ) -> Arc<Core> {
+        let _ = std::fs::create_dir_all(&dir);
+        let hosts = hosts::HostStore::open(dir.clone());
+        Arc::new(Core {
+            trust: Arc::new(TrustStore::open(dir.join("trust.txt"))),
+            hosts,
+            rt: Arc::new(
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .expect("runtime"),
+            ),
+            tailnet,
+            dialer,
+            local_device: Mutex::new(LocalDevice::default()),
+            dir,
+        })
     }
 
-    /// Opens the connection: through the embedded tailnet node when the host is a
-    /// tailnet machine and the node is running, otherwise directly (which also
-    /// covers the system Tailscale app). Over Tailscale, new identities are pinned
-    /// silently; elsewhere the person confirms them once.
+    /// Internal constructor that injects a custom [`Dialer`] for in-process testing.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn new_with_dialer(data_dir: impl Into<PathBuf>, dialer: Arc<dyn Dialer>) -> Arc<Core> {
+        Self::build(data_dir.into(), Arc::new(Mutex::new(None)), dialer)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trust_store(&self) -> &Arc<TrustStore> {
+        &self.trust
+    }
+
     fn dial(&self, host: &Host, port: u16) -> Result<(Socket, NewKeyPolicy), CoreError> {
-        dial_host(&self.tailnet, host, port)
+        self.dialer.dial(host, port)
     }
 
     fn ssh_side_channel(&self, host: &Host, login: SshLogin) -> Arc<dyn remote::SideChannel> {
         let mut ssh_host = host.clone();
         ssh_host.ssh_user = login.user;
-        Arc::new(SshSideChannel {
+        Arc::new(terminal::SshSideChannel {
             rt: self.rt.clone(),
-            tailnet: self.tailnet.clone(),
+            dialer: self.dialer.clone(),
             trust: self.trust.clone(),
             host: ssh_host,
             password: login.password,
@@ -636,159 +388,14 @@ impl Core {
     }
 }
 
-struct SshSideChannel {
-    rt: Arc<tokio::runtime::Runtime>,
-    tailnet: Arc<Mutex<Option<Arc<rz_net::Node>>>>,
-    trust: Arc<TrustStore>,
-    host: Host,
-    password: String,
-}
-
-impl remote::SideChannel for SshSideChannel {
-    fn run(&self, command: &str) -> Result<String, CoreError> {
-        exec_ssh_command(&self.rt, &self.tailnet, &self.trust, &self.host, &self.password, command)
-    }
-}
-
-fn exec_ssh_command(
-    rt: &tokio::runtime::Runtime,
-    tailnet: &Mutex<Option<Arc<rz_net::Node>>>,
-    trust: &Arc<TrustStore>,
-    host: &Host,
-    ssh_password: &str,
-    command: &str,
-) -> Result<String, CoreError> {
-    let (socket, policy) = dial_host(tailnet, host, host.ssh_port)?;
-    let (status, out) = rz_ssh::exec(
-        rt,
-        socket,
-        &format!("{}:{}", host.address, host.ssh_port),
-        &host.ssh_user,
-        &rz_ssh::SshAuth::Password(ssh_password.to_string()),
-        policy,
-        trust.clone(),
-        command,
-        Duration::from_secs(10),
-    )?;
-    if status != 0 {
-        return Err(conn(format!("`{command}` failed: {}", out.trim())));
-    }
-    Ok(out)
-}
-
-fn dial_host(
-    tailnet: &Mutex<Option<Arc<rz_net::Node>>>,
-    host: &Host,
-    port: u16,
-) -> Result<(Socket, NewKeyPolicy), CoreError> {
-    let addr = format!("{}:{}", host.address, port);
-    if host.tailnet {
-        let node = tailnet.lock().unwrap().clone();
-        if let Some(node) = node {
-            let running = node.status().ok().and_then(|st| st["BackendState"].as_str().map(String::from)).as_deref() == Some("Running");
-            if running {
-                // libtailscale's dial has no time limit of its own: give it the direct path's.
-                let a = addr.clone();
-                let s = rz_common::with_timeout(Duration::from_secs(10), move || node.dial(&a).map_err(std::io::Error::other))
-                    .map_err(|e| conn(format!("{addr} via Tailscale: {e}")))?;
-                return Ok((Socket::Unix(s), NewKeyPolicy::PinSilently));
-            }
-        }
-    }
-    let s = Socket::connect_tcp(&addr, Duration::from_secs(10)).map_err(|e| conn(format!("{addr}: {e}")))?;
-    let via_tailscale = host.tailnet || host.address.ends_with(".ts.net") || is_cgnat_tailscale(&host.address);
-    Ok((s, if via_tailscale { NewKeyPolicy::PinSilently } else { NewKeyPolicy::AskFirst }))
-}
-
-fn is_cgnat_tailscale(a: &str) -> bool {
-    match a.parse::<std::net::Ipv4Addr>() {
-        Ok(ip) => {
-            let o = ip.octets();
-            o[0] == 100 && (64..128).contains(&o[1])
-        }
-        Err(_) => a.starts_with("fd7a:115c:a1e0:"),
-    }
-}
-
-/// A dropped file, or a folder with everything in it (symbolic links are skipped).
-fn upload_item(path: &std::path::Path) -> std::io::Result<rz_ssh::UploadItem> {
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "upload".into());
-    let meta = std::fs::metadata(path)?;
-    if !meta.is_dir() {
-        let file = rz_ssh::UploadFile { local: path.to_path_buf(), remote: String::new(), size: meta.len() };
-        return Ok(rz_ssh::UploadItem { name, is_dir: false, files: vec![file] });
-    }
-    let mut files = Vec::new();
-    let mut todo = vec![path.to_path_buf()];
-    while let Some(dir) = todo.pop() {
-        for e in std::fs::read_dir(&dir)? {
-            let e = e?;
-            let t = e.file_type()?;
-            if t.is_dir() {
-                todo.push(e.path());
-            } else if t.is_file() {
-                let rel = e.path().strip_prefix(path).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
-                files.push(rz_ssh::UploadFile { local: e.path(), remote: rel, size: e.metadata()?.len() });
-            }
-        }
-    }
-    Ok(rz_ssh::UploadItem { name, is_dir: true, files })
-}
-
-fn device_name() -> String {
-    let n = std::process::Command::new("hostname").arg("-s").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-    match n {
-        Some(n) if !n.is_empty() && n != "localhost" => format!("remote-zen-{n}"),
-        _ => "remote-zen".into(),
-    }
-}
-
-// ------------------------------------------------------------------ session objects
-
-#[derive(uniffi::Object)]
-pub struct Terminal {
-    s: rz_ssh::SshSession,
-}
-
-#[uniffi::export]
-impl Terminal {
-    pub fn write(&self, data: Vec<u8>) {
-        self.s.write(data)
-    }
-    pub fn resize(&self, cols: u32, rows: u32) {
-        self.s.resize(cols, rows)
-    }
-    pub fn close(&self) {
-        self.s.close()
-    }
-
-    /// Copies files and folders (local paths) into the folder the shell is in, over
-    /// this session's connection, keeping names unique there. Returns that folder.
-    /// Blocking: call from a background task.
-    pub fn upload_files(&self, paths: Vec<String>, progress: Arc<dyn UploadProgress>) -> Result<String, CoreError> {
-        let items = paths.iter().map(|p| upload_item(std::path::Path::new(p))).collect::<Result<Vec<_>, _>>().map_err(conn)?;
-        let (folder, _) = self.s.upload(items, &|sent, total| progress.progress(sent, total))?;
-        Ok(folder)
-    }
-}
-
-// ------------------------------------------------------------------ dev helpers
-
-/// Starts the built-in test VNC server on 127.0.0.1:`port` (0 = any) and
-/// returns the port. For trying the desktop view without a real machine.
-#[uniffi::export]
-pub fn start_test_vnc_server(port: u16) -> Result<u16, CoreError> {
-    let s = rz_vnc::fake_server::FakeServer::start(port, 1280, 800, None).map_err(conn)?;
-    let p = s.port;
-    std::mem::forget(s);
-    Ok(p)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rz_common::{FrameSink, SessionEnd};
-    use std::io;
+    use mac_clipboard::{PBPASTE_COMMAND, Timings, base64, pbcopy_command};
+    use rz_common::TrustOutcome;
+    use rz_common::keymap::hid_to_keysym;
+    use rz_vnc::fake_server::{Event, FakeServer};
+    use std::sync::Condvar;
     use std::time::Instant;
 
     fn temp_core(name: &str) -> (Arc<Core>, PathBuf) {
@@ -852,20 +459,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[derive(Debug, PartialEq, Eq)]
-    struct FrameInPlaceCall {
-        x: u32,
-        y: u32,
-        w: u32,
-        h: u32,
-        address: u64,
-        stride: u32,
-    }
-
     #[derive(Default)]
     struct TestDesktopOutput {
         resized: Mutex<Option<(u32, u32)>>,
-        frames_in_place: Mutex<Vec<FrameInPlaceCall>>,
+        frames: Mutex<Vec<(u32, u32, u32, u32)>>,
         closed: Mutex<Vec<DisconnectReason>>,
         clipboard: Mutex<Vec<String>>,
         notices: Mutex<Vec<DesktopNotice>>,
@@ -875,9 +472,14 @@ mod tests {
         fn resized(&self, width: u32, height: u32) {
             *self.resized.lock().unwrap() = Some((width, height));
         }
-        fn frame(&self, _x: u32, _y: u32, _w: u32, _h: u32, _bgra: Vec<u8>) {}
+        fn frame(&self, x: u32, y: u32, w: u32, h: u32, bgra: Vec<u8>) {
+            assert_eq!(bgra.len(), (w * h * 4) as usize);
+            self.frames.lock().unwrap().push((x, y, w, h));
+        }
         fn frame_in_place(&self, x: u32, y: u32, w: u32, h: u32, address: u64, stride: u32) {
-            self.frames_in_place.lock().unwrap().push(FrameInPlaceCall { x, y, w, h, address, stride });
+            assert_ne!(address, 0);
+            assert!(stride >= w * 4);
+            self.frames.lock().unwrap().push((x, y, w, h));
         }
         fn clipboard(&self, text: String) {
             self.clipboard.lock().unwrap().push(text);
@@ -891,135 +493,203 @@ mod tests {
         }
     }
 
-    #[test]
-    fn desk_adapter_maps_session_end_to_disconnect_reason() {
-        let out = Arc::new(TestDesktopOutput::default());
-        let adapter = DeskAdapter(out.clone());
+    struct RecordingLocalDialer {
+        target_port: u16,
+        calls: Mutex<Vec<(String, u16, NewKeyPolicy)>>,
+    }
 
-        adapter.on_ended(SessionEnd::ScreenLocked("locked".into()));
-        adapter.on_ended(SessionEnd::Ended(Some("server closed".into())));
-        adapter.on_ended(SessionEnd::Ended(None));
-        adapter.on_closed(Some("vnc closed".into()));
-        adapter.on_closed(None);
+    impl RecordingLocalDialer {
+        fn new(target_port: u16) -> Arc<Self> {
+            Arc::new(Self { target_port, calls: Mutex::new(Vec::new()) })
+        }
+
+        fn calls(&self) -> Vec<(String, u16, NewKeyPolicy)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl Dialer for RecordingLocalDialer {
+        fn dial(&self, host: &Host, port: u16) -> Result<(Socket, NewKeyPolicy), CoreError> {
+            let policy = dialer::new_key_policy(host);
+            self.calls.lock().unwrap().push((host.address.clone(), port, policy));
+            let socket = Socket::connect_tcp(&format!("127.0.0.1:{}", self.target_port), Duration::from_secs(5))
+                .map_err(conn)?;
+            Ok((socket, policy))
+        }
+    }
+
+    #[test]
+    fn open_desktop_end_to_end_via_injected_dialer_and_fake_server() {
+        let server = FakeServer::start(0, 320, 200, None).unwrap();
+        let dir = TempDir::new("open-desktop-e2e");
+        let dialer = RecordingLocalDialer::new(server.port);
+        let core = Core::new_with_dialer(dir.path(), dialer.clone());
+
+        let host = Host {
+            id: new_host_id(),
+            name: "Workstation".into(),
+            address: "workstation.tail1234.ts.net".into(),
+            tailnet: true,
+            ssh_enabled: false,
+            ssh_port: 22,
+            ssh_user: String::new(),
+            desktop: DesktopKind::Vnc,
+            desktop_port: 5900,
+            desktop_user: String::new(),
+        };
+
+        let out = Arc::new(TestDesktopOutput::default());
+        let desktop = core
+            .open_desktop(host, None, None, 320, 200, PictureQuality::Adaptive, out.clone())
+            .unwrap();
 
         assert_eq!(
-            *out.closed.lock().unwrap(),
-            vec![
-                DisconnectReason::ScreenLocked { message: "locked".into() },
-                DisconnectReason::Ended { message: Some("server closed".into()) },
-                DisconnectReason::Ended { message: None },
-                DisconnectReason::Ended { message: Some("vnc closed".into()) },
-                DisconnectReason::Ended { message: None },
-            ]
+            dialer.calls(),
+            vec![("workstation.tail1234.ts.net".into(), 5900, NewKeyPolicy::PinSilently)]
         );
+
+        wait_until("resize", || *out.resized.lock().unwrap() == Some((320, 200)));
+        wait_until("frame", || {
+            out.frames.lock().unwrap().iter().any(|&(_, _, w, h)| w > 0 && h > 0)
+        });
+
+        desktop.pointer(42, 84, 1);
+        desktop.key(KEY_A, Some("a".into()), true);
+        desktop.key(KEY_A, Some("a".into()), false);
+        desktop.set_clipboard("hello core".into());
+
+        wait_until("pointer event", || {
+            server.events.lock().unwrap().contains(&Event::Pointer { x: 42, y: 84, buttons: 1 })
+        });
+        wait_until("key events", || {
+            let ev = server.events.lock().unwrap();
+            ev.contains(&Event::Key { keysym: 'a' as u32, down: true })
+                && ev.contains(&Event::Key { keysym: 'a' as u32, down: false })
+        });
+        wait_until("clipboard event", || {
+            server.events.lock().unwrap().contains(&Event::Clipboard("hello core".into()))
+        });
+        wait_until("clipboard echo", || {
+            *out.clipboard.lock().unwrap() == vec!["echo: hello core".to_string()]
+        });
+
+        desktop.close();
+        wait_until("closed", || !out.closed.lock().unwrap().is_empty());
+        let reasons = out.closed.lock().unwrap();
+        assert_eq!(reasons.len(), 1);
+        assert!(matches!(reasons[0], DisconnectReason::Ended { .. }), "expected Ended, got {:?}", reasons[0]);
     }
 
     #[test]
-    fn desk_adapter_frame_in_place_forwards_valid_tight_and_strided_rectangles() {
-        let out = Arc::new(TestDesktopOutput::default());
-        let adapter = DeskAdapter(out.clone());
+    fn open_desktop_rejects_desktop_kind_none_without_dialing() {
+        let dir = TempDir::new("desktop-none");
+        let dialer = RecordingLocalDialer::new(1);
+        let core = Core::new_with_dialer(dir.path(), dialer.clone());
 
-        // Tightly packed: 4x3 BGRA, stride == w * 4 == 16, exact len == 48.
-        let tight = [0xAAu8; 48];
-        adapter.on_frame_in_place(10, 20, 4, 3, &tight, 16);
+        let host = Host {
+            id: new_host_id(),
+            name: "Terminal Only".into(),
+            address: "192.168.1.10".into(),
+            tailnet: false,
+            ssh_enabled: true,
+            ssh_port: 22,
+            ssh_user: "alice".into(),
+            desktop: DesktopKind::None,
+            desktop_port: 0,
+            desktop_user: String::new(),
+        };
 
-        // Strided (stride > w * 4) with exact minimum length: (2 - 1) * 20 + 3 * 4 == 32.
-        let strided_exact = [0xBBu8; 32];
-        adapter.on_frame_in_place(5, 6, 3, 2, &strided_exact, 20);
+        let err = core
+            .open_desktop(host, None, None, 800, 600, PictureQuality::Adaptive, Arc::new(NoopDesktopOutput))
+            .err()
+            .expect("DesktopKind::None must fail");
+        assert!(
+            matches!(err, CoreError::Connection { ref message } if message.contains("no desktop")),
+            "expected connection error mentioning no desktop, got {err:?}"
+        );
+        assert!(dialer.calls().is_empty(), "must not dial when DesktopKind::None");
+    }
 
-        // Single row with stride > w * 4 only requires w * 4 bytes.
-        let single_row = [0xCCu8; 12];
-        adapter.on_frame_in_place(1, 2, 3, 1, &single_row, 64);
+    #[test]
+    fn tofu_trust_pinning_flow_via_core_trust() {
+        let dir = TempDir::new("tofu-trust");
+        let core = Core::new(dir.as_str());
+        let endpoint = "vnc:192.168.1.50:5900";
+        let fp1 = "AA:BB:CC:DD";
+        let fp2 = "11:22:33:44";
 
-        // Slice into a larger framebuffer (bgra.len() > required_len).
-        let larger = [0xDDu8; 100];
-        adapter.on_frame_in_place(7, 8, 2, 2, &larger[12..], 32);
+        // 1. Unknown endpoint under AskFirst returns UnknownIdentity.
+        let err: CoreError = core
+            .trust_store()
+            .check(endpoint, fp1, NewKeyPolicy::AskFirst)
+            .unwrap_err()
+            .into();
+        assert!(matches!(
+            err,
+            CoreError::UnknownIdentity { ref endpoint, ref fingerprint }
+            if endpoint == "vnc:192.168.1.50:5900" && fingerprint == fp1
+        ));
 
+        // 2. Approving via Core::trust pins it on disk and subsequent checks match.
+        core.trust(endpoint.into(), fp1.into()).unwrap();
         assert_eq!(
-            *out.frames_in_place.lock().unwrap(),
-            vec![
-                FrameInPlaceCall { x: 10, y: 20, w: 4, h: 3, address: tight.as_ptr() as u64, stride: 16 },
-                FrameInPlaceCall { x: 5, y: 6, w: 3, h: 2, address: strided_exact.as_ptr() as u64, stride: 20 },
-                FrameInPlaceCall { x: 1, y: 2, w: 3, h: 1, address: single_row.as_ptr() as u64, stride: 64 },
-                FrameInPlaceCall { x: 7, y: 8, w: 2, h: 2, address: larger[12..].as_ptr() as u64, stride: 32 },
-            ]
+            core.trust_store().check(endpoint, fp1, NewKeyPolicy::AskFirst).unwrap(),
+            TrustOutcome::Matched
         );
-    }
 
-    #[test]
-    fn desk_adapter_frame_in_place_ignores_empty_rectangles() {
-        let out = Arc::new(TestDesktopOutput::default());
-        let adapter = DeskAdapter(out.clone());
-        let buf = [0u8; 64];
+        // 3. Reloading Core from the same directory preserves the pin.
+        let reloaded = Core::new(dir.as_str());
+        assert_eq!(
+            reloaded.trust_store().check(endpoint, fp1, NewKeyPolicy::AskFirst).unwrap(),
+            TrustOutcome::Matched
+        );
 
-        adapter.on_frame_in_place(0, 0, 0, 4, &buf, 16);
-        adapter.on_frame_in_place(0, 0, 4, 0, &buf, 16);
-        adapter.on_frame_in_place(0, 0, 0, 0, &[], 0);
+        // 4. Presenting a different fingerprint yields IdentityChanged.
+        let changed: CoreError = reloaded
+            .trust_store()
+            .check(endpoint, fp2, NewKeyPolicy::AskFirst)
+            .unwrap_err()
+            .into();
+        assert!(matches!(
+            changed,
+            CoreError::IdentityChanged { ref endpoint, ref pinned, ref presented }
+            if endpoint == "vnc:192.168.1.50:5900" && pinned == fp1 && presented == fp2
+        ));
 
-        assert!(out.frames_in_place.lock().unwrap().is_empty());
-    }
+        // 5. Re-approving via Core::trust updates the pin.
+        reloaded.trust(endpoint.into(), fp2.into()).unwrap();
+        assert_eq!(
+            reloaded.trust_store().check(endpoint, fp2, NewKeyPolicy::AskFirst).unwrap(),
+            TrustOutcome::Matched
+        );
 
-    #[test]
-    fn desk_adapter_frame_in_place_rejects_invalid_stride() {
-        let out = Arc::new(TestDesktopOutput::default());
-        let adapter = DeskAdapter(out.clone());
-        let buf = [0u8; 128];
-
-        // stride < w * 4 (15 < 16)
-        adapter.on_frame_in_place(0, 0, 4, 2, &buf, 15);
-        // stride == 0 with non-empty rectangle
-        adapter.on_frame_in_place(0, 0, 1, 1, &buf, 0);
-        // stride > u32::MAX (on 64-bit targets)
-        #[cfg(target_pointer_width = "64")]
-        adapter.on_frame_in_place(0, 0, 1, 1, &buf, (u32::MAX as usize) + 1);
-
-        assert!(out.frames_in_place.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn desk_adapter_frame_in_place_rejects_short_buffer() {
-        let out = Arc::new(TestDesktopOutput::default());
-        let adapter = DeskAdapter(out.clone());
-
-        // Tightly packed, 1 byte short (needs 32).
-        let short_tight = [0u8; 31];
-        adapter.on_frame_in_place(0, 0, 4, 2, &short_tight, 16);
-
-        // Strided, 1 byte short: (2 - 1) * 20 + 3 * 4 == 32, buffer is 31.
-        let short_strided = [0u8; 31];
-        adapter.on_frame_in_place(0, 0, 3, 2, &short_strided, 20);
-
-        // Empty slice for non-empty rectangle.
-        adapter.on_frame_in_place(0, 0, 1, 1, &[], 4);
-
-        assert!(out.frames_in_place.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn desk_adapter_frame_in_place_rejects_arithmetic_overflow() {
-        let out = Arc::new(TestDesktopOutput::default());
-        let adapter = DeskAdapter(out.clone());
-        let buf = [0u8; 64];
-
-        // w * 4 overflows u32 and exceeds stride.
-        adapter.on_frame_in_place(0, 0, u32::MAX, 1, &buf, u32::MAX as usize);
-        adapter.on_frame_in_place(0, 0, (u32::MAX / 4) + 1, 1, &buf, u32::MAX as usize);
-
-        // (h - 1) * stride overflows usize.
-        adapter.on_frame_in_place(0, 0, 1, u32::MAX, &buf, usize::MAX);
-        adapter.on_frame_in_place(0, 0, 1, 2, &buf, usize::MAX);
-
-        // Large valid-typed h and stride whose required length exceeds buffer (and overflows 32-bit usize).
-        adapter.on_frame_in_place(0, 0, 1, u32::MAX, &buf, u32::MAX as usize);
-
-        assert!(out.frames_in_place.lock().unwrap().is_empty());
+        // 6. Tailscale-authenticated endpoints pin silently on first sight, then detect changes.
+        let ts_endpoint = "ssh:box.tail1234.ts.net:22";
+        assert_eq!(
+            reloaded.trust_store().check(ts_endpoint, fp1, NewKeyPolicy::PinSilently).unwrap(),
+            TrustOutcome::NewlyPinned
+        );
+        assert_eq!(
+            reloaded.trust_store().check(ts_endpoint, fp1, NewKeyPolicy::PinSilently).unwrap(),
+            TrustOutcome::Matched
+        );
+        let ts_changed: CoreError = reloaded
+            .trust_store()
+            .check(ts_endpoint, fp2, NewKeyPolicy::PinSilently)
+            .unwrap_err()
+            .into();
+        assert!(matches!(
+            ts_changed,
+            CoreError::IdentityChanged { ref endpoint, ref pinned, ref presented }
+            if endpoint == ts_endpoint && pinned == fp1 && presented == fp2
+        ));
     }
 
     #[test]
     fn fake_server_close_reports_ended_disconnect_reason() {
-        let srv = rz_vnc::fake_server::FakeServer::start(0, 320, 200, None).unwrap();
-        let dir = std::env::temp_dir().join(format!("rz-core-test-{}", uuid::Uuid::new_v4()));
-        let core = Core::new(dir.to_string_lossy().into_owned());
+        let srv = FakeServer::start(0, 320, 200, None).unwrap();
+        let dir = TempDir::new("close-reason");
+        let core = Core::new(dir.as_str());
         let host = Host {
             id: new_host_id(),
             name: "test".into(),
@@ -1037,24 +707,15 @@ mod tests {
             .open_desktop(host, None, None, 320, 200, PictureQuality::Adaptive, out.clone())
             .unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while out.resized.lock().unwrap().is_none() {
-            assert!(Instant::now() < deadline, "timed out waiting for resize");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_until("resize", || out.resized.lock().unwrap().is_some());
 
         desktop.close();
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while out.closed.lock().unwrap().is_empty() {
-            assert!(Instant::now() < deadline, "timed out waiting for closed");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_until("closed", || !out.closed.lock().unwrap().is_empty());
 
         let reasons = out.closed.lock().unwrap();
         assert_eq!(reasons.len(), 1);
         assert!(matches!(reasons[0], DisconnectReason::Ended { .. }), "expected Ended, got {:?}", reasons[0]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     struct NoopDesktopOutput;
@@ -1100,16 +761,25 @@ mod tests {
     #[test]
     fn core_remote_os_without_tailnet_uses_protocol_and_desktop_user() {
         let (core, dir) = temp_core("remote-os");
-        assert_eq!(core.remote_os(Host { desktop: DesktopKind::Rdp, desktop_user: "alice".into(), ..mac("r") }), RemoteOs::Linux);
-        assert_eq!(core.remote_os(Host { desktop: DesktopKind::Vnc, desktop_user: String::new(), ..mac("v1") }), RemoteOs::Linux);
-        assert_eq!(core.remote_os(Host { desktop: DesktopKind::Vnc, desktop_user: "alice".into(), ..mac("v2") }), RemoteOs::Mac);
+        assert_eq!(
+            core.remote_os(Host { desktop: DesktopKind::Rdp, desktop_user: "alice".into(), ..mac("r") }),
+            RemoteOs::Linux
+        );
+        assert_eq!(
+            core.remote_os(Host { desktop: DesktopKind::Vnc, desktop_user: String::new(), ..mac("v1") }),
+            RemoteOs::Linux
+        );
+        assert_eq!(
+            core.remote_os(Host { desktop: DesktopKind::Vnc, desktop_user: "alice".into(), ..mac("v2") }),
+            RemoteOs::Mac
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn open_desktop_against_fake_vnc_reports_capabilities() {
         let (core, dir) = temp_core("desktop-caps");
-        let server = rz_vnc::fake_server::FakeServer::start(0, 640, 480, None).unwrap();
+        let server = FakeServer::start(0, 640, 480, None).unwrap();
         let linux_host = Host {
             id: "vnc-lin".into(),
             name: "Linux VNC".into(),
@@ -1172,7 +842,7 @@ mod tests {
 
     #[test]
     fn desktop_side_channel_methods_run_expected_commands() {
-        let server = rz_vnc::fake_server::FakeServer::start(0, 640, 480, None).unwrap();
+        let server = FakeServer::start(0, 640, 480, None).unwrap();
         let socket = Socket::connect_tcp(&format!("127.0.0.1:{}", server.port), Duration::from_secs(5)).unwrap();
         let creds = rz_vnc::Credentials { username: String::new(), password: String::new() };
         let sink = Arc::new(DeskAdapter(Arc::new(NoopDesktopOutput)));
@@ -1185,15 +855,12 @@ mod tests {
             caps,
             Some(ok_sc.clone()),
             Arc::new(NoopDesktopOutput),
-            mac_clipboard::Timings::default(),
+            Timings::default(),
         );
         assert_eq!(desktop.capabilities(), caps);
         assert_eq!(desktop.mac_major_version(), Some(26));
         assert!(desktop.open_app_grid());
-        assert_eq!(
-            ok_sc.commands(),
-            vec![remote::MAC_VERSION_COMMAND, remote::OPEN_APP_GRID_COMMAND]
-        );
+        assert_eq!(ok_sc.commands(), vec![remote::MAC_VERSION_COMMAND, remote::OPEN_APP_GRID_COMMAND]);
         desktop.close();
 
         let socket = Socket::connect_tcp(&format!("127.0.0.1:{}", server.port), Duration::from_secs(5)).unwrap();
@@ -1205,14 +872,11 @@ mod tests {
             caps,
             Some(err_sc.clone()),
             Arc::new(NoopDesktopOutput),
-            mac_clipboard::Timings::default(),
+            Timings::default(),
         );
         assert_eq!(desktop.mac_major_version(), None);
         assert!(!desktop.open_app_grid());
-        assert_eq!(
-            err_sc.commands(),
-            vec![remote::MAC_VERSION_COMMAND, remote::OPEN_APP_GRID_COMMAND]
-        );
+        assert_eq!(err_sc.commands(), vec![remote::MAC_VERSION_COMMAND, remote::OPEN_APP_GRID_COMMAND]);
         desktop.close();
     }
 
@@ -1364,180 +1028,7 @@ mod tests {
         assert!(core.hosts().is_empty());
     }
 
-    #[test]
-    fn from_trust_error_maps_all_variants() {
-        let unknown = CoreError::from(TrustError::Unknown {
-            endpoint: "ssh:host:22".into(),
-            fingerprint: "AA:BB".into(),
-        });
-        assert!(matches!(
-            unknown,
-            CoreError::UnknownIdentity { ref endpoint, ref fingerprint }
-            if endpoint == "ssh:host:22" && fingerprint == "AA:BB"
-        ));
-
-        let changed = CoreError::from(TrustError::Changed {
-            endpoint: "rdp:host:3389".into(),
-            pinned: "AA:BB".into(),
-            presented: "CC:DD".into(),
-        });
-        assert!(matches!(
-            changed,
-            CoreError::IdentityChanged { ref endpoint, ref pinned, ref presented }
-            if endpoint == "rdp:host:3389" && pinned == "AA:BB" && presented == "CC:DD"
-        ));
-
-        let storage = CoreError::from(TrustError::Storage("disk full".into()));
-        assert!(matches!(
-            storage,
-            CoreError::Connection { ref message } if message == "disk full"
-        ));
-    }
-
-    #[test]
-    fn from_ssh_error_maps_all_variants() {
-        let unknown = CoreError::from(rz_ssh::SshError::Trust(TrustError::Unknown {
-            endpoint: "ssh:box:22".into(),
-            fingerprint: "11:22".into(),
-        }));
-        assert!(matches!(
-            unknown,
-            CoreError::UnknownIdentity { ref endpoint, ref fingerprint }
-            if endpoint == "ssh:box:22" && fingerprint == "11:22"
-        ));
-
-        let changed = CoreError::from(rz_ssh::SshError::Trust(TrustError::Changed {
-            endpoint: "ssh:box:22".into(),
-            pinned: "11:22".into(),
-            presented: "33:44".into(),
-        }));
-        assert!(matches!(
-            changed,
-            CoreError::IdentityChanged { ref endpoint, ref pinned, ref presented }
-            if endpoint == "ssh:box:22" && pinned == "11:22" && presented == "33:44"
-        ));
-
-        let storage = CoreError::from(rz_ssh::SshError::Trust(TrustError::Storage("readonly".into())));
-        assert!(matches!(
-            storage,
-            CoreError::Connection { ref message } if message == "readonly"
-        ));
-
-        let auth = CoreError::from(rz_ssh::SshError::AuthFailed("alice".into()));
-        assert!(matches!(
-            auth,
-            CoreError::AuthFailed { ref message } if message.contains("alice")
-        ));
-
-        let other = CoreError::from(rz_ssh::SshError::Other("connection reset".into()));
-        assert!(matches!(
-            other,
-            CoreError::Connection { ref message } if message == "connection reset"
-        ));
-    }
-
-    #[test]
-    fn from_vnc_error_maps_all_variants() {
-        let unknown = CoreError::from(rz_vnc::VncError::Trust(TrustError::Unknown {
-            endpoint: "vnc:pi:5900".into(),
-            fingerprint: "AA".into(),
-        }));
-        assert!(matches!(
-            unknown,
-            CoreError::UnknownIdentity { ref endpoint, ref fingerprint }
-            if endpoint == "vnc:pi:5900" && fingerprint == "AA"
-        ));
-
-        let changed = CoreError::from(rz_vnc::VncError::Trust(TrustError::Changed {
-            endpoint: "vnc:pi:5900".into(),
-            pinned: "AA".into(),
-            presented: "BB".into(),
-        }));
-        assert!(matches!(
-            changed,
-            CoreError::IdentityChanged { ref endpoint, ref pinned, ref presented }
-            if endpoint == "vnc:pi:5900" && pinned == "AA" && presented == "BB"
-        ));
-
-        let auth = CoreError::from(rz_vnc::VncError::AuthFailed("wrong password".into()));
-        assert!(matches!(
-            auth,
-            CoreError::AuthFailed { ref message } if message == "wrong password"
-        ));
-
-        let io_err = CoreError::from(rz_vnc::VncError::Io(io::Error::other("eof")));
-        assert!(matches!(
-            io_err,
-            CoreError::Connection { ref message } if message.contains("eof")
-        ));
-
-        let refused = CoreError::from(rz_vnc::VncError::Refused("screen locked".into()));
-        assert!(matches!(
-            refused,
-            CoreError::Connection { ref message } if message.contains("screen locked")
-        ));
-
-        let unsupported = CoreError::from(rz_vnc::VncError::UnsupportedSecurity(vec![99]));
-        assert!(matches!(
-            unsupported,
-            CoreError::Connection { ref message } if message.contains("99")
-        ));
-
-        let proto = CoreError::from(rz_vnc::VncError::Protocol("bad header".into()));
-        assert!(matches!(
-            proto,
-            CoreError::Connection { ref message } if message.contains("bad header")
-        ));
-    }
-
-    #[test]
-    fn from_rdp_error_maps_all_variants() {
-        let unknown = CoreError::from(rz_rdp::RdpError::Trust(TrustError::Unknown {
-            endpoint: "rdp:gnome:3389".into(),
-            fingerprint: "FF".into(),
-        }));
-        assert!(matches!(
-            unknown,
-            CoreError::UnknownIdentity { ref endpoint, ref fingerprint }
-            if endpoint == "rdp:gnome:3389" && fingerprint == "FF"
-        ));
-
-        let changed = CoreError::from(rz_rdp::RdpError::Trust(TrustError::Changed {
-            endpoint: "rdp:gnome:3389".into(),
-            pinned: "FF".into(),
-            presented: "00".into(),
-        }));
-        assert!(matches!(
-            changed,
-            CoreError::IdentityChanged { ref endpoint, ref pinned, ref presented }
-            if endpoint == "rdp:gnome:3389" && pinned == "FF" && presented == "00"
-        ));
-
-        let auth = CoreError::from(rz_rdp::RdpError::AuthFailed("invalid credentials".into()));
-        assert!(matches!(
-            auth,
-            CoreError::AuthFailed { ref message } if message == "invalid credentials"
-        ));
-
-        let io_err = CoreError::from(rz_rdp::RdpError::Io(io::Error::other("broken pipe")));
-        assert!(matches!(
-            io_err,
-            CoreError::Connection { ref message } if message.contains("broken pipe")
-        ));
-
-        let other = CoreError::from(rz_rdp::RdpError::Other("nla failed".into()));
-        assert!(matches!(
-            other,
-            CoreError::Connection { ref message } if message == "nla failed"
-        ));
-    }
-
     // ---------------------------------------------------------- Mac clipboard over SSH (#17)
-
-    use mac_clipboard::{PBPASTE_COMMAND, Timings, base64, pbcopy_command};
-    use rz_common::keymap::hid_to_keysym;
-    use rz_vnc::fake_server::{Event, FakeServer};
-    use std::sync::Condvar;
 
     const CMD: u16 = 0xE3;
     const CTRL: u16 = 0xE0;
@@ -1595,7 +1086,10 @@ mod tests {
     }
 
     fn timings(paste_wait_ms: u64, copy_pull_delay_ms: u64) -> Timings {
-        Timings { paste_wait: Duration::from_millis(paste_wait_ms), copy_pull_delay: Duration::from_millis(copy_pull_delay_ms) }
+        Timings {
+            paste_wait: Duration::from_millis(paste_wait_ms),
+            copy_pull_delay: Duration::from_millis(copy_pull_delay_ms),
+        }
     }
 
     /// A desktop over VNC to `server`, with an injected side channel and output.
@@ -1731,6 +1225,7 @@ mod tests {
             assert_eq!(sc.commands(), vec![PBPASTE_COMMAND]);
             assert_eq!(*out.clipboard.lock().unwrap(), vec!["from the mac".to_string()]);
             // The copy itself reached the Mac at once.
+            wait_until("copy keys", || keys(&server).len() == 2);
             assert_eq!(keys(&server).len(), 2);
             desktop.close();
         }
