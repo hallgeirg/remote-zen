@@ -299,9 +299,21 @@ pub trait FrameSink: Send + Sync {
     /// New pixels for a rectangle: BGRA, tightly packed (`w * 4` bytes per row).
     fn on_frame(&self, x: u32, y: u32, w: u32, h: u32, bgra: Vec<u8>);
     /// New pixels for a rectangle, read in place: `bgra` starts at the rectangle's
-    /// top-left pixel, rows are `stride` bytes apart, and it is only valid during the
-    /// call. Spares a copy of every picture (at 4K a moving window is ~20 MB a
-    /// picture). By default copies and calls [`Self::on_frame`].
+    /// top-left pixel, rows are `stride` bytes apart. Spares a copy of every picture
+    /// (at 4K a moving window is ~20 MB a picture). By default copies and calls
+    /// [`Self::on_frame`].
+    ///
+    /// # Safety contract
+    ///
+    /// Callers and FFI adapters rely on the following invariants:
+    /// - **Synchronous lifetime:** `bgra` (and any raw pointer derived from it) is
+    ///   valid only for the duration of the call; receivers must copy pixels before
+    ///   returning and must never retain the pointer.
+    /// - **Pixel format:** 4 bytes per pixel (BGRA).
+    /// - **Dimensions:** `w > 0 && h > 0`.
+    /// - **Stride:** `stride >= w * 4` and `stride <= u32::MAX`.
+    /// - **Buffer length:** `bgra.len() >= (h - 1) * stride + w * 4` (computed
+    ///   without arithmetic overflow).
     fn on_frame_in_place(&self, x: u32, y: u32, w: u32, h: u32, bgra: &[u8], stride: usize) {
         let row = w as usize * 4;
         let mut px = Vec::with_capacity(row * h as usize);
