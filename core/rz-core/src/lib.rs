@@ -2,6 +2,7 @@
 //! tailnet node, the trust store, and terminal/desktop sessions. Exposed to
 //! Swift (and later other languages) through UniFFI.
 
+mod desktop;
 mod hosts;
 
 use rz_common::{NewKeyPolicy, Socket, TrustError, TrustStore};
@@ -15,6 +16,7 @@ uniffi::setup_scaffolding!();
 mod mac_clipboard;
 mod remote;
 mod tailnet_view;
+pub use desktop::Desktop;
 pub use mac_clipboard::DesktopNotice;
 pub use remote::{ClipboardRoute, RemoteOs, SessionCapabilities, SshLogin, resolve_ssh_login};
 pub use tailnet_view::{LocalDevice, TailnetView, peer_matches_host};
@@ -518,15 +520,14 @@ impl Core {
         let (socket, policy) = self.dial(&host, host.desktop_port)?;
         let sink = Arc::new(DeskAdapter(view.clone()));
         let password = password.unwrap_or_default();
-        match host.desktop {
-            DesktopKind::None => Err(conn("this host has no desktop set up")),
+        let backend: Arc<dyn desktop::DesktopBackend> = match host.desktop {
+            DesktopKind::None => return Err(conn("this host has no desktop set up")),
             DesktopKind::Vnc => {
                 let creds = rz_vnc::Credentials { username: host.desktop_user.clone(), password };
                 // Encrypted logins (VeNCrypt, e.g. wayvnc on a Raspberry Pi) pin the server's certificate.
                 let pin = rz_vnc::TlsPin { host: host.address.clone(), port: host.desktop_port, policy, store: self.trust.clone() };
                 let s = rz_vnc::VncSession::connect_with(socket, &creds, Some(&pin), quality.into(), sink)?;
-                let capabilities = remote::session_capabilities(remote_os, DesktopKind::Vnc, s.info.apple);
-                Ok(Arc::new(Desktop::new(DesktopInner::Vnc(s), capabilities, side_channel, view, mac_clipboard::Timings::default())))
+                Arc::new(desktop::VncBackend::new(s))
             }
             DesktopKind::Rdp => {
                 let opts = rz_rdp::RdpOptions {
@@ -540,10 +541,11 @@ impl Core {
                     policy,
                 };
                 let s = rz_rdp::connect(socket, opts, self.trust.clone(), sink)?;
-                let capabilities = remote::session_capabilities(remote_os, DesktopKind::Rdp, false);
-                Ok(Arc::new(Desktop::new(DesktopInner::Rdp(s), capabilities, side_channel, view, mac_clipboard::Timings::default())))
+                Arc::new(desktop::RdpBackend::new(s))
             }
-        }
+        };
+        let capabilities = remote::session_capabilities(remote_os, host.desktop, backend.is_mac());
+        Ok(Arc::new(Desktop::new(backend, capabilities, side_channel, view, mac_clipboard::Timings::default())))
     }
 }
 
@@ -722,137 +724,6 @@ impl Terminal {
         let items = paths.iter().map(|p| upload_item(std::path::Path::new(p))).collect::<Result<Vec<_>, _>>().map_err(conn)?;
         let (folder, _) = self.s.upload(items, &|sent, total| progress.progress(sent, total))?;
         Ok(folder)
-    }
-}
-
-enum DesktopInner {
-    Vnc(rz_vnc::VncSession),
-    Rdp(rz_rdp::RdpSession),
-}
-
-impl mac_clipboard::KeySink for DesktopInner {
-    fn key(&self, hid_usage: u16, text: Option<String>, down: bool) {
-        match self {
-            DesktopInner::Vnc(s) => {
-                let _ = s.key(hid_usage, text.as_deref(), down);
-            }
-            DesktopInner::Rdp(s) => s.key(hid_usage, text, down),
-        }
-    }
-}
-
-#[derive(uniffi::Object)]
-pub struct Desktop {
-    inner: Arc<DesktopInner>,
-    capabilities: SessionCapabilities,
-    side_channel: Option<Arc<dyn remote::SideChannel>>,
-    /// Set when the clipboard goes over SSH (a Mac over VNC).
-    mac_clipboard: Option<Arc<mac_clipboard::MacClipboard>>,
-}
-
-impl Desktop {
-    fn new(
-        inner: DesktopInner,
-        capabilities: SessionCapabilities,
-        side_channel: Option<Arc<dyn remote::SideChannel>>,
-        output: Arc<dyn DesktopOutput>,
-        timings: mac_clipboard::Timings,
-    ) -> Self {
-        let inner = Arc::new(inner);
-        let mac_clipboard = (capabilities.clipboard == ClipboardRoute::MacOverSsh)
-            .then(|| mac_clipboard::MacClipboard::new(side_channel.clone(), inner.clone(), output, timings));
-        Self { inner, capabilities, side_channel, mac_clipboard }
-    }
-
-    #[cfg(test)]
-    fn with_side_channel(
-        inner: DesktopInner,
-        capabilities: SessionCapabilities,
-        side_channel: Option<Arc<dyn remote::SideChannel>>,
-        output: Arc<dyn DesktopOutput>,
-        timings: mac_clipboard::Timings,
-    ) -> Self {
-        Self::new(inner, capabilities, side_channel, output, timings)
-    }
-}
-
-#[uniffi::export]
-impl Desktop {
-    /// Pointer position in remote pixels; `buttons` per rz_common::buttons (1 left, 2 middle, 4 right, 8/16 wheel).
-    pub fn pointer(&self, x: u16, y: u16, buttons: u8) {
-        match self.inner.as_ref() {
-            DesktopInner::Vnc(s) => {
-                let _ = s.pointer(x, y, buttons);
-            }
-            DesktopInner::Rdp(s) => s.pointer(x, y, buttons),
-        }
-    }
-    /// A key as a USB HID usage, with the text it types on the local layout.
-    /// On a Mac over VNC, a paste waits (up to 3 s) for text sent with
-    /// `set_clipboard`, and a copy or cut brings the Mac's clipboard back.
-    pub fn key(&self, hid_usage: u16, text: Option<String>, down: bool) {
-        match &self.mac_clipboard {
-            Some(mc) => mc.key(hid_usage, text, down),
-            None => mac_clipboard::KeySink::key(self.inner.as_ref(), hid_usage, text, down),
-        }
-    }
-    pub fn type_text(&self, text: String) {
-        match self.inner.as_ref() {
-            DesktopInner::Vnc(s) => {
-                let _ = s.type_text(&text);
-            }
-            DesktopInner::Rdp(s) => s.type_text(text),
-        }
-    }
-    /// Text copied on this device, for pasting on the remote desktop. On a Mac
-    /// over VNC it goes over SSH in the background; returns at once.
-    pub fn set_clipboard(&self, text: String) {
-        if let Some(mc) = &self.mac_clipboard {
-            mc.set_clipboard(text);
-            return;
-        }
-        match self.inner.as_ref() {
-            DesktopInner::Vnc(s) => {
-                let _ = s.set_clipboard(&text);
-            }
-            DesktopInner::Rdp(s) => s.set_clipboard(text),
-        }
-    }
-    pub fn resize(&self, width: u32, height: u32) {
-        if let DesktopInner::Rdp(s) = self.inner.as_ref() {
-            s.resize(width, height)
-        }
-    }
-    /// Capabilities of this connected desktop session.
-    pub fn capabilities(&self) -> SessionCapabilities {
-        self.capabilities
-    }
-    /// Reads the remote Mac's major macOS version over SSH (blocking; call from a background task).
-    pub fn mac_major_version(&self) -> Option<u32> {
-        remote::read_mac_major_version(self.capabilities.remote_os, self.side_channel.as_deref())
-    }
-    /// Opens Apps (macOS 26+) or Launchpad over SSH (blocking; call from a background task).
-    /// Returns `false` when the client should fall back to Spotlight.
-    pub fn open_app_grid(&self) -> bool {
-        remote::open_app_grid_via_side_channel(self.capabilities.remote_os, self.side_channel.as_deref())
-    }
-    /// Picture quality on a Mac (others: nothing changes).
-    pub fn set_quality(&self, quality: PictureQuality) {
-        if let DesktopInner::Vnc(s) = self.inner.as_ref() {
-            let _ = s.set_quality(quality.into());
-        }
-    }
-    /// Shows one of a Mac's displays (an id from `DesktopOutput::displays`), or all (None).
-    pub fn set_display(&self, id: Option<u32>) {
-        if let DesktopInner::Vnc(s) = self.inner.as_ref() {
-            let _ = s.set_display(id);
-        }
-    }
-    pub fn close(&self) {
-        match self.inner.as_ref() {
-            DesktopInner::Vnc(s) => s.close(),
-            DesktopInner::Rdp(s) => s.close(),
-        }
     }
 }
 
@@ -1150,7 +1021,13 @@ mod tests {
 
         let ok_sc = RecordingSideChannel::ok("26.1\n");
         let caps = remote::session_capabilities(RemoteOs::Mac, DesktopKind::Vnc, true);
-        let desktop = Desktop::with_side_channel(DesktopInner::Vnc(vnc), caps, Some(ok_sc.clone()), Arc::new(NoopDesktopOutput), mac_clipboard::Timings::default());
+        let desktop = Desktop::new(
+            Arc::new(desktop::VncBackend::new(vnc)),
+            caps,
+            Some(ok_sc.clone()),
+            Arc::new(NoopDesktopOutput),
+            mac_clipboard::Timings::default(),
+        );
         assert_eq!(desktop.capabilities(), caps);
         assert_eq!(desktop.mac_major_version(), Some(26));
         assert!(desktop.open_app_grid());
@@ -1164,7 +1041,13 @@ mod tests {
         let sink = Arc::new(DeskAdapter(Arc::new(NoopDesktopOutput)));
         let vnc = rz_vnc::VncSession::connect_with(socket, &creds, None, rz_vnc::Quality::Adaptive, sink).unwrap();
         let err_sc = RecordingSideChannel::err("remote login disabled");
-        let desktop = Desktop::with_side_channel(DesktopInner::Vnc(vnc), caps, Some(err_sc.clone()), Arc::new(NoopDesktopOutput), mac_clipboard::Timings::default());
+        let desktop = Desktop::new(
+            Arc::new(desktop::VncBackend::new(vnc)),
+            caps,
+            Some(err_sc.clone()),
+            Arc::new(NoopDesktopOutput),
+            mac_clipboard::Timings::default(),
+        );
         assert_eq!(desktop.mac_major_version(), None);
         assert!(!desktop.open_app_grid());
         assert_eq!(
@@ -1568,7 +1451,7 @@ mod tests {
         let creds = rz_vnc::Credentials { username: String::new(), password: String::new() };
         let sink = Arc::new(DeskAdapter(out.clone()));
         let vnc = rz_vnc::VncSession::connect_with(socket, &creds, None, rz_vnc::Quality::Adaptive, sink).unwrap();
-        Desktop::with_side_channel(DesktopInner::Vnc(vnc), caps, side_channel, out, timings)
+        Desktop::new(Arc::new(desktop::VncBackend::new(vnc)), caps, side_channel, out, timings)
     }
 
     fn wait_until(what: &str, ok: impl Fn() -> bool) {
