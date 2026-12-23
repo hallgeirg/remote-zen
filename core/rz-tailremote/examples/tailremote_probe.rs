@@ -225,7 +225,11 @@ fn main() -> Result<()> {
         }
         times.sort();
         let at = |share: usize| times.get(times.len() * share / 100).copied().unwrap_or_default();
-        println!("key to pixels: {} of {lag}, median {:?}, 90 % within {:?}, worst {:?}", times.len(), at(50), at(90), times.last());
+        let slow = times.iter().filter(|t| **t > Duration::from_millis(500)).count();
+        println!(
+            "key to pixels: {} of {lag}, median {:?}, 90 % within {:?}, worst {:?}, {slow} over 500 ms",
+            times.len(), at(50), at(90), times.last()
+        );
     }
     let before = sink.screen.lock().unwrap().pictures;
     let since = Instant::now();
