@@ -165,6 +165,9 @@ extern "C" fn on_output(refcon: *mut c_void, _: *mut c_void, status: OSStatus, _
     }
 }
 
+/// Gets a picture: width, height, BGRA and bytes per row.
+type ShowPicture<'a> = dyn FnMut(u32, u32, &[u8], usize) + 'a;
+
 pub struct VtDecoder {
     /// What VideoToolbox hands back: `PIXEL_420F` or `PIXEL_BGRA`.
     output: u32,
@@ -179,7 +182,7 @@ pub struct VtDecoder {
 unsafe impl Send for VtDecoder {}
 
 impl VtDecoder {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::with_output(PIXEL_420F)
     }
 
@@ -241,9 +244,9 @@ impl VtDecoder {
         unsafe { read_planes(picture.0) }
     }
 
-    /// Decodes one access unit and lends the picture to `show`: width, height, BGRA
-    /// and bytes per row. Without `show` it is only decoded, for the ones after it.
-    pub fn decode_bgra(&mut self, data: &[u8], show: Option<&mut dyn FnMut(u32, u32, &[u8], usize)>) -> DecoderResult<()> {
+    /// Decodes one access unit and lends the picture to `show`. Without `show` it
+    /// is only decoded, for the ones after it.
+    pub fn decode_bgra(&mut self, data: &[u8], show: Option<&mut ShowPicture<'_>>) -> DecoderResult<()> {
         let picture = self.decode_picture(data)?;
         let Some(show) = show else { return Ok(()) };
         let pb = picture.0;
@@ -457,25 +460,47 @@ mod tests {
         assert_eq!(nal_units(&avc), vec![&[0x67, 1][..], &[0x68][..]]);
     }
 
-    /// Through VideoToolbox: gray, then red and green over blue and white, in BT.709.
-    /// The second picture is coded as the difference from the first.
-    #[test]
-    fn decodes_to_bgra() {
+    /// Two access units, 100x52 in BT.709: gray, then red and green over blue and
+    /// white, coded as the difference from the first.
+    fn two_pictures() -> [Vec<u8>; 2] {
         let nals = nal_units(include_bytes!("../testdata/two-pictures.h264"));
         let (second, first) = nals.split_last().unwrap();
-        let access_unit = |nals: &[&[u8]]| nals.iter().flat_map(|n| [&[0, 0, 0, 1], *n].concat()).collect::<Vec<u8>>();
-        let mut decoder = VtDecoder::new_bgra();
-        decoder.decode_bgra(&access_unit(first), None).unwrap();
+        [first, &[*second]].map(|nals| nals.iter().flat_map(|n| [&[0, 0, 0, 1], *n].concat()).collect())
+    }
 
+    /// The middle of each quarter of the picture.
+    const SPOTS: [(usize, usize); 4] = [(25, 13), (75, 13), (25, 39), (75, 39)];
+
+    fn assert_close(got: &[[u8; 3]], want: [[u8; 3]; 4]) {
+        assert_eq!(got.len(), 4);
+        assert!(got.iter().flatten().zip(want.iter().flatten()).all(|(a, b)| a.abs_diff(*b) < 12), "{got:?}, not {want:?}");
+    }
+
+    #[test]
+    fn decodes_to_bgra() {
+        let [first, second] = two_pictures();
+        let mut decoder = VtDecoder::new_bgra();
+        decoder.decode_bgra(&first, None).unwrap();
         let mut shown = vec![];
         let mut show = |w: u32, h: u32, bgra: &[u8], stride: usize| {
             assert_eq!((w, h), (100, 52));
-            shown = [(25, 13), (75, 13), (25, 39), (75, 39)].map(|(x, y)| <[u8; 3]>::try_from(&bgra[y * stride + x * 4..][..3]).unwrap()).to_vec();
+            shown = SPOTS.map(|(x, y)| bgra[y * stride + x * 4..][..3].try_into().unwrap()).to_vec();
         };
-        decoder.decode_bgra(&access_unit(&[second]), Some(&mut show)).unwrap();
-        for (got, want) in shown.iter().zip([[0, 0, 255], [0, 255, 0], [255, 0, 0], [255, 255, 255]]) {
-            assert!(got.iter().zip(want).all(|(a, b)| a.abs_diff(b) < 12), "{shown:?}");
-        }
-        assert_eq!(shown.len(), 4);
+        decoder.decode_bgra(&second, Some(&mut show)).unwrap();
+        assert_close(&shown, [[0, 0, 255], [0, 255, 0], [255, 0, 0], [255, 255, 255]]);
+    }
+
+    /// What RDP uses.
+    #[test]
+    fn decodes_to_planes() {
+        let [first, second] = two_pictures();
+        let mut decoder = VtDecoder::new();
+        decoder.decode_planes(&first).unwrap();
+        let f = decoder.decode_planes(&second).unwrap();
+        assert_eq!((f.width(), f.height()), (100, 52));
+        let at = |(x, y): (usize, usize)| {
+            [f.luma_row(y).unwrap()[x], f.u_row(y / 2).unwrap()[x / 2], f.v_row(y / 2).unwrap()[x / 2]]
+        };
+        assert_close(&SPOTS.map(at), [[54, 99, 255], [182, 30, 12], [18, 255, 116], [255, 128, 128]]);
     }
 }
