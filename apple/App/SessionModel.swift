@@ -280,8 +280,13 @@ final class SessionModel: ObservableObject {
         }
         if capabilities == nil { refreshRemoteOs() }
     }
-    /// VNC servers without a login (or with only a VNC password) are tried without asking first.
-    private var mayNeedNoPassword: Bool { kind == .desktop && host.desktop == .vnc && host.desktopUser.isEmpty }
+    /// VNC servers without a login (or with only a VNC password) are tried without asking
+    /// first, and TailRemote, where the tailnet usually decides who gets in.
+    private var mayNeedNoPassword: Bool {
+        kind == .desktop && (host.desktop == .tailRemote || host.desktop == .vnc && host.desktopUser.isEmpty)
+    }
+    /// The login is an access code and nothing else.
+    var asksOnlyForCode: Bool { kind == .desktop && host.desktop == .tailRemote }
 
     func start() {
         let saved = Keychain.get(keychainKey)

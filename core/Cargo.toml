@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["rz-common", "rz-core", "rz-net", "rz-rdp", "rz-ssh", "rz-vnc"]
+members = ["rz-common", "rz-core", "rz-net", "rz-rdp", "rz-ssh", "rz-tailremote", "rz-vnc"]
 
 # IronRDP's graphics pipeline with the AVC444 colour work spread over all cores
 # (vendor/ironrdp-egfx, marked "remote-zen:"); upstream does it on one.

@@ -166,17 +166,23 @@ private struct SessionBody: View {
         case .needsLogin(let error):
             Form {
                 Section {
-                    TextField("User", text: $user).autocorrectionDisabled()
-                        #if os(iOS)
-                        .textInputAutocapitalization(.never)
-                        #endif
-                    SecureField("Password", text: $password)
+                    if !session.asksOnlyForCode {
+                        TextField("User", text: $user).autocorrectionDisabled()
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            #endif
+                    }
+                    SecureField(session.asksOnlyForCode ? "Access code" : "Password", text: $password)
                     Toggle("Remember in Keychain", isOn: $remember)
                 } header: {
-                    Text(session.kind == .terminal ? "Log in to \(session.host.address) (SSH)" :
-                            session.host.desktop == .rdp ? "Log in to \(session.host.address) (RDP)" :
-                            session.remoteOs == .mac ? "Log in to \(session.host.address) (your Mac account, or leave User empty for a VNC password)" :
-                            "Log in to \(session.host.address) (your account on it, or leave User empty for a VNC password)")
+                    if session.asksOnlyForCode {
+                        Text("Access code for \(session.host.address) (shown by TailRemote on it)")
+                    } else {
+                        Text(session.kind == .terminal ? "Log in to \(session.host.address) (SSH)" :
+                                session.host.desktop == .rdp ? "Log in to \(session.host.address) (RDP)" :
+                                session.remoteOs == .mac ? "Log in to \(session.host.address) (your Mac account, or leave User empty for a VNC password)" :
+                                "Log in to \(session.host.address) (your account on it, or leave User empty for a VNC password)")
+                    }
                 } footer: {
                     if let error { Text(error).foregroundStyle(.red) }
                 }
@@ -187,7 +193,9 @@ private struct SessionBody: View {
             .formStyle(.grouped)
             .frame(maxWidth: 520)
             // The same account is usually used for SSH and the desktop.
-            .onAppear { user = session.user.isEmpty ? (session.kind == .terminal ? session.host.desktopUser : session.host.sshUser) : session.user }
+            .onAppear {
+                user = session.user.isEmpty && !session.asksOnlyForCode ? (session.kind == .terminal ? session.host.desktopUser : session.host.sshUser) : session.user
+            }
         case .needsUnlock(let error):
             Form {
                 Section {

@@ -42,7 +42,7 @@ jobs:
           RZ_REQUIRE_SSH_TEST: "1"
         run: cargo test --workspace --locked
       - name: clippy (no warnings in the protocol crates)
-        run: cargo clippy -p rz-common -p rz-net -p rz-rdp -p rz-ssh --all-targets --locked --no-deps -- -D warnings
+        run: cargo clippy -p rz-common -p rz-net -p rz-rdp -p rz-ssh -p rz-tailremote --all-targets --locked --no-deps -- -D warnings
       # rz-vnc and rz-core still have warnings; clippy's errors fail the build there.
       - name: clippy (workspace)
         run: cargo clippy --workspace --all-targets --locked
@@ -87,6 +87,8 @@ jobs:
           workspaces: core
       - name: Rust core (apple/RzCore.xcframework)
         run: scripts/build-core.sh debug
+      - name: VideoToolbox decoder (only exists on Apple)
+        run: cd core && cargo test -p rz-rdp --lib --locked
       - name: Generate the Xcode project
         run: |
           brew install xcodegen

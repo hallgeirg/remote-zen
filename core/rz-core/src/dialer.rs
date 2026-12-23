@@ -54,6 +54,19 @@ impl Dialer for DefaultDialer {
     }
 }
 
+/// Connects through the Tailscale app, for TailRemote: its picture comes over UDP,
+/// which the embedded node can't carry. Refuses a connection that leaves the
+/// tailnet, whatever the host's record says, because the access code crosses it in
+/// plain HTTP.
+pub(crate) fn dial_through_tailscale_app(dialer: &dyn Dialer, host: &Host, port: u16) -> Result<Socket, CoreError> {
+    let (socket, _) = dialer.dial(&Host { tailnet: false, ..host.clone() }, port)?;
+    let in_tailnet = |a: std::io::Result<std::net::SocketAddr>| a.is_ok_and(|a| is_cgnat_tailscale(&a.ip().to_string()));
+    match &socket {
+        Socket::Tcp(s) if in_tailnet(s.local_addr()) && in_tailnet(s.peer_addr()) => Ok(socket),
+        _ => Err(conn("TailRemote works only over Tailscale: connect the Tailscale app on this device, and use the machine's tailnet name or address")),
+    }
+}
+
 /// Decides whether a never-seen-before host key or TLS certificate for `host`
 /// should be pinned silently (Tailscale/WireGuard already authenticates the
 /// peer) or require explicit user confirmation (`AskFirst`).
