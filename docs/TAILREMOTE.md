@@ -42,6 +42,8 @@ Little-endian, one per data channel message. Positions are a share of the pictur
 
 A lost move is made up for by repeating the pointer's resting place twice.
 
+A lost key press or click is made up for by SCTP, but its library waits at least a second before it sends a packet again, and str0m has no setting for that. It sends at once only when the host has confirmed three later packets. So while the host hasn't confirmed all input after 40 ms, the client sends a one-byte message (`00`) on `mouse` every 15 ms, for up to a second. Hosts ignore messages that start with a byte they don't know. The library does this fast resend once per packet, so if that one is lost too, the second's wait is back.
+
 ## What it needs
 
 - **The Tailscale app, connected on this device.** The built-in node can't be used: libtailscale's C API has streams only, and the picture comes over UDP. This is also the main obstacle on iPhone and iPad.
@@ -71,7 +73,7 @@ From TailRemote's Linux host, with VA-API encoding, to `rz-tailremote` with Vide
 - The fastest round trip was 4–5 ms, but pings averaged 7–46 ms and 0–15 % were lost, so the slow presses are largely the Wi-Fi. The host machine was busy too (load 42–72 on 8 threads).
 - VNC went through an SSH tunnel, which costs it a little.
 - Decoding and showing a picture took 4–6 ms on the Mac.
-- **About one press in 200 took around a second** on the still desktop. Nothing arrived from the host meanwhile, so the key press itself was probably lost: SCTP waits at least a second before it sends again. Not confirmed.
+- In these runs about one press in 200 took around a second on the still desktop. The key press was lost on the way, and SCTP waited a second before it sent it again. That is fixed (see [Input messages](#input-messages)). Old and new version in turn afterwards, on the same network: 8 of 2400 presses took over half a second before, none of 2400 after, the slowest 375 ms. The median stayed at 22–23 ms.
 - Leave the same pause between presses for both. With 600 ms for VNC and 170 ms for TailRemote, the Wi-Fi radio dozed off in the longer one and VNC looked up to four times slower on the still desktop.
 
 ## Measured on a simulated network (2026-12-23)
@@ -96,4 +98,4 @@ So VNC is quicker for a still desktop, and TailRemote is far ahead as soon as mu
 - Characters outside the remote keymap (`æøå` typed as text) didn't arrive on the Linux host in sway. The bytes we send are right. The Mac host's source types any character, but that hasn't been tried.
 - Nothing has been run against TailRemote on a Mac yet.
 - The Mac runs above used the probe. The app itself hasn't been tried in a live session.
-- A lost key press seems to take a second to get through (see above).
+- A key press lost twice in a row still takes a second to get through. A shorter SCTP timer would remove that, but str0m would have to offer the setting.
