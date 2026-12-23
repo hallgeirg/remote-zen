@@ -301,19 +301,20 @@ fn being_replaced_ends_the_session_with_a_reason() {
     assert_eq!(end, SessionEnd::Ended(Some("another device took over this machine's screen".into())));
 }
 
-/// SCTP alone would send it again only after a second.
+/// SCTP alone would send it again only after a second. Twenty packets are an outage of
+/// about a third of a second.
 #[test]
 fn a_lost_key_press_gets_through_at_once() {
     let host = host();
     let c = client(host.address, "secret").unwrap();
-    for (code, lost) in [(b'A', 0), (b'B', 1), (b'C', 2), (b'D', 1)] {
+    for (code, lost) in [(b'A', 0), (b'B', 1), (b'C', 2), (b'D', 20), (b'E', 1)] {
         std::thread::sleep(Duration::from_millis(100)); // until everything before it is confirmed
         host.lose.store(lost, Ordering::SeqCst);
         let pressed = Instant::now();
         c.session.key(u16::from(code - b'A' + 4), None, true);
         assert_eq!(message(&host, "input", 5)[4..], [b'K', b'e', b'y', code]);
         let took = pressed.elapsed();
-        assert!(took < Duration::from_millis(500), "{lost} packets lost: {took:?}");
+        assert!(took < Duration::from_millis(900), "{lost} packets lost: {took:?}");
         assert_eq!(host.lose.load(Ordering::SeqCst), 0, "nothing was lost, so this tested nothing");
     }
 }

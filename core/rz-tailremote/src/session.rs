@@ -33,7 +33,7 @@ const REST_REPEATS: u8 = 2;
 /// ones, so while the host hasn't confirmed the input we send some that say nothing.
 const NUDGE_AFTER: Duration = Duration::from_millis(40);
 const NUDGE_EVERY: Duration = Duration::from_millis(15);
-const NUDGES: u8 = 12;
+const NUDGES: u8 = 64;
 /// Hosts skip a message that starts with a byte they don't know.
 const NUDGE: &[u8] = &[0];
 /// Moves waiting to be sent, in bytes, before newer ones replace them instead.
