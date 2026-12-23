@@ -6,6 +6,7 @@ use rz_tailremote::{ShowPicture, TailRemoteError, TailRemoteOptions, TailRemoteS
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, UdpSocket};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -33,6 +34,8 @@ struct Host {
     seen: Receiver<Seen>,
     /// Text to send to the client on the `input` channel.
     say: Sender<&'static str>,
+    /// How many of the next data channel packets get lost on their way to the host.
+    lose: Arc<AtomicU32>,
 }
 
 fn host() -> Host {
@@ -40,6 +43,8 @@ fn host() -> Host {
     let address = listener.local_addr().unwrap();
     let (seen_tx, seen) = channel();
     let (say, said) = channel();
+    let lose = Arc::new(AtomicU32::new(0));
+    let lost = Arc::clone(&lose);
     std::thread::spawn(move || {
         let mut said = Some(said);
         for stream in listener.incoming() {
@@ -64,7 +69,7 @@ fn host() -> Host {
                 _ if !logged_in => ("401 Unauthorized", json!({ "error": "Invalid access token." })),
                 ["GET", "/api/status"] => ("200 OK", json!({ "platform": "macos", "displays": [{ "id": "screen", "pixelWidth": 101, "pixelHeight": 51, "primary": true }] })),
                 ["POST", "/api/offer"] => {
-                    let sdp = answer(body["sdp"].as_str().unwrap(), seen_tx.clone(), said.take().expect("one session"));
+                    let sdp = answer(body["sdp"].as_str().unwrap(), seen_tx.clone(), said.take().expect("one session"), Arc::clone(&lost));
                     seen_tx.send(Seen::Offer(body)).unwrap();
                     ("200 OK", json!({ "sessionID": "one", "sdp": sdp }))
                 }
@@ -78,20 +83,20 @@ fn host() -> Host {
             write!(r.get_mut(), "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{answer}", answer.len()).unwrap();
         }
     });
-    Host { address, seen, say }
+    Host { address, seen, say, lose }
 }
 
 /// Takes the offer and streams from a thread until the client leaves.
-fn answer(offer: &str, seen: Sender<Seen>, said: Receiver<&'static str>) -> String {
+fn answer(offer: &str, seen: Sender<Seen>, said: Receiver<&'static str>, lose: Arc<AtomicU32>) -> String {
     let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
     let mut rtc = RtcConfig::new().clear_codecs().enable_h264(true).build(Instant::now());
     rtc.add_local_candidate(Candidate::host(udp.local_addr().unwrap(), "udp").unwrap());
     let sdp = rtc.sdp_api().accept_offer(SdpOffer::from_sdp_string(offer).unwrap()).unwrap().to_sdp_string();
-    std::thread::spawn(move || stream(rtc, &udp, &seen, &said));
+    std::thread::spawn(move || stream(rtc, &udp, &seen, &said, &lose));
     sdp
 }
 
-fn stream(mut rtc: Rtc, udp: &UdpSocket, seen: &Sender<Seen>, said: &Receiver<&'static str>) {
+fn stream(mut rtc: Rtc, udp: &UdpSocket, seen: &Sender<Seen>, said: &Receiver<&'static str>, lose: &AtomicU32) {
     let local = udp.local_addr().unwrap();
     let (mut video, mut input): (Option<Mid>, _) = (None, None);
     let mut names = std::collections::HashMap::new();
@@ -142,6 +147,11 @@ fn stream(mut rtc: Rtc, udp: &UdpSocket, seen: &Sender<Seen>, said: &Receiver<&'
         udp.set_read_timeout(Some(nap.max(Duration::from_millis(1)))).unwrap();
         let mut buf = [0; 2048];
         let got = udp.recv_from(&mut buf);
+        const DTLS_DATA: u8 = 23;
+        if got.is_ok() && buf[0] == DTLS_DATA && lose.load(Ordering::SeqCst) > 0 {
+            lose.fetch_sub(1, Ordering::SeqCst);
+            continue;
+        }
         let now = Instant::now();
         let event = match &got {
             Ok((n, from)) => match Receive::new(Protocol::Udp, *from, local, &buf[..*n]) {
@@ -289,4 +299,21 @@ fn being_replaced_ends_the_session_with_a_reason() {
     host.say.send("session-replaced").unwrap();
     let end = next(&c.shown, |s| if let Shown::End(e) = s { Some(e) } else { None });
     assert_eq!(end, SessionEnd::Ended(Some("another device took over this machine's screen".into())));
+}
+
+/// SCTP alone would send it again only after a second.
+#[test]
+fn a_lost_key_press_gets_through_at_once() {
+    let host = host();
+    let c = client(host.address, "secret").unwrap();
+    for (code, lost) in [(b'A', 0), (b'B', 1), (b'C', 2), (b'D', 1)] {
+        std::thread::sleep(Duration::from_millis(100)); // until everything before it is confirmed
+        host.lose.store(lost, Ordering::SeqCst);
+        let pressed = Instant::now();
+        c.session.key(u16::from(code - b'A' + 4), None, true);
+        assert_eq!(message(&host, "input", 5)[4..], [b'K', b'e', b'y', code]);
+        let took = pressed.elapsed();
+        assert!(took < Duration::from_millis(500), "{lost} packets lost: {took:?}");
+        assert_eq!(host.lose.load(Ordering::SeqCst), 0, "nothing was lost, so this tested nothing");
+    }
 }

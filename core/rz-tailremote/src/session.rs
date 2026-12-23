@@ -28,6 +28,14 @@ const KEYFRAME_RETRY: Duration = Duration::from_millis(500);
 /// A move may be lost, so the pointer's resting place is sent again this long after.
 const REST: Duration = Duration::from_millis(60);
 const REST_REPEATS: u8 = 2;
+/// SCTP sends a lost packet again after a second at the earliest, or at once when the
+/// host has confirmed three later ones. After a single key press there are no later
+/// ones, so while the host hasn't confirmed the input we send some that say nothing.
+const NUDGE_AFTER: Duration = Duration::from_millis(40);
+const NUDGE_EVERY: Duration = Duration::from_millis(15);
+const NUDGES: u8 = 12;
+/// Hosts skip a message that starts with a byte they don't know.
+const NUDGE: &[u8] = &[0];
 /// Moves waiting to be sent, in bytes, before newer ones replace them instead.
 const MOUSE_BACKLOG: usize = 256;
 
@@ -80,6 +88,7 @@ fn run(setup: Setup, commands: UnboundedSender<Command>, queue: UnboundedReceive
                 unsent: VecDeque::new(),
                 hover: None,
                 rest: None,
+                nudge: None,
                 ready: Some(ready),
             };
             let reason = s.run(queue).await;
@@ -123,6 +132,8 @@ struct Session {
     hover: Option<Vec<u8>>,
     /// When to repeat the pointer's position, and how many times more.
     rest: Option<(Instant, u8)>,
+    /// When to nudge the host if input is still unconfirmed, and how many times more.
+    nudge: Option<(Instant, u8)>,
     /// Taken when the media path is up.
     ready: Option<SyncSender<Ready>>,
 }
@@ -156,7 +167,8 @@ impl Session {
     async fn step(&mut self, commands: &mut UnboundedReceiver<Command>) -> Result<(), End> {
         self.send_input()?;
         let wake = self.advance()?;
-        let wake = [Some(wake), self.ask_keyframe_at(), self.rest.map(|(at, _)| at)].into_iter().flatten().min().unwrap_or(wake);
+        let own = [self.ask_keyframe_at(), self.rest.map(|(at, _)| at), self.nudge.map(|(at, _)| at)];
+        let wake = own.into_iter().flatten().fold(wake, Instant::min);
         let mut packet = [0u8; 2048];
         tokio::select! {
             r = self.udp.recv_from(&mut packet) => {
@@ -187,6 +199,10 @@ impl Session {
                     self.rest = (left > 1).then(|| (now + REST, left - 1));
                     let again = self.input.moved();
                     self.queue(vec![again], false);
+                }
+                if let Some((at, left)) = self.nudge && at <= now {
+                    self.nudge = (left > 1).then(|| (now + NUDGE_EVERY, left - 1));
+                    self.nudge_host()?;
                 }
             }
         }
@@ -336,6 +352,7 @@ impl Session {
                 break; // full; the rest goes when the host has taken some
             }
             self.unsent.pop_front();
+            self.nudge = Some((Instant::now() + NUDGE_AFTER, NUDGES));
             self.advance()?;
         }
         if let (Some(id), Some(m)) = (self.mouse_channel, &self.hover)
@@ -344,6 +361,19 @@ impl Session {
             && channel.write(true, m).map_err(End::because)?
         {
             self.hover = None;
+            self.advance()?;
+        }
+        Ok(())
+    }
+
+    /// Sends a packet that says nothing if the host hasn't confirmed all input yet.
+    fn nudge_host(&mut self) -> Result<(), End> {
+        let (Some(input), Some(mouse)) = (self.input_channel, self.mouse_channel) else { return Ok(()) };
+        // The amount counts what is sent but not confirmed, too.
+        if self.rtc.channel(input).is_none_or(|mut c| c.buffered_amount() == 0) {
+            self.nudge = None;
+        } else if let Some(mut channel) = self.rtc.channel(mouse) {
+            channel.write(true, NUDGE).map_err(End::because)?;
             self.advance()?;
         }
         Ok(())
