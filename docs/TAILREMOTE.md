@@ -56,7 +56,25 @@ Apps from before this drop the whole host list over a desktop kind they don't kn
 
 iPhone and iPad, sound, HEVC, clipboard, choosing a screen, following a changed screen layout (the session ends with a message), and reconnecting by itself.
 
-## Measured (2026-12-23)
+## Measured over a real network (2026-12-23)
+
+From TailRemote's Linux host, with VA-API encoding, to `rz-tailremote` with VideoToolbox on a MacBook Air (M2, Wi-Fi) on another internet connection, straight through Tailscale. The host showed a 1920×1080 sway desktop. Time is from a key press on the Mac until the changed pixels are decoded there. Each round is 40 presses; the numbers are the middle one of the rounds' medians (lowest to highest), and the same for the 90th percentile. TailRemote and VNC took turns, with the same pause between presses.
+
+| Desktop | | TailRemote | VNC (`rz-vnc`) |
+|---|---|---|---|
+| Still, 6 rounds | median | 24 ms (21–26) | **19 ms** (18–26) |
+| | 90 % within | 101 ms | 95 ms |
+| Video on half the screen, 5 rounds | median | **61 ms** (46–95) | 218 ms (183–233) |
+| | 90 % within | **156 ms** (132–462) | 330 ms (306–360) |
+| | pictures/s | 42 (24–47) | not measured |
+
+- The fastest round trip was 4–5 ms, but pings averaged 7–46 ms and 0–15 % were lost, so the slow presses are largely the Wi-Fi. The host machine was busy too (load 42–72 on 8 threads).
+- VNC went through an SSH tunnel, which costs it a little.
+- Decoding and showing a picture took 4–6 ms on the Mac.
+- **About one press in 200 took around a second** on the still desktop. Nothing arrived from the host meanwhile, so the key press itself was probably lost: SCTP waits at least a second before it sends again. Not confirmed.
+- Leave the same pause between presses for both. With 600 ms for VNC and 170 ms for TailRemote, the Wi-Fi radio dozed off in the longer one and VNC looked up to four times slower on the still desktop.
+
+## Measured on a simulated network (2026-12-23)
 
 TailRemote's Linux host and `wayvnc` showed the same 1920×1080 sway desktop on one Linux machine, with software H.264 encoding. The network was simulated (`tc netem`). Time is from a key press until the changed pixels arrive, median of 40, 90th percentile in brackets. The machine was busy (load 32–45), so read differences of a few ms as noise.
 
@@ -76,4 +94,6 @@ So VNC is quicker for a still desktop, and TailRemote is far ahead as soon as mu
 ## Known gaps
 
 - Characters outside the remote keymap (`æøå` typed as text) didn't arrive on the Linux host in sway. The bytes we send are right. The Mac host's source types any character, but that hasn't been tried.
-- Nothing has been run against TailRemote on a Mac yet. VideoToolbox decodes a known sample correctly on an Apple silicon Mac, but hasn't been run on a live session.
+- Nothing has been run against TailRemote on a Mac yet.
+- The Mac runs above used the probe. The app itself hasn't been tried in a live session.
+- A lost key press seems to take a second to get through (see above).

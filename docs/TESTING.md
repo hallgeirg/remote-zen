@@ -131,11 +131,11 @@ Run twice to verify the second run connects with no trust prompt (pins stored in
 
 ### `tailremote_probe`
 
-Connects to a TailRemote host over the Tailscale app, saves the last picture, and measures key-to-pixel lag (`--lag N` presses N keys, `x` and Backspace in turn, in whatever has the focus there). Decodes with VideoToolbox on a Mac and `ffmpeg` on Linux:
+Connects to a TailRemote host over the Tailscale app, saves the last picture, and measures key-to-pixel lag (`--lag N` presses N keys, `x` and Backspace in turn, in whatever has the focus there; `--region` looks for them in one part of the screen, for when something else is moving). Decodes with VideoToolbox on a Mac and `ffmpeg` on Linux:
 
 ```bash
 cd core
-RZ_ACCESS_CODE=... RZ_TR_STATS=1 cargo run --release -p rz-tailremote --example tailremote_probe -- <host> [--port 7443] [--fps 60] [--seconds 5] [--png FILE] [--type TEXT] [--lag N]
+RZ_ACCESS_CODE=... RZ_TR_STATS=1 cargo run --release -p rz-tailremote --example tailremote_probe -- <host> [--port 7443] [--fps 60] [--seconds 5] [--png FILE] [--type TEXT] [--lag N] [--region X,Y,W,H]
 ```
 
 A `….ts.net` name needs no access code.
