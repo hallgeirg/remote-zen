@@ -1,10 +1,12 @@
 //! Connects to a TailRemote host, reports what arrives and saves the last picture.
 //!
 //! RZ_ACCESS_CODE=... cargo run --release -p rz-tailremote --example tailremote_probe -- \
-//!     <host> [--port P] [--fps 60] [--seconds 5] [--png FILE] [--type TEXT] [--lag N]
+//!     <host> [--port P] [--fps 60] [--seconds 5] [--png FILE] [--type TEXT] \
+//!     [--lag N] [--region X,Y,W,H]
 //!
 //! `--lag N` presses a key N times and times each press until its pixels are here;
-//! have a terminal or an empty text field focused on the host.
+//! have a terminal or an empty text field focused on the host. `--region` looks for
+//! them in that part of the screen only, for when something else is moving.
 
 use anyhow::{Context, Result, anyhow, bail};
 use rz_common::{FrameSink, SessionEnd, Socket};
@@ -118,6 +120,8 @@ struct Screen {
     size: (u32, u32),
     bgra: Vec<u8>,
     pictures: u32,
+    /// Where to look for changes: x, y, width, height.
+    region: Option<[usize; 4]>,
     /// When a picture last differed clearly from the one before it.
     changed: Option<Instant>,
     end: Option<SessionEnd>,
@@ -139,7 +143,11 @@ impl FrameSink for Sink {
     fn on_frame(&self, _: u32, _: u32, _: u32, _: u32, bgra: Vec<u8>) {
         let mut s = self.screen.lock().unwrap();
         // Compression alone moves pixels a little; a typed letter moves some a lot.
-        let moved = s.bgra.as_chunks::<4>().0.iter().zip(bgra.as_chunks::<4>().0).filter(|(a, b)| a[1].abs_diff(b[1]) > 60).count();
+        let width = s.size.0 as usize;
+        let [x, y, w, h] = s.region.unwrap_or([0, 0, width, s.size.1 as usize]);
+        let rows = s.bgra.chunks_exact(width * 4).zip(bgra.chunks_exact(width * 4)).skip(y).take(h);
+        let pixels = rows.flat_map(|(a, b)| a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).skip(x).take(w));
+        let moved = pixels.filter(|(a, b)| a[1].abs_diff(b[1]) > 60).count();
         if moved > 15 {
             s.changed = Some(Instant::now());
         }
@@ -165,8 +173,8 @@ impl Sink {
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let host = args.next().context("usage: tailremote_probe <host> [--port P] [--fps N] [--seconds N] [--png FILE] [--type TEXT] [--lag N]")?;
-    let (mut port, mut fps, mut seconds, mut png, mut text, mut lag) = (SERVE_PORT, 60, 5, None, None, 0u32);
+    let host = args.next().context("usage: tailremote_probe <host> [--port P] [--fps N] [--seconds N] [--png FILE] [--type TEXT] [--lag N] [--region X,Y,W,H]")?;
+    let (mut port, mut fps, mut seconds, mut png, mut text, mut lag, mut region) = (SERVE_PORT, 60, 5, None, None, 0u32, None);
     while let Some(flag) = args.next() {
         let value = args.next().with_context(|| format!("{flag} needs a value"))?;
         match flag.as_str() {
@@ -176,12 +184,16 @@ fn main() -> Result<()> {
             "--png" => png = Some(value),
             "--type" => text = Some(value),
             "--lag" => lag = value.parse()?,
+            "--region" => {
+                let numbers = value.split(',').map(str::parse).collect::<Result<Vec<usize>, _>>()?;
+                region = Some(numbers.try_into().map_err(|_| anyhow!("--region needs X,Y,W,H"))?);
+            }
             _ => bail!("unknown option {flag}"),
         }
     }
     let address = format!("{host}:{port}");
     let opts = TailRemoteOptions { host, port, access_code: std::env::var("RZ_ACCESS_CODE").unwrap_or_default(), fps };
-    let sink = Arc::new(Sink::default());
+    let sink = Arc::new(Sink { screen: Mutex::new(Screen { region, ..Screen::default() }), ..Sink::default() });
     let started = Instant::now();
     let dial = Box::new(move || Socket::connect_tcp(&address, Duration::from_secs(10)));
     let session = rz_tailremote::connect(dial, &opts, Box::new(decoder::Decoder::new()?), sink.clone())?;
