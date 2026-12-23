@@ -115,7 +115,7 @@ Measures pointer-to-pixel lag by moving the remote cursor back and forth:
 
 ```bash
 cd core
-RZ_PASSWORD=... cargo run --release -p rz-vnc --example vnc_lag -- <host:port> <username> [--full] [--slow MS] [--moves N]
+RZ_PASSWORD=... cargo run --release -p rz-vnc --example vnc_lag -- <host:port> <username> [--full] [--slow MS] [--moves N] [--gap MS]
 ```
 
 ### `rdp_probe`

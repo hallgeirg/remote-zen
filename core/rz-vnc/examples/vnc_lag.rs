@@ -1,8 +1,10 @@
 //! Measures the lag behind the mouse: moves the remote pointer back and forth and
 //! times how long until the picture around the new position changes.
 //!
-//! RZ_PASSWORD=… cargo run --release --example vnc_lag -- <host:port> <username> [--full] [--slow MS] [--moves N]
+//! RZ_PASSWORD=… cargo run --release --example vnc_lag -- <host:port> <username> [--full] [--slow MS] [--moves N] [--gap MS]
 //! `--slow MS` makes the receiver take MS ms per rectangle (a slow device or link).
+//! `--gap MS` waits MS ms between presses (600): over Wi-Fi a long wait lets the radio
+//! doze off, so give two things you compare the same one.
 
 use rz_common::{FrameSink, Socket};
 use rz_vnc::{Credentials, VncSession};
@@ -47,6 +49,7 @@ fn main() -> anyhow::Result<()> {
     let val = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<u64>().ok());
     let slow = Duration::from_millis(val("--slow").unwrap_or(0));
     let moves = val("--moves").unwrap_or(10);
+    let gap = Duration::from_millis(val("--gap").unwrap_or(600));
     let sink = Arc::new(Sink { fb: Mutex::new((0, 0, Vec::new())), slow });
     let sock = Socket::connect_tcp(&args[1], Duration::from_secs(10))?;
     let quality = if args.iter().any(|a| a == "--full") { rz_vnc::Quality::Full } else { rz_vnc::Quality::Adaptive };
@@ -99,7 +102,7 @@ fn main() -> anyhow::Result<()> {
         if let Some(l) = lag {
             lags.push(l.as_millis());
         }
-        std::thread::sleep(Duration::from_millis(600));
+        std::thread::sleep(gap);
     }
     lags.sort();
     println!("median {:?} ms, worst {:?} ms", lags.get(lags.len() / 2), lags.last());
