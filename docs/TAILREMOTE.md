@@ -48,6 +48,10 @@ A lost move is made up for by repeating the pointer's resting place twice.
 - IPv4 to the host.
 - H.264 decoding: VideoToolbox on Apple. On Linux `rz-core` has no decoder yet; the probe uses `ffmpeg`.
 
+## Saved hosts
+
+Apps from before this drop the whole host list over a desktop kind they don't know, and overwrite it at the next save. So `hosts.json` stores a TailRemote host as `"desktop": "None"` plus `"tailremote": true`. An older app then shows it without a desktop and keeps the rest.
+
 ## Not in the prototype
 
 iPhone and iPad, sound, HEVC, clipboard, choosing a screen, following a changed screen layout (the session ends with a message), and reconnecting by itself.
@@ -72,4 +76,4 @@ So VNC is quicker for a still desktop, and TailRemote is far ahead as soon as mu
 ## Known gaps
 
 - Characters outside the remote keymap (`æøå` typed as text) didn't arrive on the Linux host in sway. The bytes we send are right. The Mac host's source types any character, but that hasn't been tried.
-- Nothing has been run against TailRemote on a Mac yet.
+- Nothing has been run against TailRemote on a Mac yet. VideoToolbox decodes a known sample correctly on an Apple silicon Mac, but hasn't been run on a live session.

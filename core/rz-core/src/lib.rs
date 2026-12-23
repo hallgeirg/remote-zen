@@ -1046,6 +1046,32 @@ mod tests {
     }
 
     #[test]
+    fn a_tailremote_host_leaves_the_list_readable_for_older_apps() {
+        /// What the app knew before TailRemote.
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        enum OldKind {
+            None,
+            Vnc,
+            Rdp,
+        }
+        #[derive(serde::Deserialize)]
+        struct OldHost {
+            desktop: OldKind,
+        }
+
+        let dir = TempDir::new("older-app");
+        let core = Core::new(dir.as_str());
+        let kinds = [DesktopKind::Vnc, DesktopKind::Rdp, DesktopKind::TailRemote];
+        for (id, desktop) in ["a", "b", "c"].into_iter().zip(kinds) {
+            core.save_host(Host { desktop, ..sample_host(id, id, "studio.tail1234.ts.net") }).unwrap();
+        }
+
+        let old: Vec<OldHost> = serde_json::from_slice(&std::fs::read(dir.path().join("hosts.json")).unwrap()).unwrap();
+        assert_eq!(old.into_iter().map(|h| h.desktop).collect::<Vec<_>>(), [OldKind::Vnc, OldKind::Rdp, OldKind::None]);
+        assert_eq!(Core::new(dir.as_str()).hosts().iter().map(|h| h.desktop).collect::<Vec<_>>(), kinds);
+    }
+
+    #[test]
     fn missing_and_corrupt_hosts_file_fall_back_to_empty() {
         // Missing hosts.json
         let missing_dir = TempDir::new("missing");
