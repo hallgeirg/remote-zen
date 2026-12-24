@@ -97,5 +97,5 @@ So VNC is quicker for a still desktop, and TailRemote is far ahead as soon as mu
 
 - Characters outside the remote keymap (`æøå` typed as text) didn't arrive on the Linux host in sway. The bytes we send are right. The Mac host's source types any character, but that hasn't been tried.
 - Nothing has been run against TailRemote on a Mac yet.
-- The Mac runs above used the probe. The app itself hasn't been tried in a live session.
+- The Mac runs above used the probe. The app itself has had only a short try against the Linux host: it connected in 0.3–0.4 s three times out of three, showed the desktop and typed a command.
 - A key press lost twice in a row still takes a second to get through. A shorter SCTP timer would remove that, but str0m would have to offer the setting.
