@@ -100,7 +100,7 @@ fn stream(mut rtc: Rtc, udp: &UdpSocket, seen: &Sender<Seen>, said: &Receiver<&'
     let local = udp.local_addr().unwrap();
     let (mut video, mut input): (Option<Mid>, _) = (None, None);
     let mut names = std::collections::HashMap::new();
-    let (mut connected, mut keyframe) = (false, false);
+    let (mut connected, mut keyframe, mut called) = (false, false, false);
     let start = Instant::now();
     let mut next_picture = start;
     while rtc.is_alive() {
@@ -108,7 +108,10 @@ fn stream(mut rtc: Rtc, udp: &UdpSocket, seen: &Sender<Seen>, said: &Receiver<&'
             match rtc.poll_output() {
                 Err(_) => return,
                 Ok(Output::Timeout(at)) => break at,
-                Ok(Output::Transmit(t)) => drop(udp.send_to(&t.contents, t.destination)),
+                Ok(Output::Transmit(t)) => {
+                    assert!(called, "a firewall on the client's machine shuts out a host that sends first");
+                    let _ = udp.send_to(&t.contents, t.destination);
+                }
                 Ok(Output::Event(e)) => match e {
                     Event::MediaAdded(m) if m.kind == MediaKind::Video => video = Some(m.mid),
                     Event::Connected => connected = true,
@@ -147,6 +150,7 @@ fn stream(mut rtc: Rtc, udp: &UdpSocket, seen: &Sender<Seen>, said: &Receiver<&'
         udp.set_read_timeout(Some(nap.max(Duration::from_millis(1)))).unwrap();
         let mut buf = [0; 2048];
         let got = udp.recv_from(&mut buf);
+        called |= got.is_ok();
         const DTLS_DATA: u8 = 23;
         if got.is_ok() && buf[0] == DTLS_DATA && lose.load(Ordering::SeqCst) > 0 {
             lose.fetch_sub(1, Ordering::SeqCst);

@@ -14,7 +14,7 @@ The client is written for Remote Zen. The protocol was learned by reading TailRe
 
 1. `GET /api/status` lists the host's screens and its platform. We take the primary screen.
 2. `POST /api/offer` with our WebRTC offer: receive-only H.264 and two data channels. The answer has the host's side and a session ID.
-3. The picture and the input go over UDP, straight between the two machines.
+3. The picture and the input go over UDP, straight between the two machines. The offer leaves out our address, so the host can't send before we have. If it does, the Mac's firewall shuts it out, unless the app is on its list.
 4. `DELETE /api/sessions/<id>` at the end.
 
 There are two ways in, chosen by the address:

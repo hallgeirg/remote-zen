@@ -139,7 +139,6 @@ pub fn connect(
 
     let udp = media_socket(&http, opts)?;
     let mut rtc = rtc();
-    rtc.add_local_candidate(Candidate::host(udp.local_addr()?, "udp").map_err(other)?);
     let mut changes = rtc.sdp_api();
     let video = changes.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
     changes.add_channel(session::INPUT.into());
@@ -150,6 +149,10 @@ pub fn connect(
         ..Default::default()
     });
     let (offer, pending) = changes.apply().ok_or_else(|| other("no session offer"))?;
+    // Added after the offer is written, so that it doesn't say where we are and we always
+    // send first. A firewall on this machine takes the host for a stranger otherwise, and
+    // shuts it out: macOS does with an app it hasn't been told to let in.
+    rtc.add_local_candidate(Candidate::host(udp.local_addr()?, "udp").map_err(other)?);
 
     let answer = http.request(
         "POST",
