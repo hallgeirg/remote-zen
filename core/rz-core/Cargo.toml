@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+nix = { version = "0.31", features = ["net"] }
 rz-common = { version = "0.1.0", path = "../rz-common" }
 rz-net = { version = "0.1.0", path = "../rz-net" }
 rz-rdp = { version = "0.1.0", path = "../rz-rdp" }

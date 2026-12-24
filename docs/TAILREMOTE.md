@@ -24,7 +24,7 @@ There are two ways in, chosen by the address:
 | `….ts.net` | HTTPS through Tailscale Serve, with a public certificate | the tailnet decides; no code | 7443 |
 | anything else | the host's direct mode: plain HTTP | an access code | 7444 (Mac), 7442 (Linux command line) |
 
-Because direct mode is plain HTTP, `rz-core` looks at the connection itself before it sends anything, and refuses unless both ends have a Tailscale address (`dialer::dial_through_tailscale_app`).
+Because direct mode is plain HTTP, `rz-core` looks at the connection itself before it sends anything, and refuses unless it runs between two Tailscale addresses, out through Tailscale's own network interface (`dialer::dial_through_tailscale_app`). The address alone isn't enough: some network operators number their customers from the same IPv4 range.
 
 Requests that change something need an `Origin` header with the host's own address.
 
