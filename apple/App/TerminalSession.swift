@@ -267,6 +267,9 @@ struct TerminalHostView: NSViewRepresentable {
 final class RZTerminalView: SwiftTerm.TerminalView {
     override init(frame: CGRect) {
         super.init(frame: frame)
+        // SwiftTerm erases by filling with this colour before it draws. On iOS it starts
+        // out clear, so old text stayed under the new (migueldeicaza/SwiftTerm#566).
+        nativeBackgroundColor = .black
         let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
         tap.cancelsTouchesInView = false
         tap.delegate = linkTapDelegate
