@@ -248,6 +248,31 @@ extension TailnetPeer {
     func matches(_ h: Host) -> Bool { peerMatchesHost(peer: self, host: h) }
 }
 
+extension DesktopKind {
+    var label: String {
+        switch self {
+        case .none: "None"
+        case .vnc: "VNC"
+        case .rdp: "RDP"
+        case .tailRemote: "TailRemote"
+        }
+    }
+
+    var defaultPort: UInt16 {
+        switch self {
+        case .none, .vnc: 5900
+        case .rdp: 3389
+        case .tailRemote: 7443
+        }
+    }
+
+    #if os(macOS)
+    static let offersTailRemote = true
+    #else
+    static let offersTailRemote = false
+    #endif
+}
+
 func newBlankHost() -> Host {
     Host(id: newHostId(), name: "", address: "", tailnet: false, sshEnabled: true, sshPort: 22, sshUser: "",
          desktop: .none, desktopPort: 5900, desktopUser: "")

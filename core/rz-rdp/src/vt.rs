@@ -1,10 +1,13 @@
 //! H.264 decoding with Apple's VideoToolbox (the hardware video decoder on Macs,
-//! iPhones and iPads), for the RDP graphics pipeline's AVC420/AVC444 modes.
+//! iPhones and iPads), for the RDP graphics pipeline's AVC420/AVC444 modes and for
+//! TailRemote's video.
 //!
 //! IronRDP hands over each picture as an Annex B byte stream (or AVC length
 //! prefixed); this keeps the latest SPS/PPS, (re)creates the decompression
 //! session when they change, decodes synchronously and returns the YUV 4:2:0
 //! planes, which IronRDP converts with the colour transform MS-RDPEGFX specifies.
+//! For ordinary video, [`VtDecoder::new_bgra`] has VideoToolbox convert instead, by
+//! the colours the stream itself declares.
 
 #![allow(non_upper_case_globals, non_snake_case)]
 
@@ -106,6 +109,8 @@ unsafe extern "C" {
     fn CVPixelBufferGetWidth(pb: CVImageBufferRef) -> usize;
     fn CVPixelBufferGetHeight(pb: CVImageBufferRef) -> usize;
     fn CVPixelBufferGetPixelFormatType(pb: CVImageBufferRef) -> u32;
+    fn CVPixelBufferGetBaseAddress(pb: CVImageBufferRef) -> *const u8;
+    fn CVPixelBufferGetBytesPerRow(pb: CVImageBufferRef) -> usize;
     fn CVPixelBufferGetBaseAddressOfPlane(pb: CVImageBufferRef, plane: usize) -> *const u8;
     fn CVPixelBufferGetBytesPerRowOfPlane(pb: CVImageBufferRef, plane: usize) -> usize;
 }
@@ -135,6 +140,7 @@ unsafe extern "C" {
 /// 'NV12', full range: luma plane + interleaved CbCr plane.
 const PIXEL_420F: u32 = u32::from_be_bytes(*b"420f");
 const PIXEL_420V: u32 = u32::from_be_bytes(*b"420v");
+const PIXEL_BGRA: u32 = u32::from_be_bytes(*b"BGRA");
 const kCFNumberSInt32Type: isize = 3;
 const kCMBlockBufferAssureMemoryNowFlag: u32 = 1;
 const kCVPixelBufferLock_ReadOnly: u64 = 1;
@@ -159,7 +165,12 @@ extern "C" fn on_output(refcon: *mut c_void, _: *mut c_void, status: OSStatus, _
     }
 }
 
+/// Gets a picture: width, height, BGRA and bytes per row.
+type ShowPicture<'a> = dyn FnMut(u32, u32, &[u8], usize) + 'a;
+
 pub struct VtDecoder {
+    /// What VideoToolbox hands back: `PIXEL_420F` or `PIXEL_BGRA`.
+    output: u32,
     sps: Vec<u8>,
     pps: Vec<u8>,
     format: CMFormatDescriptionRef,
@@ -171,8 +182,17 @@ pub struct VtDecoder {
 unsafe impl Send for VtDecoder {}
 
 impl VtDecoder {
-    pub fn new() -> Self {
-        VtDecoder { sps: vec![], pps: vec![], format: null_mut(), session: null_mut(), slot: Box::new(Slot { status: 0, image: null_mut() }) }
+    pub(crate) fn new() -> Self {
+        Self::with_output(PIXEL_420F)
+    }
+
+    /// A decoder for [`Self::decode_bgra`].
+    pub fn new_bgra() -> Self {
+        Self::with_output(PIXEL_BGRA)
+    }
+
+    fn with_output(output: u32) -> Self {
+        VtDecoder { output, sps: vec![], pps: vec![], format: null_mut(), session: null_mut(), slot: Box::new(Slot { status: 0, image: null_mut() }) }
     }
 
     fn drop_session(&mut self) {
@@ -198,7 +218,7 @@ impl VtDecoder {
             if st != 0 {
                 return Err(DecoderError::msg(format!("H.264 parameter sets refused ({st})")));
             }
-            let fmt = PIXEL_420F as i32;
+            let fmt = self.output as i32;
             let num = CFNumberCreate(null(), kCFNumberSInt32Type, &fmt as *const i32 as *const c_void);
             let keys = [kCVPixelBufferPixelFormatTypeKey];
             let values = [num];
@@ -219,6 +239,38 @@ impl VtDecoder {
 
     /// Decodes one access unit and returns the picture's planes.
     fn decode_planes(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
+        let picture = self.decode_picture(data)?;
+        // SAFETY: a decoded pixel buffer, held by `picture`.
+        unsafe { read_planes(picture.0) }
+    }
+
+    /// Decodes one access unit and lends the picture to `show`. Without `show` it
+    /// is only decoded, for the ones after it.
+    pub fn decode_bgra(&mut self, data: &[u8], show: Option<&mut ShowPicture<'_>>) -> DecoderResult<()> {
+        let picture = self.decode_picture(data)?;
+        let Some(show) = show else { return Ok(()) };
+        let pb = picture.0;
+        // SAFETY: the buffer is held by `picture` and stays locked while it is read.
+        unsafe {
+            let fmt = CVPixelBufferGetPixelFormatType(pb);
+            if fmt != PIXEL_BGRA {
+                return Err(DecoderError::msg(format!("unexpected pixel format {fmt:#x}")));
+            }
+            let st = CVPixelBufferLockBaseAddress(pb, kCVPixelBuffer_Lock_ReadOnly);
+            if st != 0 {
+                return Err(DecoderError::msg(format!("no access to the picture ({st})")));
+            }
+            let (w, h, stride) = (CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb), CVPixelBufferGetBytesPerRow(pb));
+            let base = CVPixelBufferGetBaseAddress(pb);
+            if !base.is_null() && w > 0 && h > 0 {
+                show(w as u32, h as u32, std::slice::from_raw_parts(base, (h - 1) * stride + w * 4), stride);
+            }
+            CVPixelBufferUnlockBaseAddress(pb, kCVPixelBuffer_Lock_ReadOnly);
+        }
+        Ok(())
+    }
+
+    fn decode_picture(&mut self, data: &[u8]) -> DecoderResult<Picture> {
         let mut avcc = Vec::with_capacity(data.len() + 16);
         let (mut sps, mut pps) = (None, None);
         for nal in nal_units(data) {
@@ -277,12 +329,18 @@ impl VtDecoder {
             if self.slot.status != 0 || self.slot.image.is_null() {
                 return Err(DecoderError::msg(format!("H.264 decode gave no picture ({})", self.slot.status)));
             }
-            let pb = self.slot.image;
-            let frame = read_planes(pb);
-            CFRelease(pb);
-            self.slot.image = null_mut();
-            frame
+            Ok(Picture(std::mem::replace(&mut self.slot.image, null_mut())))
         }
+    }
+}
+
+/// A decoded picture this side holds a reference to.
+struct Picture(CVImageBufferRef);
+
+impl Drop for Picture {
+    fn drop(&mut self) {
+        // SAFETY: retained by `on_output`, released once here.
+        unsafe { CFRelease(self.0) };
     }
 }
 
@@ -392,7 +450,7 @@ impl H264Decoder for VtDecoder {
 
 #[cfg(test)]
 mod tests {
-    use super::nal_units;
+    use super::{VtDecoder, nal_units};
 
     #[test]
     fn splits_annex_b_and_avc() {
@@ -400,5 +458,49 @@ mod tests {
         assert_eq!(nal_units(&annex), vec![&[0x67, 1, 2][..], &[0x68, 3][..], &[0x65, 4, 5][..]]);
         let avc = [0, 0, 0, 2, 0x67, 1, 0, 0, 0, 1, 0x68];
         assert_eq!(nal_units(&avc), vec![&[0x67, 1][..], &[0x68][..]]);
+    }
+
+    /// Two access units, 100x52 in BT.709: gray, then red and green over blue and
+    /// white, coded as the difference from the first.
+    fn two_pictures() -> [Vec<u8>; 2] {
+        let nals = nal_units(include_bytes!("../testdata/two-pictures.h264"));
+        let (second, first) = nals.split_last().unwrap();
+        [first, &[*second]].map(|nals| nals.iter().flat_map(|n| [&[0, 0, 0, 1], *n].concat()).collect())
+    }
+
+    /// The middle of each quarter of the picture.
+    const SPOTS: [(usize, usize); 4] = [(25, 13), (75, 13), (25, 39), (75, 39)];
+
+    fn assert_close(got: &[[u8; 3]], want: [[u8; 3]; 4]) {
+        assert_eq!(got.len(), 4);
+        assert!(got.iter().flatten().zip(want.iter().flatten()).all(|(a, b)| a.abs_diff(*b) < 12), "{got:?}, not {want:?}");
+    }
+
+    #[test]
+    fn decodes_to_bgra() {
+        let [first, second] = two_pictures();
+        let mut decoder = VtDecoder::new_bgra();
+        decoder.decode_bgra(&first, None).unwrap();
+        let mut shown = vec![];
+        let mut show = |w: u32, h: u32, bgra: &[u8], stride: usize| {
+            assert_eq!((w, h), (100, 52));
+            shown = SPOTS.map(|(x, y)| bgra[y * stride + x * 4..][..3].try_into().unwrap()).to_vec();
+        };
+        decoder.decode_bgra(&second, Some(&mut show)).unwrap();
+        assert_close(&shown, [[0, 0, 255], [0, 255, 0], [255, 0, 0], [255, 255, 255]]);
+    }
+
+    /// What RDP uses.
+    #[test]
+    fn decodes_to_planes() {
+        let [first, second] = two_pictures();
+        let mut decoder = VtDecoder::new();
+        decoder.decode_planes(&first).unwrap();
+        let f = decoder.decode_planes(&second).unwrap();
+        assert_eq!((f.width(), f.height()), (100, 52));
+        let at = |(x, y): (usize, usize)| {
+            [f.luma_row(y).unwrap()[x], f.u_row(y / 2).unwrap()[x / 2], f.v_row(y / 2).unwrap()[x / 2]]
+        };
+        assert_close(&SPOTS.map(at), [[54, 99, 255], [182, 30, 12], [18, 255, 116], [255, 128, 128]]);
     }
 }

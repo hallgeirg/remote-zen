@@ -288,7 +288,7 @@ impl Core {
         if host.desktop == DesktopKind::None {
             return Err(conn("this host has no desktop set up"));
         }
-        let remote_os = self.remote_os(host.clone());
+        let mut remote_os = self.remote_os(host.clone());
         let side_channel = remote::resolve_ssh_login_ref(&host, remote_os, ssh_password.clone(), password.clone())
             .map(|login| self.ssh_side_channel(&host, login));
         if host.desktop == DesktopKind::Rdp
@@ -298,12 +298,12 @@ impl Core {
         {
             eprintln!("remote-zen: unlocking {} over SSH: {e}", host.address);
         }
-        let (socket, policy) = self.dial(&host, host.desktop_port)?;
         let sink = Arc::new(DeskAdapter(view.clone()));
         let password = password.unwrap_or_default();
         let backend: Arc<dyn desktop::DesktopBackend> = match host.desktop {
             DesktopKind::None => unreachable!("checked above"),
             DesktopKind::Vnc => {
+                let (socket, policy) = self.dial(&host, host.desktop_port)?;
                 let creds = rz_vnc::Credentials { username: host.desktop_user.clone(), password };
                 // Encrypted logins (VeNCrypt, e.g. wayvnc on a Raspberry Pi) pin the server's certificate.
                 let pin = rz_vnc::TlsPin {
@@ -316,6 +316,7 @@ impl Core {
                 Arc::new(desktop::VncBackend::new(s))
             }
             DesktopKind::Rdp => {
+                let (socket, policy) = self.dial(&host, host.desktop_port)?;
                 let opts = rz_rdp::RdpOptions {
                     host: host.address.clone(),
                     port: host.desktop_port,
@@ -328,6 +329,12 @@ impl Core {
                 };
                 let s = rz_rdp::connect(socket, opts, self.trust.clone(), sink)?;
                 Arc::new(desktop::RdpBackend::new(s))
+            }
+            DesktopKind::TailRemote => {
+                let s = self.open_tailremote(&host, password, sink)?;
+                // The host says what it is, also when the tailnet doesn't know it.
+                remote_os = if s.is_mac() { RemoteOs::Mac } else { RemoteOs::Linux };
+                Arc::new(desktop::TailRemoteBackend(s))
             }
         };
         let capabilities = remote::session_capabilities(remote_os, host.desktop, backend.is_mac());
@@ -369,6 +376,27 @@ impl Core {
     #[cfg(test)]
     pub(crate) fn trust_store(&self) -> &Arc<TrustStore> {
         &self.trust
+    }
+
+    fn open_tailremote(
+        &self,
+        host: &Host,
+        access_code: String,
+        sink: Arc<DeskAdapter>,
+    ) -> Result<rz_tailremote::TailRemoteSession, CoreError> {
+        let decoder = desktop::video_decoder()?;
+        let opts = rz_tailremote::TailRemoteOptions {
+            host: host.address.clone(),
+            port: host.desktop_port,
+            access_code,
+            fps: 60,
+        };
+        let (dialer, host) = (self.dialer.clone(), host.clone());
+        let dial = move || match dialer::dial_through_tailscale_app(&*dialer, &host, host.desktop_port) {
+            Err(CoreError::Connection { message }) => Err(std::io::Error::other(message)),
+            r => r.map_err(|e| std::io::Error::other(e.to_string())),
+        };
+        Ok(rz_tailremote::connect(Box::new(dial), &opts, decoder, sink)?)
     }
 
     fn dial(&self, host: &Host, port: u16) -> Result<(Socket, NewKeyPolicy), CoreError> {
@@ -608,6 +636,30 @@ mod tests {
             "expected connection error mentioning no desktop, got {err:?}"
         );
         assert!(dialer.calls().is_empty(), "must not dial when DesktopKind::None");
+    }
+
+    /// Even a host marked as a tailnet one: its name may lead elsewhere, and
+    /// TailRemote's access code would cross that network in the clear.
+    #[test]
+    fn the_tailscale_app_path_refuses_a_connection_that_goes_elsewhere() {
+        let elsewhere = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let dialer = RecordingLocalDialer::new(elsewhere.local_addr().unwrap().port());
+        let host = Host {
+            id: new_host_id(),
+            name: "Workstation".into(),
+            address: "workstation".into(),
+            tailnet: true,
+            ssh_enabled: false,
+            ssh_port: 22,
+            ssh_user: String::new(),
+            desktop: DesktopKind::TailRemote,
+            desktop_port: 7444,
+            desktop_user: String::new(),
+        };
+        let err = dialer::dial_through_tailscale_app(&*dialer, &host, host.desktop_port).expect_err("must be refused");
+        assert!(matches!(err, CoreError::Connection { ref message } if message.contains("only over Tailscale")), "{err:?}");
+        // It went past the embedded node, which can't carry the picture.
+        assert_eq!(dialer.calls(), [("workstation".to_string(), 7444, NewKeyPolicy::AskFirst)]);
     }
 
     #[test]
@@ -991,6 +1043,32 @@ mod tests {
         let reloaded_again = Core::new(dir.as_str());
         assert_eq!(reloaded_again.hosts().len(), 1);
         assert_eq!(reloaded_again.hosts()[0].id, "id-2");
+    }
+
+    #[test]
+    fn a_tailremote_host_leaves_the_list_readable_for_older_apps() {
+        /// What the app knew before TailRemote.
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        enum OldKind {
+            None,
+            Vnc,
+            Rdp,
+        }
+        #[derive(serde::Deserialize)]
+        struct OldHost {
+            desktop: OldKind,
+        }
+
+        let dir = TempDir::new("older-app");
+        let core = Core::new(dir.as_str());
+        let kinds = [DesktopKind::Vnc, DesktopKind::Rdp, DesktopKind::TailRemote];
+        for (id, desktop) in ["a", "b", "c"].into_iter().zip(kinds) {
+            core.save_host(Host { desktop, ..sample_host(id, id, "studio.tail1234.ts.net") }).unwrap();
+        }
+
+        let old: Vec<OldHost> = serde_json::from_slice(&std::fs::read(dir.path().join("hosts.json")).unwrap()).unwrap();
+        assert_eq!(old.into_iter().map(|h| h.desktop).collect::<Vec<_>>(), [OldKind::Vnc, OldKind::Rdp, OldKind::None]);
+        assert_eq!(Core::new(dir.as_str()).hosts().iter().map(|h| h.desktop).collect::<Vec<_>>(), kinds);
     }
 
     #[test]
