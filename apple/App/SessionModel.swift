@@ -542,7 +542,7 @@ final class SessionModel: ObservableObject {
         remoteOsTask?.cancel()
         remoteOsTask = nil
         switch phase {
-        case .terminal(let c): c.session?.close()
+        case .terminal(let c): c.session?.close(); c.discardView()
         case .desktop(let c): c.stopClipboardSync(); endSeparate(); c.session?.close()
         default: break
         }
