@@ -64,9 +64,12 @@ final class TerminalController: NSObject, TerminalOutput, TerminalViewDelegate, 
         // Every other way a session ends (the remote side hangs up, Reconnect replaces
         // it) drops the controller. The last reference can go on the core's thread, which
         // holds the controller until the session is over, but a view is retired and
-        // freed on the main thread.
-        guard let v = view else { return }
-        DispatchQueue.main.async { TerminalController.retire(v) }
+        // freed on the main thread. So the view is handed over whole: this thread keeps
+        // no reference of its own (not in `view`, not in a local) that it could be the
+        // last to drop, after the main thread is done.
+        guard let last = view.map(Unmanaged.passRetained) else { return }
+        view = nil
+        DispatchQueue.main.async { TerminalController.retire(last.takeRetainedValue()) }
     }
 
     // MARK: TerminalOutput (background thread)
