@@ -364,6 +364,7 @@ struct ServicesLine: View {
             switch host.desktop {
             case .vnc: Label("VNC", systemImage: "display")
             case .rdp: Label("RDP", systemImage: "display")
+            case .tailRemote: Label("TailRemote", systemImage: "display")
             case .none: EmptyView()
             }
         }
@@ -500,7 +501,7 @@ struct HostDetail: View {
                     BigButton(title: "Terminal", subtitle: "SSH\(host.sshUser.isEmpty ? "" : " as \(host.sshUser)")", icon: "terminal") { onOpen(.terminal) }
                 }
                 if host.desktop != .none {
-                    BigButton(title: "Desktop", subtitle: host.desktop == .rdp ? "RDP" : "VNC", icon: "display") { onOpen(.desktop) }
+                    BigButton(title: "Desktop", subtitle: host.desktop.label, icon: "display") { onOpen(.desktop) }
                 }
             }
             if host.sshEnabled || host.desktop != .none {
@@ -584,9 +585,17 @@ struct HostEditor: View {
                         Text("None").tag(DesktopKind.none)
                         Text("VNC (Mac, Linux)").tag(DesktopKind.vnc)
                         Text("RDP (Linux/Fedora)").tag(DesktopKind.rdp)
+                        // Not on iPhone and iPad yet; a host saved with it still shows as what it is.
+                        if DesktopKind.offersTailRemote || host.desktop == .tailRemote {
+                            Text("TailRemote (experimental)").tag(DesktopKind.tailRemote)
+                        }
                     }
-                    .onChangeOf(host.desktop) { new in host.desktopPort = new == .rdp ? 3389 : 5900 }
-                    if host.desktop != .none {
+                    .onChangeOf(host.desktop) { new in host.desktopPort = new.defaultPort }
+                    if host.desktop == .tailRemote {
+                        Text("Needs the Tailscale app connected on this device. Picture, mouse and keyboard only.")
+                            .font(.callout).foregroundStyle(.secondary)
+                        TextField("Port", value: $host.desktopPort, format: .number.grouping(.never))
+                    } else if host.desktop != .none {
                         TextField(host.desktop == .vnc ? "User (your Mac account; empty for VNC password)" : "User", text: $host.desktopUser)
                             .autocorrectionDisabled()
                             #if os(iOS)

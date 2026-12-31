@@ -57,7 +57,10 @@ Every saved **Host** has two entry points: **Desktop** (VNC or RDP) and **Termin
 - **IronRDP** (Rust, Devolutions, Apache/MIT) as the client stack: NLA/CredSSP, TLS, graphics pipeline (RDPGFX/H.264 where possible), clipboard, dynamic resize.
 - Target: **GNOME Remote Desktop** (Fedora's default since GNOME 46), both "Desktop Sharing" (attached session) and "Remote Login" (headless/system session).
 
-### 3.3 SSH — terminal control
+### 3.3 TailRemote — experimental
+- H.264 over WebRTC from a [TailRemote](https://github.com/LewisOrton/tailremote) host, for desktops where much of the screen moves. Own client in `core/rz-tailremote` on top of **str0m** (MIT/Apache-2.0). Tailnet only, through the Tailscale app. Details, limits and measurements in [TAILREMOTE.md](TAILREMOTE.md).
+
+### 3.4 SSH — terminal control
 - **russh** in the core: keys (Ed25519/ECDSA/RSA), agent forwarding, jump hosts, port forwards, known‑hosts via the shared trust store.
 - Terminal emulator stays native: **SwiftTerm** on Apple, **VTE** on GNOME. Core hands them a byte stream.
 - **Tailscale SSH** support: if the target runs Tailscale SSH, no key setup at all — identity comes from the tailnet.
@@ -102,7 +105,7 @@ Why not CloudKit/iCloud: doesn't reach Linux, and we'd still need a second syste
 remote-zen/
   core/            Rust workspace
     rz-core/         facade exported via UniFFI
-    rz-vnc/  rz-rdp/  rz-ssh/  rz-net/  rz-trust/  rz-sync-client/
+    rz-vnc/  rz-rdp/  rz-tailremote/  rz-ssh/  rz-net/  rz-trust/  rz-sync-client/
   apple/           Xcode project: RemoteZen (macOS, iOS, iPadOS) — SwiftUI, Metal renderer
   linux/           GTK4/libadwaita app (later)
   server/          rz-sync (Axum + Postgres) + docker-compose

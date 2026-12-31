@@ -1,6 +1,6 @@
 //! Internal desktop backend seam and UniFFI `Desktop` session handle.
 //!
-//! Both `rz-vnc` and `rz-rdp` sit behind [`DesktopBackend`], so [`Desktop`]
+//! `rz-vnc`, `rz-rdp` and `rz-tailremote` sit behind [`DesktopBackend`], so [`Desktop`]
 //! delegates directly without protocol-matching across every method and VNC
 //! write errors are logged consistently in one place.
 
@@ -8,7 +8,8 @@ use crate::{ClipboardRoute, DesktopOutput, PictureQuality, SessionCapabilities, 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Common interface implemented by desktop protocol adapters (`rz-vnc`, `rz-rdp`).
+/// Common interface implemented by desktop protocol adapters (`rz-vnc`, `rz-rdp`,
+/// `rz-tailremote`).
 ///
 /// Protocol-specific operations (`resize` for RDP; `is_mac`, `set_quality`,
 /// `set_display` for macOS Screen Sharing over VNC) have explicit no-op/false
@@ -131,6 +132,49 @@ impl DesktopBackend for RdpBackend {
     fn close(&self) {
         self.session.close();
     }
+}
+
+/// Adapter implementing [`DesktopBackend`] for [`rz_tailremote::TailRemoteSession`].
+pub(crate) struct TailRemoteBackend(pub(crate) rz_tailremote::TailRemoteSession);
+
+impl DesktopBackend for TailRemoteBackend {
+    fn pointer(&self, x: u16, y: u16, buttons: u8) {
+        self.0.pointer(x, y, buttons);
+    }
+
+    fn key(&self, hid_usage: u16, text: Option<String>, down: bool) {
+        self.0.key(hid_usage, text.as_deref(), down);
+    }
+
+    fn type_text(&self, text: String) {
+        self.0.type_text(&text);
+    }
+
+    /// Not in the prototype: the host has a clipboard, but nothing here uses it yet.
+    fn set_clipboard(&self, _text: String) {}
+
+    fn close(&self) {
+        self.0.close();
+    }
+}
+
+/// The platform's H.264 decoder for TailRemote's video.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) fn video_decoder() -> Result<Box<dyn rz_tailremote::VideoDecoder>, crate::CoreError> {
+    struct VideoToolbox(rz_rdp::VtDecoder);
+
+    impl rz_tailremote::VideoDecoder for VideoToolbox {
+        fn decode(&mut self, access_unit: &[u8], show: Option<&mut rz_tailremote::ShowPicture<'_>>) -> Result<(), String> {
+            self.0.decode_bgra(access_unit, show.map(|s| s as _)).map_err(|e| e.to_string())
+        }
+    }
+
+    Ok(Box::new(VideoToolbox(rz_rdp::VtDecoder::new_bgra())))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+pub(crate) fn video_decoder() -> Result<Box<dyn rz_tailremote::VideoDecoder>, crate::CoreError> {
+    Err(crate::conn("TailRemote needs a video decoder this platform doesn't have here yet"))
 }
 
 struct BackendKeySink(Arc<dyn DesktopBackend>);

@@ -1,6 +1,7 @@
 //! Atomic persistence for the saved host list (`hosts.json`).
 
-use crate::{CoreError, Host, conn};
+use crate::{CoreError, DesktopKind, Host, conn};
+use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -9,6 +10,36 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const HOSTS_FILE: &str = "hosts.json";
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A host as it is stored. Apps from before TailRemote give up on the whole list over
+/// a desktop kind they don't know, and then save over it. So TailRemote is written as
+/// no desktop, plus a field those apps skip.
+#[derive(Serialize, Deserialize)]
+struct Stored {
+    #[serde(flatten)]
+    host: Host,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    tailremote: bool,
+}
+
+impl From<Host> for Stored {
+    fn from(mut host: Host) -> Self {
+        let tailremote = host.desktop == DesktopKind::TailRemote;
+        if tailremote {
+            host.desktop = DesktopKind::None;
+        }
+        Stored { host, tailremote }
+    }
+}
+
+impl From<Stored> for Host {
+    fn from(Stored { mut host, tailremote }: Stored) -> Self {
+        if tailremote {
+            host.desktop = DesktopKind::TailRemote;
+        }
+        host
+    }
+}
 
 pub(crate) struct HostStore {
     dir: PathBuf,
@@ -74,14 +105,18 @@ impl HostStore {
 pub(crate) fn load(dir: &Path) -> Vec<Host> {
     std::fs::read(dir.join(HOSTS_FILE))
         .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
+        .and_then(|b| serde_json::from_slice::<Vec<Stored>>(&b).ok())
         .unwrap_or_default()
+        .into_iter()
+        .map(Host::from)
+        .collect()
 }
 
 /// Writes `hosts.json` atomically via a unique temporary file in the same
 /// directory, syncing and closing it before renaming over the target.
 pub(crate) fn write_atomic(dir: &Path, hosts: &[Host]) -> Result<(), CoreError> {
-    let json = serde_json::to_vec_pretty(hosts).map_err(conn)?;
+    let stored: Vec<Stored> = hosts.iter().cloned().map(Stored::from).collect();
+    let json = serde_json::to_vec_pretty(&stored).map_err(conn)?;
     std::fs::create_dir_all(dir).map_err(conn)?;
 
     let target = dir.join(HOSTS_FILE);

@@ -62,6 +62,15 @@ impl From<rz_rdp::RdpError> for CoreError {
     }
 }
 
+impl From<rz_tailremote::TailRemoteError> for CoreError {
+    fn from(e: rz_tailremote::TailRemoteError) -> Self {
+        match e {
+            rz_tailremote::TailRemoteError::AuthFailed(message) => CoreError::AuthFailed { message },
+            other => conn(other),
+        }
+    }
+}
+
 pub(crate) fn conn<E: std::fmt::Display>(e: E) -> CoreError {
     CoreError::Connection { message: e.to_string() }
 }
@@ -73,6 +82,8 @@ pub enum DesktopKind {
     None,
     Vnc,
     Rdp,
+    /// A TailRemote host (WebRTC). Experimental: picture, mouse and keyboard only.
+    TailRemote,
 }
 
 /// A saved machine. One record, two ways in: Terminal (SSH) and Desktop (VNC/RDP).

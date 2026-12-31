@@ -8,7 +8,7 @@ Recipes for running automated tests, headless FFI checks, live protocol probes, 
 cd core && cargo test
 ```
 
-Runs unit tests (`rz-common`, `rz-rdp` certificate pinning, `rz-vnc` including `decodes_a_real_full_update` against captured frame data in `core/rz-vnc/tests/data`) and the built-in fake VNC server tests (`core/rz-vnc/tests/fake_server.rs`). Also runs on Linux without `libtailscale`.
+Runs unit tests (`rz-common`, `rz-rdp` certificate pinning, `rz-vnc` including `decodes_a_real_full_update` against captured frame data in `core/rz-vnc/tests/data`), the built-in fake VNC server tests (`core/rz-vnc/tests/fake_server.rs`) and TailRemote sessions against a stand-in WebRTC host (`core/rz-tailremote/tests/fake_host.rs`). On a Mac, `cargo test -p rz-rdp` also decodes a known H.264 sample with VideoToolbox. Also runs on Linux without `libtailscale`.
 
 ### Local SSH end-to-end tests (`scripts/test-sshd.sh`)
 
@@ -90,6 +90,10 @@ In `DEBUG` builds, `apple/App/RemoteZenApp.swift` and `apple/App/AppModel.swift`
 - `RZ_VNC_TRACE=1` — verbose VNC update/request tracing.
 - `RZ_VNC_NOKICK=1` — disables the idle/AutoFBUpdate kick behaviour.
 
+### TailRemote (`core/rz-tailremote`)
+
+- `RZ_TR_STATS=1` — prints per-second picture, bitrate and decoding statistics, and every loss and keyframe request, to stderr.
+
 ## Live protocol probes (`examples/`)
 
 Run from `core/`:
@@ -111,7 +115,7 @@ Measures pointer-to-pixel lag by moving the remote cursor back and forth:
 
 ```bash
 cd core
-RZ_PASSWORD=... cargo run --release -p rz-vnc --example vnc_lag -- <host:port> <username> [--full] [--slow MS] [--moves N]
+RZ_PASSWORD=... cargo run --release -p rz-vnc --example vnc_lag -- <host:port> <username> [--full] [--slow MS] [--moves N] [--gap MS]
 ```
 
 ### `rdp_probe`
@@ -124,6 +128,17 @@ RZ_PASSWORD=... RZ_PROFILE=1 cargo run --release -p rz-rdp --example rdp_probe -
 ```
 
 Run twice to verify the second run connects with no trust prompt (pins stored in `RZ_PINS`, default `./rz-pins.txt`).
+
+### `tailremote_probe`
+
+Connects to a TailRemote host over the Tailscale app, saves the last picture, and measures key-to-pixel lag (`--lag N` presses N keys, `x` and Backspace in turn, in whatever has the focus there; `--region` looks for them in one part of the screen, for when something else is moving). Decodes with VideoToolbox on a Mac and `ffmpeg` on Linux:
+
+```bash
+cd core
+RZ_ACCESS_CODE=... RZ_TR_STATS=1 cargo run --release -p rz-tailremote --example tailremote_probe -- <host> [--port 7443] [--fps 60] [--seconds 5] [--png FILE] [--type TEXT] [--lag N] [--region X,Y,W,H]
+```
+
+A `….ts.net` name needs no access code.
 
 ## macOS `tart` VMs (`ventura` & `sequoia`)
 

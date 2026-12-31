@@ -2,6 +2,7 @@
 
 use crate::{CoreError, Host, conn};
 use rz_common::{NewKeyPolicy, Socket};
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -52,6 +53,43 @@ impl Dialer for DefaultDialer {
         let s = Socket::connect_tcp(&addr, DIAL_TIMEOUT).map_err(|e| conn(format!("{addr}: {e}")))?;
         Ok((s, new_key_policy(host)))
     }
+}
+
+/// Connects through the Tailscale app, for TailRemote: its picture comes over UDP,
+/// which the embedded node can't carry. Refuses a connection that leaves the
+/// tailnet, whatever the host's record says, because the access code crosses it in
+/// plain HTTP.
+pub(crate) fn dial_through_tailscale_app(dialer: &dyn Dialer, host: &Host, port: u16) -> Result<Socket, CoreError> {
+    let (socket, _) = dialer.dial(&Host { tailnet: false, ..host.clone() }, port)?;
+    if let Socket::Tcp(s) = &socket
+        && let (Ok(local), Ok(peer)) = (s.local_addr(), s.peer_addr())
+        && runs_over_tailscale(local.ip(), peer.ip(), &interface_addresses())
+    {
+        return Ok(socket);
+    }
+    Err(conn("TailRemote works only over Tailscale: connect the Tailscale app on this device, and use the machine's tailnet name or address"))
+}
+
+/// Whether a connection from `local` to `peer` goes out through Tailscale's own
+/// network interface, given every interface's name and addresses. The IPv4 range
+/// alone doesn't tell: network operators and other VPNs use it too. The IPv6 prefix
+/// is Tailscale's own, and its interface always has an address from it.
+fn runs_over_tailscale(local: IpAddr, peer: IpAddr, interfaces: &[(String, IpAddr)]) -> bool {
+    let tailscale_address = |a: IpAddr| is_cgnat_tailscale(&a.to_string());
+    let Some((ours, _)) = interfaces.iter().find(|(_, a)| *a == local) else { return false };
+    tailscale_address(local)
+        && tailscale_address(peer)
+        && interfaces.iter().any(|(name, a)| name == ours && a.is_ipv6() && tailscale_address(*a))
+}
+
+fn interface_addresses() -> Vec<(String, IpAddr)> {
+    let Ok(all) = nix::ifaddrs::getifaddrs() else { return vec![] };
+    all.filter_map(|i| {
+        let a = i.address?;
+        let ip = a.as_sockaddr_in().map(|a| a.ip().into()).or_else(|| a.as_sockaddr_in6().map(|a| a.ip().into()))?;
+        Some((i.interface_name, ip))
+    })
+    .collect()
 }
 
 /// Decides whether a never-seen-before host key or TLS certificate for `host`
@@ -142,6 +180,31 @@ mod tests {
         for (label, host) in cases {
             assert_eq!(new_key_policy(&host), NewKeyPolicy::AskFirst, "case: {label}");
         }
+    }
+
+    #[test]
+    fn a_connection_runs_over_tailscale_only_through_its_own_interface() {
+        let ip = |a: &str| a.parse::<IpAddr>().unwrap();
+        let on = |list: &[(&str, &str)]| list.iter().map(|(n, a)| (n.to_string(), ip(a))).collect::<Vec<_>>();
+        let tailscale = [("utun4", "100.101.102.103"), ("utun4", "fd7a:115c:a1e0::1"), ("en0", "192.168.1.20")];
+        // Network operators and other VPNs number their customers from the same IPv4 range.
+        let operator = [("pdp_ip0", "100.70.1.2"), ("pdp_ip0", "2001:db8::2"), ("en0", "192.168.1.20")];
+        let both = [&tailscale[..], &operator[..]].concat();
+
+        assert!(runs_over_tailscale(ip("100.101.102.103"), ip("100.100.1.1"), &on(&tailscale)));
+        assert!(runs_over_tailscale(ip("fd7a:115c:a1e0::1"), ip("fd7a:115c:a1e0::2"), &on(&tailscale)));
+        assert!(runs_over_tailscale(ip("100.101.102.103"), ip("100.100.1.1"), &on(&both)));
+
+        assert!(!runs_over_tailscale(ip("100.70.1.2"), ip("100.100.1.1"), &on(&operator)), "Tailscale is off");
+        assert!(!runs_over_tailscale(ip("100.70.1.2"), ip("100.100.1.1"), &on(&both)), "past Tailscale's interface");
+        assert!(!runs_over_tailscale(ip("192.168.1.20"), ip("100.100.1.1"), &on(&tailscale)), "from the local network");
+        assert!(!runs_over_tailscale(ip("100.101.102.103"), ip("1.1.1.1"), &on(&tailscale)), "to the internet");
+        assert!(!runs_over_tailscale(ip("100.101.102.103"), ip("100.100.1.1"), &[]), "unknown interfaces");
+    }
+
+    #[test]
+    fn interface_addresses_include_loopback() {
+        assert!(interface_addresses().iter().any(|(_, a)| *a == IpAddr::from([127, 0, 0, 1])));
     }
 
     #[test]

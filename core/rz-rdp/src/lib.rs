@@ -11,6 +11,8 @@
 mod clip;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod vt;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub use vt::VtDecoder;
 
 use ironrdp_blocking::Framed;
 use ironrdp_connector::sspi::NetworkRequest;

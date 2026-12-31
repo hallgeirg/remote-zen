@@ -182,6 +182,7 @@ mod tests {
             desktop_port: match desktop {
                 DesktopKind::Rdp => 3389,
                 DesktopKind::Vnc => 5900,
+                DesktopKind::TailRemote => 7443,
                 DesktopKind::None => 0,
             },
             desktop_user: desktop_user.into(),
