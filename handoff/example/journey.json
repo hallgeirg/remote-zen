@@ -1,0 +1,17 @@
+{
+  "viewport": { "width": 390, "height": 444 },
+  "data": {
+    "machine": "Studio",
+    "places": "Arbeidsrommet",
+    "events": [
+      { "online": true,  "terminal": true,  "desktop": false },
+      { "online": true,  "terminal": true,  "desktop": true },
+      { "online": false, "terminal": false, "desktop": false }
+    ]
+  },
+  "steps": [
+    { "label": "Kun terminal", "expect": "#saved" },
+    { "label": "Deling på", "click": "#next", "expect": "#enabled" },
+    { "label": "Frakoblet", "click": "#next", "expect": "#offline" }
+  ]
+}

@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="nb">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>En maskin som får skjermdeling</title>
+<style>
+  * { box-sizing: border-box }
+  body { font: 15px/1.35 system-ui, sans-serif; margin: 0; color: #f8f9ff; background: #15212f; }
+  main { max-width: 430px; margin: auto; padding: 20px 21px; }
+  header, .heading, .row, .meta { display: flex; align-items: center; justify-content: space-between; gap: 8px }
+  header { font-size: 12px; font-weight: 650; letter-spacing: .1em; text-transform: uppercase; color: #b5c5dc; }
+  .count { color: #c5d7ed; font-variant-numeric: tabular-nums; letter-spacing: 0; }
+  .heading { margin: 23px 0 20px; justify-content: flex-start; gap: 15px; }
+  svg { flex-shrink: 0; color: #99decf; }
+  .heading svg { width: 62px; height: 62px; }
+  h1 { margin: 0 0 2px; font-size: 28px; letter-spacing: -.9px; font-weight: 620; }
+  .meta { color: #bdccda; font-size: 13px; justify-content: start; }
+  .status { color: #96ead0; } .status:before { content: ""; display: inline-block; background: currentColor; width: 7px; height: 7px; margin: 0 6px 1px 0; border-radius: 100%; }
+  .lost .status, .lost svg, .stale strong { color: #ffd08a; }
+  .row { padding: 15px 0; border-top: 1px solid #364657; min-height: 56px; }
+  .row svg { width: 23px; height: 23px; color: #b2c2d5; }
+  .row span { flex: 1; font-weight: 520; margin-left: 3px; }
+  strong { color: #bbcadc; font-size: 13px; font-weight: 500; }
+  .found strong { color: #93f1cb; font-weight: 670; }
+  .note { border-top: 1px solid #364657; color: #cbd7e5; font-size: 14px; line-height: 1.42; padding-top: 15px; min-height: 88px; margin: 0; }
+  .changed { color: #a6f4d5; }
+  .lost .note { color: #ffda9f; }
+  button { font: 620 15px/1.3 system-ui, sans-serif; display: block; border-radius: 10px; width: 100%; min-height: 46px; background: #d7e7f8; border: 0; color: #11263c; cursor: pointer; }
+  button:focus-visible { outline: 3px solid #94f0c8; outline-offset: 3px; }
+  button:hover { background: #eff7ff; }
+  small { display: block; margin-top: 10px; text-align: center; font-size: 12px; color: #adbed2; }
+  @media (max-width: 350px) { main { padding: 15px; } .heading { margin: 15px 0; } .row { font-size: 14px; } }
+</style>
+<main>
+  <header><span>Mine maskiner</span><span class="count"></span></header>
+  <section class="heading">
+    <svg viewBox="0 0 68 68" fill="none" stroke="currentColor" stroke-linejoin="round" stroke-width="2.6">
+      <rect x="3" y="9" width="61" height="42" rx="6"/><path d="M5 42H63M34 52V60M21 60H47"/>
+      <path d="m16 20 7 6-7 6m12 0h12" stroke-linecap="round"/>
+      <circle cx="56" cy="46.5" r="1" fill="currentColor"/>
+    </svg>
+    <div><h1></h1><div class="meta"><span class="status"></span><span class="place"></span></div></div>
+  </section>
+  <div class="row" id="terminal">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m6 9 3 3-3 3m6 0h5"/></svg>
+    <span>Terminal</span><strong></strong>
+  </div>
+  <div class="row" id="desktop">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="3" width="20" height="14" rx="3"/><path d="M8 21h8M12 17v4"/></svg>
+    <span>Skjermdeling</span><strong></strong>
+  </div>
+  <p class="note" aria-live="polite"></p>
+  <button id="next" type="button"></button>
+  <small>Testdata · Ingen tilkobling til en ekte maskin</small>
+</main>
+<script>
+  const data = __RZ_DATA__, slot = __RZ_SLOT__;
+  const get = selector => document.querySelector(selector);
+  get('h1').textContent = data.machine;
+  get('.place').textContent = '· ' + data.places;
+  let index = 0, remembered;
+  function render() {
+    const reading = data.events[index];
+    if (slot === 'A') {
+      // Model the saved terminal-only shortcut and the destructive offline re-check.
+      remembered = index === 1 ? remembered : reading;
+    } else if (reading.online) {
+      remembered = reading;
+    }
+    get('main').classList.toggle('lost', !reading.online);
+    get('.count').textContent = (index + 1) + ' / ' + data.events.length;
+    get('.status').textContent = reading.online ? 'På nett' : 'Frakoblet';
+    for (const service of ['terminal', 'desktop']) {
+      const row = get('#' + service);
+      row.className = 'row' + (remembered[service] ? (reading.online ? ' found' : ' stale') : '');
+      row.querySelector('strong').textContent = !remembered[service] ? 'Ikke funnet'
+        : reading.online ? 'Tilgjengelig' : 'Sist sett';
+    }
+    const note = get('.note');
+    note.id = ['saved', 'enabled', 'offline'][index];
+    note.classList.toggle('changed', index === 1 && remembered.desktop);
+    note.textContent = index === 0 ? 'Maskinen er lagret med terminal. Skjermdeling er foreløpig slått av.'
+      : index === 1 ? (remembered.desktop ? 'Fant skjermdeling ved ny sjekk. Nå kan du åpne skrivebordet også.'
+        : 'Maskinen åpnes fortsatt i terminalen. Ingen ny sjekk av skjermdeling.')
+      : remembered.desktop ? 'Får ikke kontakt. Vi har beholdt begge tjenestene fra sist maskinen var på nett.'
+        : 'Får ikke kontakt. Ingen tjenester er lenger lagret for denne maskinen.';
+    get('#next').textContent = ['Slå på deling og åpne igjen', 'Koble fra og sjekk igjen', 'Start forsøket på nytt'][index];
+  }
+  get('#next').addEventListener('click', () => {
+    index = (index + 1) % data.events.length;
+    render();
+  });
+  render();
+</script>
+</html>
