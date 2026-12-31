@@ -10,6 +10,8 @@ final class TerminalViewDrawingTests: XCTestCase {
     /// Shows each screen in turn on one terminal and draws them all into the same image.
     private func image(ofScreens screens: String...) -> Data? {
         let view = RZTerminalView(frame: CGRect(origin: .zero, size: size))
+        // Or the view stays in memory after the test (see TerminalViewLifetimeTests).
+        defer { view.updateUiClosed() }
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = true

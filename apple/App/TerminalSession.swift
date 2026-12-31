@@ -40,6 +40,38 @@ final class TerminalController: NSObject, TerminalOutput, TerminalViewDelegate, 
         sizeChanged(source: v, newCols: t.cols, newRows: t.rows)
     }
 
+    /// The tab was closed: lets go of the view, so its screen and scrollback are freed
+    /// when the window drops it, without waiting for the connection to wind down. Not
+    /// for a session that only moves to another window: that keeps its view.
+    @MainActor func discardView() {
+        guard let v = view else { return }
+        view = nil
+        Self.retire(v)
+    }
+
+    /// Ends a view's own upkeep; it must not be shown again after this. SwiftTerm's iOS
+    /// view is the target of a display link it puts on the run loop and never takes off,
+    /// and a display link keeps its target (paused or not) until it is invalidated. Only
+    /// `updateUiClosed()` does that: without it the view lives until the app quits. The
+    /// Mac view has no display link.
+    @MainActor private static func retire(_ v: SwiftTerm.TerminalView) {
+        #if os(iOS)
+        v.updateUiClosed()
+        #endif
+    }
+
+    deinit {
+        // Every other way a session ends (the remote side hangs up, Reconnect replaces
+        // it) drops the controller. The last reference can go on the core's thread, which
+        // holds the controller until the session is over, but a view is retired and
+        // freed on the main thread. So the view is handed over whole: this thread keeps
+        // no reference of its own (not in `view`, not in a local) that it could be the
+        // last to drop, after the main thread is done.
+        guard let last = view.map(Unmanaged.passRetained) else { return }
+        view = nil
+        DispatchQueue.main.async { TerminalController.retire(last.takeRetainedValue()) }
+    }
+
     // MARK: TerminalOutput (background thread)
 
     func output(data: Data) {
